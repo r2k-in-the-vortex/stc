@@ -34,8 +34,11 @@ const DEVICE_KEYS: &[&str] = &[
     "vendor",
     "product",
     "revision",
+    "serial",
     "startup-timeout",
     "recovery-cycles",
+    "mode",
+    "startup",
     "syncs",
     "pdo-channels",
     "dc",
@@ -63,7 +66,21 @@ const DEVICE_KEYS: &[&str] = &[
 const SYNC_KEYS: &[&str] = &["index", "direction", "watchdog", "pdos"];
 const PDO_KEYS: &[&str] = &["index", "entries"];
 const ENTRY_KEYS: &[&str] = &["index", "subindex", "bits"];
-const PDO_CHANNEL_KEYS: &[&str] = &["name", "entry", "bit"];
+const PDO_CHANNEL_KEYS: &[&str] = &["name", "entry", "bit", "width"];
+const STARTUP_KEYS: &[&str] = &[
+    "id",
+    "action",
+    "index",
+    "subindex",
+    "type",
+    "value",
+    "state",
+    "verify",
+    "timeout-ms",
+];
+const STARTUP_TYPES: &[&str] = &[
+    "bool", "unsigned", "signed", "f32", "f64", "string", "bytes",
+];
 const DC_KEYS: &[&str] = &[
     "assign-activate",
     "sync0-cycle",
@@ -414,6 +431,29 @@ impl<'a> ProfileParser<'a> {
             if let Some(item) = table.get(key) {
                 self.identity_value(item, device, key);
             }
+        }
+        if let Some(item) = table.get("serial")
+            && item
+                .as_integer()
+                .is_none_or(|value| !(0..=i64::from(u32::MAX)).contains(&value))
+        {
+            self.error(
+                "STC-E-PROJECT-009",
+                format!("profile device `{device}` `serial` must be an integer in 0..=4294967295"),
+                self.item_span(item),
+            );
+        }
+        if let Some(item) = table.get("mode")
+            && item.as_str().is_none_or(str::is_empty)
+        {
+            self.error(
+                "STC-E-PROJECT-009",
+                format!("profile device `{device}` `mode` must be a non-empty mode name"),
+                self.item_span(item),
+            );
+        }
+        if let Some(item) = table.get("startup") {
+            self.parse_startup(device, item);
         }
         if let Some(item) = table.get("startup-timeout") {
             match item.as_str().and_then(parse_duration) {
@@ -1293,6 +1333,180 @@ impl<'a> ProfileParser<'a> {
                     );
                 }
             }
+            if let Some(item) = channel.get("width") {
+                let valid = item.as_integer().is_some_and(|width| {
+                    width >= 1
+                        && width <= i64::from(*bits)
+                        && channel
+                            .get("bit")
+                            .and_then(Item::as_integer)
+                            .is_some_and(|bit| bit >= 0 && bit + width <= i64::from(*bits))
+                });
+                if !valid {
+                    self.error(
+                        "STC-E-PROJECT-009",
+                        format!(
+                            "profile device `{device}` channel `{name}` `width` must be an integer in 1..={bits} that fits beside its `bit`"
+                        ),
+                        self.item_span(item),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Structurally validates the ordered startup plan of one device.
+    ///
+    /// The plan is generic: each operation names one object, its typed value,
+    /// the state it is applied in, its verification policy and its timeout.
+    /// PDO assignment/mapping objects are rejected because the PDO
+    /// configuration is applied by the native PDO path, never by a startup
+    /// operation (D-275).
+    fn parse_startup(&mut self, device: &str, item: &Item) {
+        let Some(operations) = item.as_array_of_tables() else {
+            self.error(
+                "STC-E-PROJECT-009",
+                format!("profile device `{device}` `startup` must be an array of tables"),
+                self.item_span(item),
+            );
+            return;
+        };
+        let mut ids: BTreeMap<String, Span> = BTreeMap::new();
+        for operation in operations {
+            self.check_unknown(operation, "startup operation", STARTUP_KEYS);
+            let owner = format!("profile device `{device}` startup operation");
+            match operation.get("id").and_then(Item::as_str) {
+                Some(id) if !id.is_empty() => {
+                    let span = self.table_span(operation);
+                    if let Some(previous) = ids.insert(id.to_owned(), span) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "STC-E-PROJECT-009",
+                                format!(
+                                    "profile device `{device}` declares startup operation `{id}` \
+                                     more than once"
+                                ),
+                                span,
+                            )
+                            .with_label(previous, "first declared here"),
+                        );
+                    }
+                }
+                _ => self.error(
+                    "STC-E-PROJECT-009",
+                    format!("{owner} is missing a non-empty `id`"),
+                    operation
+                        .get("id")
+                        .map_or_else(|| self.span(None), |item| self.item_span(item)),
+                ),
+            }
+            let action = operation.get("action").and_then(Item::as_str);
+            if !matches!(action, Some("write" | "verify")) {
+                self.error(
+                    "STC-E-PROJECT-009",
+                    format!("{owner} `action` must be `write` or `verify`"),
+                    operation
+                        .get("action")
+                        .map_or_else(|| self.span(None), |item| self.item_span(item)),
+                );
+            }
+            if let Some(index) =
+                self.required_index(operation, "index", device, "startup operation")
+                && u16::try_from(index).is_ok_and(is_pdo_configuration_object)
+            {
+                self.error(
+                    "STC-E-PROJECT-009",
+                    format!(
+                        "{owner} must not address PDO assignment/mapping object \
+                         `0x{index:04x}`; the native PDO path owns it"
+                    ),
+                    operation
+                        .get("index")
+                        .map_or_else(|| self.span(None), |item| self.item_span(item)),
+                );
+            }
+            match operation.get("subindex").and_then(Item::as_integer) {
+                Some(subindex) if (0..=255).contains(&subindex) => {}
+                _ => self.error(
+                    "STC-E-PROJECT-009",
+                    format!("{owner} `subindex` must be an integer in 0..=255"),
+                    operation
+                        .get("subindex")
+                        .map_or_else(|| self.span(None), |item| self.item_span(item)),
+                ),
+            }
+            let declared_type = operation.get("type").and_then(Item::as_str);
+            if !declared_type.is_some_and(|value| STARTUP_TYPES.contains(&value)) {
+                self.error(
+                    "STC-E-PROJECT-009",
+                    format!(
+                        "{owner} `type` must be one of {}",
+                        render_keys(STARTUP_TYPES)
+                    ),
+                    operation
+                        .get("type")
+                        .map_or_else(|| self.span(None), |item| self.item_span(item)),
+                );
+            }
+            if operation
+                .get("value")
+                .and_then(Item::as_str)
+                .is_none_or(str::is_empty)
+            {
+                self.error(
+                    "STC-E-PROJECT-009",
+                    format!(
+                        "{owner} `value` must be a string interpreted by its `type`, such as \
+                         `\"8\"`"
+                    ),
+                    operation
+                        .get("value")
+                        .map_or_else(|| self.span(None), |item| self.item_span(item)),
+                );
+            }
+            if !matches!(
+                operation.get("state").and_then(Item::as_str),
+                Some("preop" | "safeop")
+            ) {
+                self.error(
+                    "STC-E-PROJECT-009",
+                    format!("{owner} `state` must be `preop` or `safeop`"),
+                    operation
+                        .get("state")
+                        .map_or_else(|| self.span(None), |item| self.item_span(item)),
+                );
+            }
+            let verify = operation.get("verify").and_then(Item::as_str);
+            if !matches!(verify, Some("none" | "best-effort" | "required")) {
+                self.error(
+                    "STC-E-PROJECT-009",
+                    format!("{owner} `verify` must be `none`, `best-effort` or `required`"),
+                    operation
+                        .get("verify")
+                        .map_or_else(|| self.span(None), |item| self.item_span(item)),
+                );
+            }
+            if action == Some("verify") && verify == Some("none") {
+                self.error(
+                    "STC-E-PROJECT-009",
+                    format!(
+                        "{owner} `verify` must read back the object when `action = \"verify\"`"
+                    ),
+                    operation
+                        .get("verify")
+                        .map_or_else(|| self.span(None), |item| self.item_span(item)),
+                );
+            }
+            match operation.get("timeout-ms").and_then(Item::as_integer) {
+                Some(timeout) if (1..=600_000).contains(&timeout) => {}
+                _ => self.error(
+                    "STC-E-PROJECT-009",
+                    format!("{owner} `timeout-ms` must be an integer in 1..=600000"),
+                    operation
+                        .get("timeout-ms")
+                        .map_or_else(|| self.span(None), |item| self.item_span(item)),
+                ),
+            }
         }
     }
 
@@ -1678,6 +1892,17 @@ fn index_value(item: &Item) -> Option<u32> {
 }
 
 /// Parses an integer, `0x`-prefixed hex, or bare hex identity string.
+/// Whether `index` is a PDO assignment or mapping object.
+///
+/// The native PDO path owns these objects; a startup operation may never
+/// address them (D-275).
+#[must_use]
+pub fn is_pdo_configuration_object(index: u16) -> bool {
+    (0x1600..=0x17ff).contains(&index)
+        || (0x1a00..=0x1bff).contains(&index)
+        || (0x1c10..=0x1c2f).contains(&index)
+}
+
 fn parse_identity(text: &str) -> Option<u32> {
     let text = text.trim();
     let (digits, radix) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
@@ -1749,6 +1974,8 @@ position = 0
 vendor = "0x00000b95"
 product = "0x00010200"
 revision = 1
+serial = 305419896
+mode = "production"
 startup-timeout = "5s"
 recovery-cycles = 3
 
@@ -1769,6 +1996,18 @@ bits = 8
 name = "OUT0"
 entry = { index = "0x3101", subindex = 1 }
 bit = 0
+width = 8
+
+[[device.diewu.startup]]
+id = "mode-select"
+action = "write"
+index = "0x6060"
+subindex = 0
+type = "unsigned"
+value = "8"
+state = "preop"
+verify = "required"
+timeout-ms = 1000
 "#;
 
     fn file() -> FileId {
@@ -1793,6 +2032,38 @@ bit = 0
             panic!("device config is not a table");
         };
         assert_eq!(table.get("master"), Some(&ConfigValue::Integer(0)));
+        assert_eq!(
+            table.get("serial"),
+            Some(&ConfigValue::Integer(305_419_896)),
+            "the optional serial instance check is persisted"
+        );
+        assert_eq!(
+            table.get("mode"),
+            Some(&ConfigValue::String("production".to_owned()))
+        );
+        let Some(ConfigValue::Array(startup)) = table.get("startup") else {
+            panic!("startup plan is not an array");
+        };
+        assert_eq!(startup.len(), 1);
+        let ConfigValue::Table(operation) = &startup[0] else {
+            panic!("startup operation is not a table");
+        };
+        assert_eq!(
+            operation.get("value"),
+            Some(&ConfigValue::String("8".to_owned())),
+            "a startup value is a string interpreted by its type"
+        );
+        assert_eq!(
+            operation.get("timeout-ms"),
+            Some(&ConfigValue::Integer(1000))
+        );
+        let Some(ConfigValue::Array(channels)) = table.get("pdo-channels") else {
+            panic!("pdo-channels are not an array");
+        };
+        let ConfigValue::Table(channel) = &channels[0] else {
+            panic!("channel is not a table");
+        };
+        assert_eq!(channel.get("width"), Some(&ConfigValue::Integer(8)));
         assert_eq!(profile.routes.len(), 1);
         assert!(matches!(
             profile.routes[0].source,
@@ -1897,6 +2168,81 @@ entry = { index = "0x3101", subindex = 1 }
 bit = 8
 "#;
         assert!(parse_profile(outside, file()).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_identity_checks_modes_and_startup_operations() {
+        let cases = [
+            (
+                "serial = -1\n",
+                "`serial` must be an integer in 0..=4294967295",
+            ),
+            (
+                "serial = \"305419896\"\n",
+                "`serial` must be an integer in 0..=4294967295",
+            ),
+            ("mode = \"\"\n", "`mode` must be a non-empty mode name"),
+            ("mode = 1\n", "`mode` must be a non-empty mode name"),
+            (
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"read\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "`action` must be `write` or `verify`",
+            ),
+            (
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x1600\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "must not address PDO assignment/mapping object",
+            ),
+            (
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"float\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "`type` must be one of",
+            ),
+            (
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = 8\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "`value` must be a string interpreted by its `type`",
+            ),
+            (
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"op\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "`state` must be `preop` or `safeop`",
+            ),
+            (
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"verify\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"none\"\ntimeout-ms = 1000\n",
+                "`verify` must read back the object when `action = \"verify\"`",
+            ),
+            (
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 0\n",
+                "`timeout-ms`",
+            ),
+            (
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n\n[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6061\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"9\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "more than once",
+            ),
+            (
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\nextra = 1\n",
+                "unknown key `extra`",
+            ),
+            (
+                "[[device.diewu.pdo-channels]]\nname = \"OUT0\"\nentry = { index = \"0x3101\", subindex = 1 }\nbit = 4\nwidth = 8\n",
+                "`width` must be an integer in 1..=8 that fits beside its `bit`",
+            ),
+        ];
+        let base = DEVICE
+            .replace("serial = 305419896\n", "")
+            .replace("mode = \"production\"\n", "");
+        for (addition, needle) in cases {
+            let text = if addition.starts_with("[[") {
+                format!("{base}\n{addition}")
+            } else {
+                base.replace("[device.diewu]\n", &format!("[device.diewu]\n{addition}"))
+            };
+            let diagnostics = parse_profile(&text, file())
+                .expect_err(&format!("accepted invalid phase-five profile: {addition}"));
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == "STC-E-PROJECT-009"
+                        && diagnostic.message.contains(needle)),
+                "missing `{needle}` for {addition}: {diagnostics:?}"
+            );
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ target = "x86_64-pc-windows-msvc"
 [io]
 backend = "null"
 file = "io.bin"
+engineering = "ethercat/engineering.json"
 input-bytes = 16
 output-bytes = 16
 marker-bytes = 64

@@ -55,6 +55,7 @@ const BUILD_KEYS: &[&str] = &[
 const IO_KEYS: &[&str] = &[
     "backend",
     "config",
+    "engineering",
     "file",
     "input-bytes",
     "output-bytes",
@@ -785,6 +786,19 @@ impl<'a> Parser<'a> {
                 );
             }
             config.config = Some(path);
+        }
+        if let Some(value) = io.get("engineering")
+            && let Some(path) =
+                self.expect_nonempty_string(value, "STC-E-PROJECT-009", "engineering")
+        {
+            if let Some(reason) = relative_path_problem(&path) {
+                self.error(
+                    "STC-E-PROJECT-009",
+                    format!("invalid io `engineering` `{path}`: {reason}"),
+                    self.item_span(value),
+                );
+            }
+            config.engineering = Some(path);
         }
         if let Some(value) = io.get("file") {
             config.file = self.expect_nonempty_string(value, "STC-E-PROJECT-009", "file");

@@ -220,13 +220,17 @@ fn full_manifest_parses() {
 fn io_ethercat_backend_and_profile_config_are_accepted() {
     let text = MINIMAL.replace(
         "[project]",
-        "[io]\nbackend = \"ethercat\"\nconfig = \"profiles/machine.toml\"\n\n[project]",
+        "[io]\nbackend = \"ethercat\"\nconfig = \"profiles/machine.toml\"\nengineering = \"engineering/io.json\"\n\n[project]",
     );
     let parsed = parse_ok(&text);
     assert_eq!(parsed.manifest.io.backend, IoBackend::Ethercat);
     assert_eq!(
         parsed.manifest.io.config.as_deref(),
         Some("profiles/machine.toml")
+    );
+    assert_eq!(
+        parsed.manifest.io.engineering.as_deref(),
+        Some("engineering/io.json")
     );
 
     let devices = parse_ok(&format!(
@@ -239,15 +243,17 @@ fn io_ethercat_backend_and_profile_config_are_accepted() {
 
 #[test]
 fn io_config_path_must_stay_relative_inside_the_project() {
-    for value in [
-        "\"\"",
-        "\"/abs/machine.toml\"",
-        "\"../machine.toml\"",
-        "\"C:/machine.toml\"",
-    ] {
-        let text = MINIMAL.replace("[project]", &format!("[io]\nconfig = {value}\n\n[project]"));
-        let diagnostics = parse_err(&text);
-        assert_code(&diagnostics, "STC-E-PROJECT-009");
+    for key in ["config", "engineering"] {
+        for value in [
+            "\"\"",
+            "\"/abs/machine.toml\"",
+            "\"../machine.toml\"",
+            "\"C:/machine.toml\"",
+        ] {
+            let text = MINIMAL.replace("[project]", &format!("[io]\n{key} = {value}\n\n[project]"));
+            let diagnostics = parse_err(&text);
+            assert_code(&diagnostics, "STC-E-PROJECT-009");
+        }
     }
 }
 

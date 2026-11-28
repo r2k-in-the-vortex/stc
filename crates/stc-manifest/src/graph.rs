@@ -213,11 +213,61 @@ pub fn load_project_profile(
     let Some(selected) = manifest.io.config.as_deref() else {
         return Ok(None);
     };
+    let (path, text) = load_project_file(root_dir, selected, "machine profile")?;
+    Ok(Some(ProjectProfile {
+        selected: selected.to_owned(),
+        path,
+        text,
+    }))
+}
+
+/// The durable EtherCAT engineering configuration selected by
+/// `[io].engineering`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectEngineering {
+    /// The path string as written in the manifest.
+    pub selected: String,
+    /// Absolute canonical file path.
+    pub path: PathBuf,
+    /// File text.
+    pub text: String,
+}
+
+/// Loads the engineering configuration selected by `[io].engineering`.
+///
+/// Returns `Ok(None)` when the manifest selects none. The selected path is
+/// confined to the canonical project root exactly like the machine profile
+/// (D-263, Q9/Q24).
+///
+/// # Errors
+///
+/// Returns [`ProfileLoadError`] when the project root cannot be resolved, the
+/// selected path cannot be resolved or read, or it escapes the project root.
+pub fn load_project_engineering(
+    root_dir: &Path,
+    manifest: &Manifest,
+) -> Result<Option<ProjectEngineering>, ProfileLoadError> {
+    let Some(selected) = manifest.io.engineering.as_deref() else {
+        return Ok(None);
+    };
+    let (path, text) = load_project_file(root_dir, selected, "engineering configuration")?;
+    Ok(Some(ProjectEngineering {
+        selected: selected.to_owned(),
+        path,
+        text,
+    }))
+}
+
+fn load_project_file(
+    root_dir: &Path,
+    selected: &str,
+    kind: &str,
+) -> Result<(PathBuf, String), ProfileLoadError> {
     let canonical_root = std::fs::canonicalize(root_dir).map_err(|error| {
         ProfileLoadError::new(
             selected,
             format!(
-                "cannot resolve the project root `{}` for machine profile `{selected}`: {error}",
+                "cannot resolve the project root `{}` for {kind} `{selected}`: {error}",
                 root_dir.display()
             ),
         )
@@ -225,26 +275,22 @@ pub fn load_project_profile(
     let path = std::fs::canonicalize(root_dir.join(selected)).map_err(|error| {
         ProfileLoadError::new(
             selected,
-            format!("selected machine profile `{selected}` cannot be read: {error}"),
+            format!("selected {kind} `{selected}` cannot be read: {error}"),
         )
     })?;
     if !path.starts_with(&canonical_root) {
         return Err(ProfileLoadError::new(
             selected,
-            format!("selected machine profile `{selected}` resolves outside the project root"),
+            format!("selected {kind} `{selected}` resolves outside the project root"),
         ));
     }
     let text = std::fs::read_to_string(&path).map_err(|error| {
         ProfileLoadError::new(
             selected,
-            format!("selected machine profile `{selected}` cannot be read: {error}"),
+            format!("selected {kind} `{selected}` cannot be read: {error}"),
         )
     })?;
-    Ok(Some(ProjectProfile {
-        selected: selected.to_owned(),
-        path,
-        text,
-    }))
+    Ok((path, text))
 }
 
 /// Loads a project graph from `manifest_path`.

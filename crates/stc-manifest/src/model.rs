@@ -254,6 +254,12 @@ pub struct IoConfig {
     pub backend: IoBackend,
     /// Machine profile path used by hardware backends.
     pub config: Option<String>,
+    /// Durable EtherCAT engineering configuration path (D-263, Q9/Q24).
+    ///
+    /// The engineering file is the authoring source for the desired device
+    /// configuration; the selected profile carries its compiler-facing
+    /// projection. Both paths are project-relative.
+    pub engineering: Option<String>,
     /// File used by the `file` backend.
     pub file: Option<String>,
     /// Optional input image size in bytes.
@@ -273,6 +279,7 @@ impl Default for IoConfig {
         Self {
             backend: IoBackend::Null,
             config: None,
+            engineering: None,
             file: None,
             input_bytes: None,
             output_bytes: None,
