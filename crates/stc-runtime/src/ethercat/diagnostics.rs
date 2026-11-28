@@ -59,7 +59,12 @@ pub mod codes {
     pub const DC_SELECTION: &str = "STC-E-IO-ETH-023";
     /// A channel exposure is invalid for the selected effective entries.
     pub const CHANNEL_EXPOSURE: &str = "STC-E-IO-ETH-024";
-    // `STC-E-IO-ETH-025`-`029` are reserved for later engineering-configuration
+    /// A persisted engineering document uses a retired key or cannot be
+    /// canonicalized.
+    pub const CONFIG_PERSISTENCE: &str = "STC-E-IO-ETH-025";
+    /// Reading, writing or project-declaring the engineering document failed.
+    pub const CONFIG_IO: &str = "STC-E-IO-ETH-026";
+    // `STC-E-IO-ETH-027`-`029` are reserved for later engineering-configuration
     // diagnostics in this family.
 
     /// An object is neither ESI-declared nor reported by SDO Information.

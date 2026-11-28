@@ -67,6 +67,8 @@ fn diewu_configuration(capabilities: &PdoCapabilities) -> EngineeringConfigurati
                 digest: capabilities.digest.clone(),
             }),
             mailbox: MailboxFacts::from_mailbox(&capabilities.mailbox),
+            serial: None,
+            alias: None,
             selected: "default".into(),
             modes: vec![mode],
         }],

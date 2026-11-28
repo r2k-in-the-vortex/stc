@@ -8,12 +8,15 @@
 //! semantics: vendor meaning lives in the name, description and authored
 //! startup values and is never interpreted here.
 //!
-//! The desired configuration is a JSON draft in this phase, exactly like the
-//! phase-2 topology draft. The durable project schema declared by an `[io]` key
-//! is Phase 5 work (D-263, Q9/Q24); Phase 5 replaces the draft file and keeps
-//! the typed model.
+//! The desired configuration is the durable project file declared by
+//! `[io].engineering` (D-263, Q9/Q24). It is a deterministic JSON document with
+//! the `stc-ethercat-config/1` protocol; saving an unedited configuration
+//! reproduces the same bytes. The compiler-facing machine profile carries the
+//! selected mode's effective projection and is cross-checked against this file;
+//! the projection is never a second authoring source.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use stc_got::json::{self, Json};
 
@@ -658,6 +661,9 @@ impl StartupVerification {
 }
 
 /// A generic typed startup value.
+///
+/// Floating-point values keep their IEEE-754 bit pattern, so the persisted
+/// value round-trips exactly and the comparison stays total (D-274).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SdoValue {
     /// Boolean.
@@ -666,6 +672,10 @@ pub enum SdoValue {
     Unsigned(u64),
     /// Signed integer of the declared width.
     Signed(i64),
+    /// 32-bit IEEE-754 value as bits.
+    Float32(u32),
+    /// 64-bit IEEE-754 value as bits.
+    Float64(u64),
     /// UTF-8 text.
     Text(String),
     /// Wire-order bytes.
@@ -673,13 +683,136 @@ pub enum SdoValue {
 }
 
 impl SdoValue {
-    fn type_name(&self) -> &'static str {
+    /// A 32-bit float value.
+    #[must_use]
+    pub fn float32(value: f32) -> Self {
+        Self::Float32(value.to_bits())
+    }
+
+    /// A 64-bit float value.
+    #[must_use]
+    pub fn float64(value: f64) -> Self {
+        Self::Float64(value.to_bits())
+    }
+
+    /// The 32-bit float value, when this is one.
+    #[must_use]
+    pub fn as_float32(&self) -> Option<f32> {
+        match self {
+            Self::Float32(bits) => Some(f32::from_bits(*bits)),
+            _ => None,
+        }
+    }
+
+    /// The 64-bit float value, when this is one.
+    #[must_use]
+    pub fn as_float64(&self) -> Option<f64> {
+        match self {
+            Self::Float64(bits) => Some(f64::from_bits(*bits)),
+            _ => None,
+        }
+    }
+
+    /// Parses a typed literal for an explicit startup setting.
+    ///
+    /// Unsigned and signed integers also accept `0x` hexadecimal spellings;
+    /// bytes are wire-order pairs of hex digits with an optional `0x` prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the text does not encode a value of `ty`.
+    pub fn parse(ty: &str, text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let integer = || -> Option<i128> {
+            match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                Some(hex) => i128::from_str_radix(hex, 16).ok(),
+                None => text.parse::<i128>().ok(),
+            }
+        };
+        match ty {
+            "bool" => match text {
+                "true" => Ok(Self::Bool(true)),
+                "false" => Ok(Self::Bool(false)),
+                _ => Err(format!("`{text}` is not `true` or `false`")),
+            },
+            "unsigned" => integer()
+                .and_then(|value| u64::try_from(value).ok())
+                .map(Self::Unsigned)
+                .ok_or_else(|| format!("`{text}` is not an unsigned integer")),
+            "signed" => integer()
+                .and_then(|value| i64::try_from(value).ok())
+                .map(Self::Signed)
+                .ok_or_else(|| format!("`{text}` is not a signed integer")),
+            "f32" => text
+                .parse::<f32>()
+                .map(Self::float32)
+                .map_err(|_| format!("`{text}` is not a 32-bit float")),
+            "f64" => text
+                .parse::<f64>()
+                .map(Self::float64)
+                .map_err(|_| format!("`{text}` is not a 64-bit float")),
+            "string" => Ok(Self::Text(text.to_owned())),
+            "bytes" => {
+                let hex = text
+                    .strip_prefix("0x")
+                    .or_else(|| text.strip_prefix("0X"))
+                    .unwrap_or(text);
+                if hex.is_empty() || !hex.len().is_multiple_of(2) {
+                    return Err(format!("`{text}` is not wire-order hex bytes"));
+                }
+                let mut bytes = Vec::with_capacity(hex.len() / 2);
+                for pair in hex.as_bytes().chunks(2) {
+                    let pair = std::str::from_utf8(pair)
+                        .map_err(|_| format!("`{text}` is not wire-order hex bytes"))?;
+                    bytes.push(
+                        u8::from_str_radix(pair, 16)
+                            .map_err(|_| format!("`{text}` is not wire-order hex bytes"))?,
+                    );
+                }
+                Ok(Self::Bytes(bytes))
+            }
+            other => Err(format!(
+                "`{other}` is not a startup value type; use `bool`, `unsigned`, `signed`, `f32`, \
+                 `f64`, `string` or `bytes`"
+            )),
+        }
+    }
+
+    /// The persisted type name.
+    #[must_use]
+    pub fn type_name(&self) -> &'static str {
         match self {
             Self::Bool(_) => "bool",
             Self::Unsigned(_) => "unsigned",
             Self::Signed(_) => "signed",
+            Self::Float32(_) => "f32",
+            Self::Float64(_) => "f64",
             Self::Text(_) => "string",
             Self::Bytes(_) => "bytes",
+        }
+    }
+
+    /// Scalar spelling used by the compiler-facing profile projection.
+    ///
+    /// Bytes are `0x`-prefixed wire order and floating-point values use the
+    /// shortest round-trip decimal spelling; the `type` key disambiguates the
+    /// interpretation.
+    #[must_use]
+    pub fn profile_text(&self) -> String {
+        match self {
+            Self::Bool(value) => value.to_string(),
+            Self::Unsigned(value) => value.to_string(),
+            Self::Signed(value) => value.to_string(),
+            Self::Float32(bits) => f32::from_bits(*bits).to_string(),
+            Self::Float64(bits) => f64::from_bits(*bits).to_string(),
+            Self::Text(text) => text.clone(),
+            Self::Bytes(bytes) => {
+                let mut text = String::from("0x");
+                for byte in bytes {
+                    text.push_str(&format!("{byte:02x}"));
+                }
+                text
+            }
         }
     }
 
@@ -690,6 +823,7 @@ impl SdoValue {
             Self::Bool(value) => Json::Bool(*value),
             Self::Unsigned(value) => Json::unsigned(*value),
             Self::Signed(value) => Json::signed(*value),
+            Self::Float32(_) | Self::Float64(_) => Json::string(self.profile_text()),
             Self::Text(value) => Json::string(value.as_str()),
             Self::Bytes(bytes) => Json::Array(
                 bytes
@@ -959,6 +1093,10 @@ pub struct DeviceModeSet {
     pub position: u16,
     /// Exact identity basis.
     pub identity: DeviceIdentity,
+    /// Optional serial instance check; absent means no check (D-277).
+    pub serial: Option<u32>,
+    /// Optional alias instance check; absent means no check (D-277).
+    pub alias: Option<u16>,
     /// Accepted ESI source reference and digest.
     pub esi: Option<EsiReference>,
     /// Persisted CoE capability gates.
@@ -998,6 +1136,82 @@ impl DeviceModeSet {
                     "the selected mode is not stored",
                 )
             })
+    }
+
+    /// The explicitly selected mode, mutably.
+    fn selected_mode_mut(&mut self) -> Result<&mut Mode, EngineeringDiagnostic> {
+        let selected = self.selected.clone();
+        if selected.trim().is_empty() {
+            return Err(mode_error(
+                "mode.select",
+                &self.name,
+                self.position,
+                "an explicit selected mode",
+                "no mode is selected",
+            ));
+        }
+        let position = self.position;
+        let name = self.name.clone();
+        self.modes
+            .iter_mut()
+            .find(|mode| mode.name == selected)
+            .ok_or_else(|| {
+                mode_error(
+                    "mode.select",
+                    &name,
+                    position,
+                    &format!("a stored mode named `{selected}`"),
+                    "the selected mode is not stored",
+                )
+            })
+    }
+
+    /// Saves one startup setting into the selected mode (D-274).
+    ///
+    /// This is the explicit "save a commissioning value as a startup setting"
+    /// action: a live write is never persisted implicitly, and an alternate
+    /// mode stays inert because only the selected mode can be extended. The
+    /// whole resulting plan is revalidated before it is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selection, duplicate-id or startup-plan diagnostic that
+    /// rejects the operation.
+    pub fn save_startup(
+        &mut self,
+        operation: StartupOperation,
+    ) -> Result<&StartupOperation, EngineeringDiagnostic> {
+        let position = self.position;
+        let device = self.name.clone();
+        {
+            let mode = self.selected_mode_mut()?;
+            if mode
+                .startup
+                .iter()
+                .any(|existing| existing.id == operation.id)
+            {
+                return Err(mode_error(
+                    "startup.save",
+                    &device,
+                    position,
+                    "a unique startup operation id",
+                    &format!(
+                        "the selected mode `{}` already has an operation `{}`",
+                        mode.name, operation.id
+                    ),
+                ));
+            }
+            let mut candidate = mode.startup.clone();
+            candidate.push(operation.clone());
+            validate_startup(&candidate, position, &device)?;
+            mode.startup = candidate;
+        }
+        Ok(self
+            .modes
+            .iter()
+            .find(|mode| mode.name == self.selected)
+            .and_then(|mode| mode.startup.last())
+            .expect("the operation was appended"))
     }
 
     /// Validates the device's modes, selection, ESI reference and exposure.
@@ -1139,14 +1353,18 @@ impl DeviceModeSet {
     }
 
     /// The device as a desired-topology entry, for dense-position validation.
+    ///
+    /// The persisted optional serial/alias checks are carried through, so an
+    /// authored instance check is a hard check and an absent one stays
+    /// optional (D-277).
     #[must_use]
     pub fn configured_device(&self) -> ConfiguredDevice {
         ConfiguredDevice {
             name: self.name.clone(),
             position: self.position,
             identity: self.identity,
-            serial: None,
-            alias: None,
+            serial: self.serial,
+            alias: self.alias,
         }
     }
 
@@ -1167,6 +1385,14 @@ impl DeviceModeSet {
             (
                 "revision".into(),
                 Json::unsigned(u64::from(self.identity.revision)),
+            ),
+            (
+                "serial".into(),
+                Json::optional(self.serial.map(|value| Json::unsigned(u64::from(value)))),
+            ),
+            (
+                "alias".into(),
+                Json::optional(self.alias.map(|value| Json::unsigned(u64::from(value)))),
             ),
             (
                 "esi".into(),
@@ -1277,9 +1503,51 @@ impl EngineeringConfiguration {
     }
 
     /// Deterministic document text.
+    ///
+    /// Serialization is canonical: object keys are sorted, devices keep their
+    /// authoring order and optional absent fields are written as `null`, so
+    /// saving an unedited configuration reproduces the same bytes (D-263).
     #[must_use]
     pub fn to_text(&self) -> String {
         self.to_json().render()
+    }
+
+    /// Reads a project-persisted engineering configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns `STC-E-IO-ETH-026` when the file cannot be read and the parse
+    /// diagnostic when its content is rejected.
+    pub fn load(path: &Path) -> Result<Self, EngineeringDiagnostic> {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            EngineeringDiagnostic::new(
+                codes::CONFIG_IO,
+                "config.load",
+                "pass a readable engineering configuration file, or create one with `config save`",
+            )
+            .with_source(path.display().to_string())
+            .with_observed(format!("cannot read the configuration: {error}"))
+        })?;
+        Self::parse(&text)
+    }
+
+    /// Writes the canonical document text to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `STC-E-IO-ETH-026` when the file cannot be written. Validation
+    /// is a separate explicit step: persisting an invalid draft never silently
+    /// repairs it.
+    pub fn save(&self, path: &Path) -> Result<(), EngineeringDiagnostic> {
+        std::fs::write(path, self.to_text()).map_err(|error| {
+            EngineeringDiagnostic::new(
+                codes::CONFIG_IO,
+                "config.save",
+                "pass a writable configuration path inside the project root",
+            )
+            .with_source(path.display().to_string())
+            .with_observed(format!("cannot write the configuration: {error}"))
+        })
     }
 
     /// Parses an engineering configuration draft.
@@ -1438,6 +1706,7 @@ fn parse_device(value: &Json) -> Result<DeviceModeSet, EngineeringDiagnostic> {
                 "a position out of range",
             )
         })?;
+    reject_retired_keys(object, &name, position)?;
     reject_unknown_keys(
         object,
         &[
@@ -1446,6 +1715,8 @@ fn parse_device(value: &Json) -> Result<DeviceModeSet, EngineeringDiagnostic> {
             "vendor_id",
             "product_code",
             "revision",
+            "serial",
+            "alias",
             "esi",
             "mailbox",
             "selected",
@@ -1455,6 +1726,8 @@ fn parse_device(value: &Json) -> Result<DeviceModeSet, EngineeringDiagnostic> {
         &name,
         position,
     )?;
+    let serial = optional_u32_field(object, "serial", "config.parse", &name, position)?;
+    let alias = optional_u16_field(object, "alias", "config.parse", &name, position)?;
     let identity = DeviceIdentity::new(
         u32_field(object, "vendor_id", "config.parse", &name, position)?,
         u32_field(object, "product_code", "config.parse", &name, position)?,
@@ -1504,6 +1777,8 @@ fn parse_device(value: &Json) -> Result<DeviceModeSet, EngineeringDiagnostic> {
         name,
         position,
         identity,
+        serial,
+        alias,
         esi,
         mailbox,
         selected,
@@ -1513,6 +1788,7 @@ fn parse_device(value: &Json) -> Result<DeviceModeSet, EngineeringDiagnostic> {
 
 fn parse_mode(value: &Json, device: &str, position: u16) -> Result<Mode, EngineeringDiagnostic> {
     let object = object_value(value, "config.parse", device, position)?;
+    reject_retired_keys(object, device, position)?;
     reject_unknown_keys(
         object,
         &[
@@ -1794,6 +2070,20 @@ fn parse_startup(
     })
 }
 
+/// Parses a typed startup/observation value from its JSON projection.
+///
+/// # Errors
+///
+/// Returns the human-readable reason the value has the wrong shape for its
+/// declared `type`.
+pub fn sdo_value_from_json(value: &Json) -> Result<SdoValue, String> {
+    parse_sdo_value(value, "<value>", 0).map_err(|diagnostic| {
+        diagnostic
+            .observed
+            .unwrap_or_else(|| "invalid value".into())
+    })
+}
+
 fn parse_sdo_value(
     value: &Json,
     device: &str,
@@ -1820,8 +2110,21 @@ fn parse_sdo_value(
             "a value of another shape",
         )
     };
+    let float_text = || -> Option<String> {
+        raw.as_str()
+            .map(str::to_owned)
+            .or_else(|| raw.as_number().map(|value| value.to_string()))
+    };
     match kind.as_str() {
         "bool" => raw.as_bool().map(SdoValue::Bool).ok_or_else(observed),
+        "f32" => float_text()
+            .and_then(|text| text.trim().parse::<f32>().ok())
+            .map(SdoValue::float32)
+            .ok_or_else(observed),
+        "f64" => float_text()
+            .and_then(|text| text.trim().parse::<f64>().ok())
+            .map(SdoValue::float64)
+            .ok_or_else(observed),
         "unsigned" => signed_or_unsigned(raw)
             .and_then(|value| u64::try_from(value).ok())
             .map(SdoValue::Unsigned)
@@ -1849,7 +2152,8 @@ fn parse_sdo_value(
             "config.parse",
             device,
             position,
-            "a supported value type (`bool`, `unsigned`, `signed`, `string`, `bytes`)",
+            "a supported value type (`bool`, `unsigned`, `signed`, `f32`, `f64`, `string`, \
+             `bytes`)",
             &format!("type `{other}`"),
         )),
     }
@@ -1966,6 +2270,34 @@ fn reject_unknown_keys(
                      generic mode schema"
                 ),
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Keys WL-7 retired from the persisted schema (D-278, D-263).
+///
+/// A draft that still carries one is rejected instead of silently read, so a
+/// project cannot keep relying on a setting the runtime no longer honors.
+pub const RETIRED_KEYS: &[&str] = &["startup-timeout", "startup_timeout"];
+
+fn reject_retired_keys(
+    object: &BTreeMap<String, Json>,
+    device: &str,
+    position: u16,
+) -> Result<(), EngineeringDiagnostic> {
+    for key in RETIRED_KEYS {
+        if object.contains_key(*key) {
+            return Err(EngineeringDiagnostic::new(
+                codes::CONFIG_PERSISTENCE,
+                "config.parse",
+                "remove the retired key; the startup plan's per-operation timeout is the only \
+                 startup bound",
+            )
+            .with_device(device)
+            .with_position(position)
+            .with_expected("a document without retired keys")
+            .with_observed(format!("retired key `{key}`")));
         }
     }
     Ok(())
@@ -2112,6 +2444,32 @@ integer_field!(u16_field, u16, u16::MAX);
 integer_field!(u32_field, u32, u32::MAX);
 integer_field!(u64_field, u64, u64::MAX);
 integer_field!(i32_field, i32, i32::MAX);
+
+fn optional_u32_field(
+    object: &BTreeMap<String, Json>,
+    key: &str,
+    operation: &'static str,
+    device: &str,
+    position: u16,
+) -> Result<Option<u32>, EngineeringDiagnostic> {
+    match object.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(_) => u32_field(object, key, operation, device, position).map(Some),
+    }
+}
+
+fn optional_u16_field(
+    object: &BTreeMap<String, Json>,
+    key: &str,
+    operation: &'static str,
+    device: &str,
+    position: u16,
+) -> Result<Option<u16>, EngineeringDiagnostic> {
+    match object.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(_) => u16_field(object, key, operation, device, position).map(Some),
+    }
+}
 
 fn optional_u64_field(
     object: &BTreeMap<String, Json>,
@@ -2464,6 +2822,8 @@ mod tests {
                 digest: "digest".into(),
             }),
             mailbox: MailboxFacts::from_mailbox(&capabilities.mailbox),
+            serial: None,
+            alias: None,
             selected: "default".into(),
             modes: vec![mode()],
         }

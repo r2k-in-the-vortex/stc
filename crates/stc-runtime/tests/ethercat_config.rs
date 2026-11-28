@@ -178,6 +178,8 @@ fn device_set(capabilities: &PdoCapabilities, modes: Vec<Mode>, selected: &str) 
             digest: capabilities.digest.clone(),
         }),
         mailbox: MailboxFacts::from_mailbox(&capabilities.mailbox),
+        serial: None,
+        alias: None,
         selected: selected.into(),
         modes,
     }
