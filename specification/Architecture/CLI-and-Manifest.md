@@ -152,7 +152,7 @@ The implemented I/O overrides are exactly `--io` and `--io-file`. There is no `-
 runtime profile override: the profile selected by `[io].config` is embedded at build time and is
 authoritative. There is no `--io-ethercat-lib` flag either; the shim loader reads
 `STC_ETHERCAT_LIBRARY` (falling back to the platform library name). These gaps are recorded here
-and in [I/O Routing and Backends](IO-Routing-and-Backends.md) §2.3; WL-5.1 does not add a flag.
+and in [I/O Routing and Backends](IO-Routing-and-Backends.md) §2.4; WL-5.1 does not add a flag.
 
 ### 1.3 Exit codes
 
@@ -780,6 +780,10 @@ expect-trap = "STC_TRAP_DIV_ZERO"  # optional; a matching trap makes the test pa
   them from `AT` declarations when omitted. `[test] io` overrides the backend for test runs. The
   v2.0.0 machine-profile key `[io].config`, the profile schema (including Modbus in §2.2.1), and
   the route schema are fixed in [I/O Routing and Backends](IO-Routing-and-Backends.md).
+  `engineering` optionally names the durable EtherCAT engineering file (`stc-ethercat-config/1`)
+  that the selected profile's EtherCAT tables are projected from; it is relative to the project
+  root, must stay inside it, and is described in [I/O Routing and Backends](IO-Routing-and-Backends.md)
+  §2.3.
 - `[[io.devices]]` declares a device tree. `name` is unique; `kind` is an opaque string;
   `config` is opaque TOML copied to metadata. `[[io.devices.channels]]` is optional and gives the
   compiler enough information to validate hints (`name`, `direction`, `width`).

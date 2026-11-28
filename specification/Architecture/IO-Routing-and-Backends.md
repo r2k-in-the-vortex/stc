@@ -55,6 +55,10 @@ Modbus function codes.
   read the profile file at run time.
 - The compiler emits the effective device tree, the PDO/channel map, and the resolved routes.
   Route validation covers endpoint resolution, fan-in, direction, and width (§3).
+- `[io].engineering` optionally names the durable EtherCAT engineering configuration file
+  (§2.3). It is relative to the project root, must stay inside it, and is the authoring source
+  from which the selected profile's EtherCAT tables are projected. The profile remains the
+  compiler-facing file selected by `[io].config`.
 - `[io].config` and the route `kind` spellings are fixed by this contract. Metadata JSON key
   names and Rust type names are phase-1 implementation defaults; they do not change this
   contract.
@@ -151,12 +155,19 @@ Device table rules:
 `[[routes]]` is a top-level array in the same profile, not a key of `[device.<name>]`; §3
 defines it.
 
-**WL-7 amendment — identity schema (accepted 2026-11-21; implementation pending, D-277/D-278).**
+**WL-7 amendment — identity schema (accepted 2026-11-21; implemented in Phase 5, D-277/D-278).**
 For the WL-7 engineering schema, `position` must be unique and dense per master; `vendor`,
 `product` and `revision` are required exact values with no wildcard or range; `serial` is an
-optional hard runtime check and `alias` remains optional. `startup-timeout` is retired and is
-rejected rather than silently ignored. The existing static-profile fields remain valid until the
-Phase 5 schema change; a later conversion follows the cold-download rule (D-267).
+optional hard runtime check and `alias` remains optional. `startup-timeout` is retired: the
+engineering schema rejects it (`STC-E-IO-ETH-025`), and the profile parser rejects it from Phase 6
+on. The existing static-profile fields remain valid until that parser change; a later conversion
+follows the cold-download rule (D-267).
+
+The WL-7 profile keys `serial`, `mode` and `startup`, and the optional `width` on
+`[[device.<name>.pdo-channels]]`, are parsed by `stc-manifest` and validated offline. `mode`
+names the selected mode bundle; `startup` is the projection of the selected mode's ordered startup
+operations; `width` narrows a channel to a bit slice that fits beside its `bit` inside the
+referenced entry.
 
 - `syncs` mirrors the IgH slave PDO configuration: each `syncs` entry has `index`,
   `direction` (`input` or `output`), and `watchdog` (`enable` or `disable`); each `pdos` entry
@@ -181,7 +192,53 @@ Phase 5 schema change; a later conversion follows the cold-download rule (D-267)
 - The V2.0.0 profile model is static: an ESI parser, dynamic PDO discovery, and SDO-based device
   configuration are deferred (WL-7). The hand-maintained map is the contract.
 
-### 2.3 Precedence
+### 2.3 WL-7 engineering configuration
+
+The durable desired configuration is the engineering file named by `[io].engineering`, a JSON
+document with protocol `stc-ethercat-config/1`. It is the authoring source: identity, selected
+mode, named alternate mode bundles, the canonical PDO configuration with the declared-entry
+remap and the constraint facts needed for offline validation, channel exposure, the explicit DC
+selection with its factor-resolved effective values, and the ordered generic startup plan. It is
+reviewable offline and does not need the ESI to revalidate.
+
+- Identity and position are exact: one dense position per master, exact vendor/product/revision,
+  and optional `serial`/`alias` instance checks. Absent means no check; declared means a hard
+  check. Neither substitutes for position.
+- Exactly one mode bundle is `selected` per device. Alternates are persisted but inert until
+  explicitly selected; only the selected mode's PDO/channel/startup/DC projection reaches the
+  compiler-facing profile.
+- Generic startup operations form one ordered, required plan. Each operation names an object,
+  an explicit value type, an explicit `preop`/`safeop` state, a bounded timeout and a verification
+  policy (`none`, `best-effort`, `required`). Values are typed at parse time and stored with an
+  unambiguous spelling, so an unsigned `8` and a float `8.0` never alias. An operation that
+  addresses PDO assignment or mapping objects is rejected (`STC-E-IO-ETH-020`); PDO configuration
+  is applied only through the native PDO path.
+- The former fatal `startup-timeout` device field is retired from this schema. `startup-timeout`
+  and `startup_timeout` are rejected wherever they appear (`STC-E-IO-ETH-025`).
+- A missing or unreadable engineering file is `STC-E-IO-ETH-026`; schema, identity and semantic
+  errors are reported with the offending device and key. The same code covers a failure to write
+  the canonical form.
+
+Serialization is deterministic: objects are emitted with sorted keys, newline-separated, and an
+unedited load/save is byte-identical. `stc ethercat config save` writes that canonical form.
+`stc ethercat config project [--out <file>]` emits the compiler-facing profile text for the
+selected modes, and `stc ethercat config validate --profile <file>` cross-checks that projection
+against the engineering file, reporting `matches` or the differing fields.
+
+Comparison with observed state is policy-free. `stc ethercat config diff --observed-config
+<file>` compares a recorded observation (`stc-ethercat-observed/1`) and reports each check as
+`match`, `different`, `unverified` or `not applicable`; it exits non-zero when the configuration
+differs and never rewrites identity or topology. `stc ethercat config capture <out> --object
+<position>:<index>[:<subindex>]` copies selected observed values into a new engineering file as
+explicit startup operations, leaving the source untouched. `stc ethercat sdo save-startup`
+persists one commissioning value into the selected mode only when the engineer asks for it; a live
+read or write is never implicitly saved as desired configuration.
+
+Phase 5 consumes recorded observations only. Live identity, PDO and SDO reads through ABI 2, and
+therefore live diff and capture, land in Phase 7; until then those commands report the recorded
+document they were given.
+
+### 2.4 Precedence
 
 The effective device configuration is resolved field by field with this precedence, highest
 first:
