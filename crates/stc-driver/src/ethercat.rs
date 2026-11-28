@@ -24,10 +24,18 @@ use stc_got::json::Json;
 use stc_runtime::ethercat::api::{
     DescriptionSummary, EngineeringService, SdoReadResult, SdoWriteResult, SourceInspection,
 };
-use stc_runtime::ethercat::config::{ConfigurationReport, DcChoice, EngineeringConfiguration};
+use stc_runtime::ethercat::config::{
+    ConfigurationReport, DcChoice, EngineeringConfiguration, SdoValue, StartupAction,
+    StartupOperation, StartupState, StartupVerification,
+};
 use stc_runtime::ethercat::diagnostics::{EngineeringDiagnostic, codes};
+use stc_runtime::ethercat::diff::{
+    CaptureSelection, ConfigurationDiff, ObservedConfiguration, capture_startup_values,
+    compare_configuration,
+};
 use stc_runtime::ethercat::mock::MockEngineeringHost;
 use stc_runtime::ethercat::pdo::LivePdoState;
+use stc_runtime::ethercat::projection::ProfileProjection;
 use stc_runtime::ethercat::sdo::{self, ObjectAddress, ObjectDictionary, SdoData, SdoType};
 use stc_runtime::ethercat::setup::{DEFAULT_SESSION_FILE, SetupSession, SetupStatus};
 use stc_runtime::ethercat::topology::{
@@ -385,8 +393,244 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                 &bound_channels(invocation),
                 invocation.ethercat.cycle_ns.unwrap_or(1_000_000),
             );
-            emit_config_report(invocation, &report);
-            if report.is_valid() { 0 } else { 1 }
+            let mut code = if report.is_valid() { 0 } else { 1 };
+            match invocation.ethercat.profile.as_deref() {
+                None => emit_config_report(invocation, &report),
+                Some(path) => match cross_check_projection(&configuration, path) {
+                    Ok(differences) => {
+                        emit_projection_check(invocation, &report, path, &differences);
+                        if !differences.is_empty() {
+                            code = 1;
+                        }
+                    }
+                    Err(diagnostic) => return reject(&diagnostic),
+                },
+            }
+            code
+        }
+        EthercatAction::ConfigDiff => {
+            let configuration = match load_config(invocation) {
+                Ok(configuration) => configuration,
+                Err(diagnostic) => return reject(&diagnostic),
+            };
+            let observed = match load_observed_config(invocation) {
+                Ok(observed) => observed,
+                Err(diagnostic) => return reject(&diagnostic),
+            };
+            let diff = compare_configuration(&configuration, &observed);
+            emit_config_diff(invocation, &diff);
+            if diff.is_match() { 0 } else { 1 }
+        }
+        EthercatAction::ConfigCapture { output } => {
+            let mut configuration = match load_config(invocation) {
+                Ok(configuration) => configuration,
+                Err(diagnostic) => return reject(&diagnostic),
+            };
+            let observed = match load_observed_config(invocation) {
+                Ok(observed) => observed,
+                Err(diagnostic) => return reject(&diagnostic),
+            };
+            let target_ids: Vec<String> = invocation
+                .ethercat
+                .targets
+                .iter()
+                .map(|(position, index, subindex)| {
+                    format!("captured_{position}_0x{index:04x}_{subindex}")
+                })
+                .collect();
+            let selections: Vec<CaptureSelection> = invocation
+                .ethercat
+                .targets
+                .iter()
+                .zip(&target_ids)
+                .map(|((position, index, subindex), id)| CaptureSelection {
+                    position: *position,
+                    index: *index,
+                    subindex: *subindex,
+                    id: id.clone(),
+                })
+                .collect();
+            match capture_startup_values(&mut configuration, &observed, &selections, 1000) {
+                Ok(saved) => {
+                    if let Err(diagnostic) = configuration.save(Path::new(output)) {
+                        return reject(&diagnostic);
+                    }
+                    emit_startup_capture(invocation, output, &saved);
+                    0
+                }
+                Err(diagnostic) => reject(&diagnostic),
+            }
+        }
+        EthercatAction::ConfigSave => {
+            let configuration = match load_config(invocation) {
+                Ok(configuration) => configuration,
+                Err(diagnostic) => return reject(&diagnostic),
+            };
+            let path = invocation
+                .ethercat
+                .config
+                .as_deref()
+                .expect("validated by the parser");
+            match configuration.save(Path::new(path)) {
+                Ok(()) => {
+                    println!("saved {path}");
+                    0
+                }
+                Err(diagnostic) => reject(&diagnostic),
+            }
+        }
+        EthercatAction::ConfigProject => {
+            let configuration = match load_config(invocation) {
+                Ok(configuration) => configuration,
+                Err(diagnostic) => return reject(&diagnostic),
+            };
+            let projection = match ProfileProjection::from_configuration(&configuration) {
+                Ok(projection) => projection,
+                Err(diagnostic) => return reject(&diagnostic),
+            };
+            match &invocation.ethercat.out {
+                Some(path) => match std::fs::write(path, projection.to_text()) {
+                    Ok(()) => {
+                        println!("wrote {path}");
+                        0
+                    }
+                    Err(error) => {
+                        let diagnostic = EngineeringDiagnostic::new(
+                            codes::CONFIG_IO,
+                            "config.project",
+                            "pass a writable output path for the projection",
+                        )
+                        .with_source(path.as_str())
+                        .with_observed(format!("cannot write the projection: {error}"));
+                        reject(&diagnostic)
+                    }
+                },
+                None => {
+                    if invocation.format.is_json() {
+                        println!("{}", projection.to_json().render());
+                    } else {
+                        print!("{}", projection.to_text());
+                    }
+                    0
+                }
+            }
+        }
+        EthercatAction::SdoSaveStartup {
+            position,
+            index,
+            subindex,
+            value,
+        } => {
+            let mut configuration = match load_config(invocation) {
+                Ok(configuration) => configuration,
+                Err(diagnostic) => return reject(&diagnostic),
+            };
+            let (device, identity) =
+                match device_identity(&configuration, *position, "startup.save") {
+                    Ok(device) => device,
+                    Err(diagnostic) => return reject(&diagnostic),
+                };
+            let type_name = match invocation.ethercat.value_type.clone() {
+                Some(name) => name,
+                None => {
+                    let dictionary = match service.object_dictionary(
+                        *position,
+                        Some(identity),
+                        session(invocation).as_ref(),
+                    ) {
+                        Ok(dictionary) => dictionary,
+                        Err(diagnostic) => return reject(&diagnostic),
+                    };
+                    emit_warnings(&dictionary.warnings);
+                    let Some(object) = dictionary.object(*index, *subindex) else {
+                        return reject(&sdo::object_unavailable(
+                            "startup.save",
+                            &device,
+                            *position,
+                            *index,
+                            *subindex,
+                        ));
+                    };
+                    match SdoType::from_declaration(object.data_type.as_deref())
+                        .and_then(startup_type_name)
+                    {
+                        Some(name) => name.to_owned(),
+                        None => {
+                            return reject(&EngineeringDiagnostic::new(
+                                codes::CONFIG_PERSISTENCE,
+                                "startup.save",
+                                "pass `--type <name>` for an object without a declared scalar type",
+                            )
+                            .with_device(device.as_str())
+                            .with_position(*position)
+                            .with_object(*index, *subindex)
+                            .with_expected("a declared startup value type")
+                            .with_observed("no modelled scalar type"));
+                        }
+                    }
+                }
+            };
+            let parsed = match SdoValue::parse(&type_name, value) {
+                Ok(parsed) => parsed,
+                Err(reason) => {
+                    return reject(
+                        &sdo::value_error(
+                            "startup.save",
+                            &device,
+                            *position,
+                            *index,
+                            *subindex,
+                            "a value matching the declared type",
+                            &reason,
+                        )
+                        .with_expected(format!("a `{type_name}` value")),
+                    );
+                }
+            };
+            let Some(target) = configuration
+                .devices
+                .iter_mut()
+                .find(|configured| configured.position == *position)
+            else {
+                return reject(
+                    &EngineeringDiagnostic::new(
+                        codes::CONFIG_PERSISTENCE,
+                        "startup.save",
+                        "pass a configuration that defines the device at this position",
+                    )
+                    .with_position(*position),
+                );
+            };
+            let operation = StartupOperation {
+                id: format!("startup_{position}_0x{index:04x}_{subindex}"),
+                action: StartupAction::Write,
+                index: *index,
+                subindex: *subindex,
+                value: parsed,
+                state: match invocation.ethercat.state.as_deref() {
+                    Some("safeop") => StartupState::SafeOp,
+                    _ => StartupState::PreOp,
+                },
+                verify: match invocation.ethercat.verify.as_deref() {
+                    Some("none") => StartupVerification::None,
+                    Some("required") => StartupVerification::Required,
+                    _ => StartupVerification::BestEffort,
+                },
+                timeout_ms: invocation.ethercat.timeout_ms.unwrap_or(1000),
+            };
+            if let Err(diagnostic) = target.save_startup(operation.clone()) {
+                return reject(&diagnostic);
+            }
+            let path = invocation
+                .ethercat
+                .config
+                .as_deref()
+                .expect("validated by the parser");
+            if let Err(diagnostic) = configuration.save(Path::new(path)) {
+                return reject(&diagnostic);
+            }
+            emit_startup_saved(invocation, &device, *position, &operation, path);
+            0
         }
         EthercatAction::SetupEnter => {
             let master = invocation
@@ -626,6 +870,542 @@ fn bound_channels(invocation: &Invocation) -> BTreeMap<String, Vec<String>> {
         }
     }
     bound
+}
+
+fn load_observed_config(
+    invocation: &Invocation,
+) -> Result<ObservedConfiguration, EngineeringDiagnostic> {
+    let path = invocation
+        .ethercat
+        .observed_config
+        .as_deref()
+        .expect("validated by the parser");
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        EngineeringDiagnostic::new(
+            codes::CONFIG_IO,
+            "config.diff",
+            "record an observation and pass its readable JSON document",
+        )
+        .with_source(path)
+        .with_observed(format!("cannot read the observation: {error}"))
+    })?;
+    ObservedConfiguration::parse(&text)
+}
+
+fn startup_type_name(ty: SdoType) -> Option<&'static str> {
+    match ty {
+        SdoType::Bool => Some("bool"),
+        SdoType::I8 | SdoType::I16 | SdoType::I32 | SdoType::I64 => Some("signed"),
+        SdoType::U8 | SdoType::U16 | SdoType::U32 | SdoType::U64 => Some("unsigned"),
+        SdoType::F32 => Some("f32"),
+        SdoType::F64 => Some("f64"),
+        SdoType::String => Some("string"),
+        SdoType::Octets => Some("bytes"),
+    }
+}
+
+fn emit_config_diff(invocation: &Invocation, diff: &ConfigurationDiff) {
+    if invocation.format.is_json() {
+        println!("{}", diff.to_json().render());
+        return;
+    }
+    println!(
+        "master {}: {}",
+        diff.master,
+        if diff.is_match() {
+            "configuration matches"
+        } else {
+            "configuration differs"
+        }
+    );
+    for device in &diff.devices {
+        println!(
+            "  {} position {}: {}",
+            device.name,
+            device.position,
+            device.result.as_str()
+        );
+        for check in &device.checks {
+            let object = check.object.map_or_else(String::new, |(index, subindex)| {
+                format!(" 0x{index:04x}:{subindex}")
+            });
+            let expected = check.expected.as_deref().unwrap_or("-");
+            let observed = check.observed.as_deref().unwrap_or("-");
+            println!(
+                "    {:<12} {:<10}{:<12} expected: {expected}; observed: {observed}",
+                check.result.as_str(),
+                check.field,
+                object
+            );
+        }
+    }
+    for position in &diff.extra {
+        println!("  position {position}: observed but not configured");
+    }
+}
+
+fn emit_startup_capture(invocation: &Invocation, output: &str, saved: &[(u16, String)]) {
+    if invocation.format.is_json() {
+        let json = Json::object([
+            ("config".into(), Json::string(output)),
+            (
+                "saved".into(),
+                Json::Array(
+                    saved
+                        .iter()
+                        .map(|(position, id)| {
+                            Json::object([
+                                ("position".into(), Json::unsigned(u64::from(*position))),
+                                ("id".into(), Json::string(id.as_str())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]);
+        println!("{}", json.render());
+        return;
+    }
+    for (position, id) in saved {
+        println!("saved startup operation `{id}` at position {position}");
+    }
+    println!("wrote {output}");
+}
+
+fn emit_startup_saved(
+    invocation: &Invocation,
+    device: &str,
+    position: u16,
+    operation: &StartupOperation,
+    path: &str,
+) {
+    if invocation.format.is_json() {
+        let json = Json::object([
+            ("config".into(), Json::string(path)),
+            ("device".into(), Json::string(device)),
+            ("position".into(), Json::unsigned(u64::from(position))),
+            ("id".into(), Json::string(operation.id.as_str())),
+            ("index".into(), Json::unsigned(u64::from(operation.index))),
+            (
+                "subindex".into(),
+                Json::unsigned(u64::from(operation.subindex)),
+            ),
+            ("type".into(), Json::string(operation.value.type_name())),
+            ("value".into(), Json::string(operation.value.profile_text())),
+        ]);
+        println!("{}", json.render());
+        return;
+    }
+    println!(
+        "saved startup operation `{}` on {device} (0x{:04x}:{}) = {} {}\nwrote {path}",
+        operation.id,
+        operation.index,
+        operation.subindex,
+        operation.value.type_name(),
+        operation.value.profile_text()
+    );
+}
+
+/// One divergence between the engineering projection and the profile.
+struct ProjectionDifference {
+    device: String,
+    field: String,
+    expected: String,
+    observed: String,
+}
+
+/// Cross-checks the selected-mode projection against a machine profile.
+///
+/// Only the keys the projection owns are compared; profile keys the compiler
+/// owns (such as `watchdog` or `recovery-cycles`) are not projection output and
+/// are ignored. Profile devices the engineering file does not configure are
+/// left alone: the profile may address other backends.
+fn cross_check_projection(
+    configuration: &EngineeringConfiguration,
+    profile_path: &str,
+) -> Result<Vec<ProjectionDifference>, EngineeringDiagnostic> {
+    let text = std::fs::read_to_string(profile_path).map_err(|error| {
+        EngineeringDiagnostic::new(
+            codes::CONFIG_IO,
+            "config.cross-check",
+            "pass a readable machine profile to cross-check the projection",
+        )
+        .with_source(profile_path)
+        .with_observed(format!("cannot read the profile: {error}"))
+    })?;
+    let profile =
+        stc_manifest::parse_profile(&text, stc_span::FileId::new(0)).map_err(|errors| {
+            let detail = errors.first().map_or_else(
+                || "the profile is invalid".to_owned(),
+                |error| format!("{}: {}", error.code, error.message),
+            );
+            EngineeringDiagnostic::new(
+                codes::CONFIG_IO,
+                "config.cross-check",
+                "pass a valid machine profile to cross-check the projection",
+            )
+            .with_source(profile_path)
+            .with_observed(detail)
+        })?;
+    let projection = ProfileProjection::from_configuration(configuration)?;
+    let projected = projection.to_json();
+    let Some(projected_devices) = projected.as_object().and_then(|root| root.get("device")) else {
+        return Ok(Vec::new());
+    };
+    let Some(projected_devices) = projected_devices.as_object() else {
+        return Ok(Vec::new());
+    };
+    let mut differences = Vec::new();
+    for (name, expected) in projected_devices {
+        let Some(device) = profile.devices.iter().find(|device| &device.name == name) else {
+            differences.push(ProjectionDifference {
+                device: name.clone(),
+                field: "device".into(),
+                expected: "a profile device table".into(),
+                observed: "no profile device table".into(),
+            });
+            continue;
+        };
+        let observed = profile_device_json(&device.config);
+        let Some(expected_fields) = expected.as_object() else {
+            continue;
+        };
+        for (field, expected_value) in expected_fields {
+            let observed_value = observed
+                .as_object()
+                .and_then(|observed| observed.get(field))
+                .cloned()
+                .unwrap_or(Json::Null);
+            if &observed_value != expected_value {
+                differences.push(ProjectionDifference {
+                    device: name.clone(),
+                    field: field.clone(),
+                    expected: expected_value.render(),
+                    observed: observed_value.render(),
+                });
+            }
+        }
+    }
+    Ok(differences)
+}
+
+/// Normalizes one profile device table to the projection's value shape.
+fn profile_device_json(config: &stc_manifest::ConfigValue) -> Json {
+    let stc_manifest::ConfigValue::Table(table) = config else {
+        return Json::Object(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for key in ["master", "position", "serial", "alias"] {
+        if let Some(value) = table.get(key) {
+            out.insert(key.to_owned(), profile_number(value));
+        }
+    }
+    for key in ["vendor", "product", "revision"] {
+        if let Some(value) = table.get(key) {
+            out.insert(key.to_owned(), profile_index(value));
+        }
+    }
+    out.insert(
+        "mode".into(),
+        table
+            .get("mode")
+            .map_or(Json::Null, project_value),
+    );
+    out.insert(
+        "syncs".into(),
+        Json::Array(
+            profile_tables(table.get("syncs"))
+                .into_iter()
+                .map(|sync| {
+                    Json::object([
+                        (
+                            "index".into(),
+                            sync.get("index").map_or(Json::Null, profile_index),
+                        ),
+                        (
+                            "direction".into(),
+                            sync.get("direction")
+                                .map_or(Json::Null, project_value),
+                        ),
+                        (
+                            "pdos".into(),
+                            Json::Array(
+                                profile_tables(sync.get("pdos"))
+                                    .into_iter()
+                                    .map(|pdo| {
+                                        Json::object([
+                                            (
+                                                "index".into(),
+                                                pdo.get("index").map_or(Json::Null, profile_index),
+                                            ),
+                                            (
+                                                "entries".into(),
+                                                Json::Array(
+                                                    profile_tables(pdo.get("entries"))
+                                                        .into_iter()
+                                                        .map(|entry| {
+                                                            Json::object([
+                                                                (
+                                                                    "index".into(),
+                                                                    entry.get("index").map_or(
+                                                                        Json::Null,
+                                                                        profile_index,
+                                                                    ),
+                                                                ),
+                                                                (
+                                                                    "subindex".into(),
+                                                                    entry.get("subindex").map_or(
+                                                                        Json::Null,
+                                                                        profile_number,
+                                                                    ),
+                                                                ),
+                                                                (
+                                                                    "bits".into(),
+                                                                    entry.get("bits").map_or(
+                                                                        Json::Null,
+                                                                        profile_number,
+                                                                    ),
+                                                                ),
+                                                            ])
+                                                        })
+                                                        .collect(),
+                                                ),
+                                            ),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ])
+                })
+                .collect(),
+        ),
+    );
+    out.insert(
+        "pdo-channels".into(),
+        Json::Array(
+            profile_tables(table.get("pdo-channels"))
+                .into_iter()
+                .map(|channel| {
+                    let entry = channel.get("entry").and_then(profile_table);
+                    Json::object([
+                        (
+                            "name".into(),
+                            channel
+                                .get("name")
+                                .map_or(Json::Null, project_value),
+                        ),
+                        (
+                            "entry".into(),
+                            entry.map_or(Json::Null, |entry| {
+                                Json::object([
+                                    (
+                                        "index".into(),
+                                        entry.get("index").map_or(Json::Null, profile_index),
+                                    ),
+                                    (
+                                        "subindex".into(),
+                                        entry.get("subindex").map_or(Json::Null, profile_number),
+                                    ),
+                                ])
+                            }),
+                        ),
+                        (
+                            "bit".into(),
+                            channel.get("bit").map_or(Json::Null, profile_number),
+                        ),
+                        (
+                            "width".into(),
+                            channel.get("width").map_or(Json::Null, profile_number),
+                        ),
+                    ])
+                })
+                .collect(),
+        ),
+    );
+    out.insert(
+        "dc".into(),
+        table
+            .get("dc")
+            .and_then(profile_table)
+            .map_or(Json::Null, |dc| {
+                Json::object([
+                    (
+                        "assign-activate".into(),
+                        dc.get("assign-activate").map_or(Json::Null, profile_number),
+                    ),
+                    (
+                        "sync0-cycle".into(),
+                        dc.get("sync0-cycle").map_or(Json::Null, profile_number),
+                    ),
+                    (
+                        "sync0-shift".into(),
+                        dc.get("sync0-shift").map_or(Json::Null, profile_number),
+                    ),
+                    (
+                        "sync1-cycle".into(),
+                        dc.get("sync1-cycle").map_or(Json::Null, profile_number),
+                    ),
+                    (
+                        "sync1-shift".into(),
+                        dc.get("sync1-shift").map_or(Json::Null, profile_number),
+                    ),
+                ])
+            }),
+    );
+    out.insert(
+        "startup".into(),
+        Json::Array(
+            profile_tables(table.get("startup"))
+                .into_iter()
+                .map(|operation| {
+                    let field = |key: &str, number: bool| {
+                        operation.get(key).map_or(Json::Null, |value| {
+                            if number {
+                                profile_number(value)
+                            } else {
+                                project_value(value)
+                            }
+                        })
+                    };
+                    Json::object([
+                        ("id".into(), field("id", false)),
+                        ("action".into(), field("action", false)),
+                        ("index".into(), field("index", true)),
+                        ("subindex".into(), field("subindex", true)),
+                        ("type".into(), field("type", false)),
+                        ("value".into(), field("value", false)),
+                        ("state".into(), field("state", false)),
+                        ("verify".into(), field("verify", false)),
+                        ("timeout-ms".into(), field("timeout-ms", true)),
+                    ])
+                })
+                .collect(),
+        ),
+    );
+    Json::Object(out)
+}
+
+fn profile_table(
+    value: &stc_manifest::ConfigValue,
+) -> Option<&BTreeMap<String, stc_manifest::ConfigValue>> {
+    match value {
+        stc_manifest::ConfigValue::Table(table) => Some(table),
+        _ => None,
+    }
+}
+
+fn profile_tables(
+    value: Option<&stc_manifest::ConfigValue>,
+) -> Vec<&BTreeMap<String, stc_manifest::ConfigValue>> {
+    match value {
+        Some(stc_manifest::ConfigValue::Array(items)) => {
+            items.iter().filter_map(profile_table).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn project_value(value: &stc_manifest::ConfigValue) -> Json {
+    match value {
+        stc_manifest::ConfigValue::String(text) => Json::string(text.as_str()),
+        stc_manifest::ConfigValue::Integer(number) => Json::signed(*number),
+        stc_manifest::ConfigValue::Boolean(flag) => Json::Bool(*flag),
+        stc_manifest::ConfigValue::Datetime(text) => Json::string(text.as_str()),
+        stc_manifest::ConfigValue::Float(number) => Json::string(number.to_string()),
+        stc_manifest::ConfigValue::Array(items) => {
+            Json::Array(items.iter().map(project_value).collect())
+        }
+        stc_manifest::ConfigValue::Table(table) => Json::Object(
+            table
+                .iter()
+                .map(|(key, value)| (key.clone(), project_value(value)))
+                .collect(),
+        ),
+    }
+}
+
+fn profile_number(value: &stc_manifest::ConfigValue) -> Json {
+    match value {
+        stc_manifest::ConfigValue::Integer(number) => Json::signed(*number),
+        _ => project_value(value),
+    }
+}
+
+fn profile_index(value: &stc_manifest::ConfigValue) -> Json {
+    match value {
+        stc_manifest::ConfigValue::Integer(number) => Json::signed(*number),
+        stc_manifest::ConfigValue::String(text) => {
+            let text = text.trim();
+            let digits = text
+                .strip_prefix("0x")
+                .or_else(|| text.strip_prefix("0X"))
+                .or_else(|| text.strip_prefix("#x"))
+                .or_else(|| text.strip_prefix("#X"))
+                .unwrap_or(text);
+            match u64::from_str_radix(digits, 16) {
+                Ok(number) => Json::unsigned(number),
+                Err(_) => Json::string(text),
+            }
+        }
+        other => project_value(other),
+    }
+}
+
+fn emit_projection_check(
+    invocation: &Invocation,
+    report: &ConfigurationReport,
+    profile: &str,
+    differences: &[ProjectionDifference],
+) {
+    if invocation.format.is_json() {
+        let json = Json::object([
+            ("report".into(), report.to_json()),
+            (
+                "projection".into(),
+                Json::object([
+                    ("profile".into(), Json::string(profile)),
+                    ("match".into(), Json::Bool(differences.is_empty())),
+                    (
+                        "differences".into(),
+                        Json::Array(
+                            differences
+                                .iter()
+                                .map(|difference| {
+                                    Json::object([
+                                        ("device".into(), Json::string(difference.device.as_str())),
+                                        ("field".into(), Json::string(difference.field.as_str())),
+                                        (
+                                            "expected".into(),
+                                            Json::string(difference.expected.as_str()),
+                                        ),
+                                        (
+                                            "observed".into(),
+                                            Json::string(difference.observed.as_str()),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]),
+            ),
+        ]);
+        print!("{}", json.render());
+        return;
+    }
+    emit_config_report(invocation, report);
+    if differences.is_empty() {
+        println!("projection: matches {profile}");
+        return;
+    }
+    println!("projection: differs from {profile}");
+    for difference in differences {
+        println!(
+            "  {} {}: expected {}; observed {}",
+            difference.device, difference.field, difference.expected, difference.observed
+        );
+    }
 }
 
 fn load_topology(invocation: &Invocation) -> Result<Topology, EngineeringDiagnostic> {

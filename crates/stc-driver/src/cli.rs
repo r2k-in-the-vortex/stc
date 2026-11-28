@@ -88,6 +88,22 @@ pub(crate) struct EthercatOptions {
     pub(crate) pin_alias: bool,
     /// `--config <path>`: desired engineering configuration draft.
     pub(crate) config: Option<String>,
+    /// `--observed-config <path>`: recorded configuration observation.
+    pub(crate) observed_config: Option<String>,
+    /// `--profile <path>`: machine profile to cross-check the projection.
+    pub(crate) profile: Option<String>,
+    /// `--object <position:index:subindex>`: explicit capture target.
+    pub(crate) targets: Vec<(u16, u16, u8)>,
+    /// `--out <path>`: output path for `config project`.
+    pub(crate) out: Option<String>,
+    /// `--type <name>`: typed startup value spelling for `sdo save-startup`.
+    pub(crate) value_type: Option<String>,
+    /// `--state <preop|safeop>`: state a saved startup operation runs in.
+    pub(crate) state: Option<String>,
+    /// `--verify <none|best-effort|required>`: saved verification policy.
+    pub(crate) verify: Option<String>,
+    /// `--timeout-ms <ms>`: saved startup operation timeout.
+    pub(crate) timeout_ms: Option<u32>,
     /// `--bound-channel <device:channel>`: a channel `stc.toml` binds.
     pub(crate) bound_channels: Vec<String>,
     /// `--cycle-ns <ns>`: runtime cycle used to resolve declared DC factors.
@@ -172,6 +188,28 @@ pub(crate) enum EthercatAction {
     ConfigShow,
     /// Validate the desired engineering configuration offline.
     ConfigValidate,
+    /// Compare the desired configuration with a recorded observation.
+    ConfigDiff,
+    /// Capture recorded object values as startup settings.
+    ConfigCapture {
+        /// Output configuration path.
+        output: String,
+    },
+    /// Save the configuration in canonical form.
+    ConfigSave,
+    /// Print the compiler-facing projection of the selected modes.
+    ConfigProject,
+    /// Save one value as a startup setting of the selected mode.
+    SdoSaveStartup {
+        /// Machine slot the operation targets.
+        position: u16,
+        /// Object index.
+        index: u16,
+        /// Object subindex.
+        subindex: u8,
+        /// Typed literal.
+        value: String,
+    },
     /// Enter setup mode.
     SetupEnter,
     /// Leave setup mode.
@@ -722,14 +760,16 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
             other if other.starts_with("--output=") => {
                 hir_dump.output = Some(other["--output=".len()..].to_owned());
             }
-            "--verify" => {
+            "--verify" if command != Command::Ethercat => {
                 hir_dump.verify = Some(next_value(args, &mut index, "--verify")?);
             }
-            other if other.starts_with("--verify=") => {
+            other if command != Command::Ethercat && other.starts_with("--verify=") => {
                 hir_dump.verify = Some(other["--verify=".len()..].to_owned());
             }
-            "--out" => online.out = Some(next_value(args, &mut index, "--out")?),
-            other if other.starts_with("--out=") => {
+            "--out" if command != Command::Ethercat => {
+                online.out = Some(next_value(args, &mut index, "--out")?);
+            }
+            other if command != Command::Ethercat && other.starts_with("--out=") => {
                 online.out = Some(other["--out=".len()..].to_owned());
             }
             "--binary" => online.binary = Some(next_value(args, &mut index, "--binary")?),
@@ -921,6 +961,61 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
             }
             other if command == Command::Ethercat && other.starts_with("--config=") => {
                 ethercat.config = Some(other["--config=".len()..].to_owned());
+            }
+            "--observed-config" if command == Command::Ethercat => {
+                ethercat.observed_config = Some(next_value(args, &mut index, "--observed-config")?);
+            }
+            other if command == Command::Ethercat && other.starts_with("--observed-config=") => {
+                ethercat.observed_config = Some(other["--observed-config=".len()..].to_owned());
+            }
+            "--profile" if command == Command::Ethercat => {
+                ethercat.profile = Some(next_value(args, &mut index, "--profile")?);
+            }
+            other if command == Command::Ethercat && other.starts_with("--profile=") => {
+                ethercat.profile = Some(other["--profile=".len()..].to_owned());
+            }
+            "--object" if command == Command::Ethercat => {
+                let text = next_value(args, &mut index, "--object")?;
+                ethercat.targets.push(parse_capture_target(&text)?);
+            }
+            other if command == Command::Ethercat && other.starts_with("--object=") => {
+                ethercat
+                    .targets
+                    .push(parse_capture_target(&other["--object=".len()..])?);
+            }
+            "--out" if command == Command::Ethercat => {
+                ethercat.out = Some(next_value(args, &mut index, "--out")?);
+            }
+            other if command == Command::Ethercat && other.starts_with("--out=") => {
+                ethercat.out = Some(other["--out=".len()..].to_owned());
+            }
+            "--type" if command == Command::Ethercat => {
+                ethercat.value_type = Some(next_value(args, &mut index, "--type")?);
+            }
+            other if command == Command::Ethercat && other.starts_with("--type=") => {
+                ethercat.value_type = Some(other["--type=".len()..].to_owned());
+            }
+            "--state" if command == Command::Ethercat => {
+                ethercat.state = Some(next_value(args, &mut index, "--state")?);
+            }
+            other if command == Command::Ethercat && other.starts_with("--state=") => {
+                ethercat.state = Some(other["--state=".len()..].to_owned());
+            }
+            "--verify" if command == Command::Ethercat => {
+                ethercat.verify = Some(next_value(args, &mut index, "--verify")?);
+            }
+            other if command == Command::Ethercat && other.starts_with("--verify=") => {
+                ethercat.verify = Some(other["--verify=".len()..].to_owned());
+            }
+            "--timeout-ms" if command == Command::Ethercat => {
+                ethercat.timeout_ms = Some(parse_timeout_ms(&next_value(
+                    args,
+                    &mut index,
+                    "--timeout-ms",
+                )?)?);
+            }
+            other if command == Command::Ethercat && other.starts_with("--timeout-ms=") => {
+                ethercat.timeout_ms = Some(parse_timeout_ms(&other["--timeout-ms=".len()..])?);
             }
             "--bound-channel" if command == Command::Ethercat => {
                 ethercat
@@ -1160,6 +1255,51 @@ fn finish_ethercat(
             require_config(&ethercat)?;
             EthercatAction::ConfigValidate
         }
+        ("config", "diff", []) => {
+            require_config(&ethercat)?;
+            require_observed_config(&ethercat)?;
+            EthercatAction::ConfigDiff
+        }
+        ("config", "capture", [output]) if !output.trim().is_empty() => {
+            require_config(&ethercat)?;
+            require_observed_config(&ethercat)?;
+            if ethercat.targets.is_empty() {
+                return Err(
+                    "`stc ethercat config capture` needs at least one `--object \
+                     <position:index:subindex>`"
+                        .into(),
+                );
+            }
+            EthercatAction::ConfigCapture {
+                output: output.clone(),
+            }
+        }
+        ("config", "save", []) => {
+            require_config(&ethercat)?;
+            EthercatAction::ConfigSave
+        }
+        ("config", "project", []) => {
+            require_config(&ethercat)?;
+            EthercatAction::ConfigProject
+        }
+        ("sdo", "save-startup", [position, index, value]) => {
+            require_config(&ethercat)?;
+            EthercatAction::SdoSaveStartup {
+                position: parse_position(position)?,
+                index: parse_object_index(index)?,
+                subindex: 0,
+                value: value.clone(),
+            }
+        }
+        ("sdo", "save-startup", [position, index, subindex, value]) => {
+            require_config(&ethercat)?;
+            EthercatAction::SdoSaveStartup {
+                position: parse_position(position)?,
+                index: parse_object_index(index)?,
+                subindex: parse_subindex(subindex)?,
+                value: value.clone(),
+            }
+        }
         ("setup", "enter", []) => EthercatAction::SetupEnter,
         ("setup", "leave", []) => EthercatAction::SetupLeave,
         ("setup", "status", []) => EthercatAction::SetupStatus,
@@ -1223,15 +1363,78 @@ fn validate_ethercat_options(ethercat: &EthercatOptions) -> Result<(), String> {
             action,
             EthercatAction::ConfigShow
                 | EthercatAction::ConfigValidate
+                | EthercatAction::ConfigDiff
+                | EthercatAction::ConfigCapture { .. }
+                | EthercatAction::ConfigSave
+                | EthercatAction::ConfigProject
                 | EthercatAction::SdoList { .. }
                 | EthercatAction::SdoInspect { .. }
                 | EthercatAction::SdoRead { .. }
                 | EthercatAction::SdoWrite { .. }
+                | EthercatAction::SdoSaveStartup { .. }
         )
     {
         return Err(
-            "`--config` is only valid with `config show`, `config validate`, or `sdo`".into(),
+            "`--config` is only valid with `config show|validate|diff|capture|save|project` or \
+             `sdo`"
+                .into(),
         );
+    }
+    if ethercat.observed_config.is_some()
+        && !matches!(
+            action,
+            EthercatAction::ConfigDiff | EthercatAction::ConfigCapture { .. }
+        )
+    {
+        return Err(
+            "`--observed-config` is only valid with `config diff` or `config capture`".into(),
+        );
+    }
+    if ethercat.profile.is_some() && !matches!(action, EthercatAction::ConfigValidate) {
+        return Err("`--profile` is only valid with `config validate`".into());
+    }
+    if !ethercat.targets.is_empty() && !matches!(action, EthercatAction::ConfigCapture { .. }) {
+        return Err("`--object` is only valid with `config capture`".into());
+    }
+    if ethercat.out.is_some() && !matches!(action, EthercatAction::ConfigProject) {
+        return Err("`--out` is only valid with `config project`".into());
+    }
+    if (ethercat.value_type.is_some()
+        || ethercat.state.is_some()
+        || ethercat.verify.is_some()
+        || ethercat.timeout_ms.is_some())
+        && !matches!(action, EthercatAction::SdoSaveStartup { .. })
+    {
+        return Err(
+            "`--type`, `--state`, `--verify` and `--timeout-ms` are only valid with `sdo \
+             save-startup`"
+                .into(),
+        );
+    }
+    if let Some(value_type) = ethercat.value_type.as_deref()
+        && !matches!(
+            value_type,
+            "bool" | "unsigned" | "signed" | "f32" | "f64" | "string" | "bytes"
+        )
+    {
+        return Err(format!(
+            "`{value_type}` is not a startup value type; use `bool`, `unsigned`, `signed`, `f32`, \
+             `f64`, `string` or `bytes`"
+        ));
+    }
+    if let Some(state) = ethercat.state.as_deref()
+        && !matches!(state, "preop" | "safeop")
+    {
+        return Err(format!(
+            "`{state}` is not a startup state; use `preop` or `safeop`"
+        ));
+    }
+    if let Some(verify) = ethercat.verify.as_deref()
+        && !matches!(verify, "none" | "best-effort" | "required")
+    {
+        return Err(format!(
+            "`{verify}` is not a verification policy; use `none`, `best-effort` or `required`"
+        ));
     }
     if (!ethercat.bound_channels.is_empty() || ethercat.cycle_ns.is_some())
         && !matches!(action, EthercatAction::ConfigValidate)
@@ -1262,6 +1465,36 @@ fn require_config(ethercat: &EthercatOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn require_observed_config(ethercat: &EthercatOptions) -> Result<(), String> {
+    if ethercat.observed_config.is_none() {
+        return Err("`stc ethercat config` needs `--observed-config <file>`".into());
+    }
+    Ok(())
+}
+
+fn parse_capture_target(text: &str) -> Result<(u16, u16, u8), String> {
+    let parts: Vec<&str> = text.split(':').collect();
+    let [position, index, subindex] = parts.as_slice() else {
+        return Err(format!(
+            "`{text}` is not a capture target; use `<position>:<index>:<subindex>`"
+        ));
+    };
+    Ok((
+        parse_position(position)?,
+        parse_object_index(index)?,
+        parse_subindex(subindex)?,
+    ))
+}
+
+fn parse_timeout_ms(text: &str) -> Result<u32, String> {
+    match text.parse::<u32>() {
+        Ok(value) if (1..=600_000).contains(&value) => Ok(value),
+        _ => Err(format!(
+            "`{text}` is not a startup timeout; use milliseconds in 1..=600000"
+        )),
+    }
+}
+
 fn require_esi_dir(ethercat: &EthercatOptions) -> Result<(), String> {
     if ethercat.esi_dir.is_none() {
         return Err("`stc ethercat esi` needs `--esi-dir <dir>`".into());
@@ -1278,8 +1511,8 @@ fn require_topology(ethercat: &EthercatOptions) -> Result<(), String> {
 
 fn ethercat_usage() -> String {
     "`stc ethercat` needs `esi list|search|inspect`, `topology show|scan|diff|capture`, \
-     `slave inspect|pdos <position>`, `sdo list|inspect|read|write`, `config show|validate`, \
-     or `setup enter|leave|status`"
+     `slave inspect|pdos <position>`, `sdo list|inspect|read|write|save-startup`, \
+     `config show|validate|diff|capture|save|project`, or `setup enter|leave|status`"
         .into()
 }
 
@@ -2689,6 +2922,17 @@ fn print_help() {
          \x20              [--pin-serial] [--pin-alias] [--message-format human|json]\n\
          \x20 stc ethercat slave inspect <position> [--topology <file>] [--observed <file>]\n\
          \x20              [--session <path>] [--message-format human|json]\n\
+         \x20 stc ethercat sdo write <position> <index> [subindex] <value> --config <file>\n\
+         \x20 stc ethercat sdo save-startup <position> <index> [subindex] <value>\n\
+         \x20              --config <file> [--type <name>] [--state preop|safeop]\n\
+         \x20              [--verify none|best-effort|required] [--timeout-ms <1-600000>]\n\
+         \x20 stc ethercat config show|validate|save --config <file>\n\
+         \x20              [--profile <file>] [--bound-channel <device:channel>]...\n\
+         \x20              [--cycle-ns <ns>] [--message-format human|json]\n\
+         \x20 stc ethercat config diff --config <file> --observed-config <file>\n\
+         \x20 stc ethercat config capture <out> --config <file> --observed-config <file>\n\
+         \x20              --object <position:index:subindex>...\n\
+         \x20 stc ethercat config project --config <file> [--out <file>]\n\
          \x20 stc ethercat setup enter|leave|status [--session <path>] [--master <index>]\n\
          \x20 stc run [--manifest-path <stc.toml|dir>] [--locked] [--cycles <n>]\n\
          \x20         [--debug|--release]\n\
@@ -3776,6 +4020,203 @@ mod tests {
                 "<device>:<channel>",
             ),
             (vec!["ethercat", "slave", "pdos", "70000"], "position"),
+        ] {
+            let error = parse_error(&args);
+            assert!(error.contains(needle), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn ethercat_parses_project_persistence_and_startup_saving() {
+        let invocation = parse_ok(&[
+            "ethercat",
+            "config",
+            "diff",
+            "--config",
+            "c.json",
+            "--observed-config=o.json",
+        ]);
+        assert_eq!(invocation.ethercat.action, Some(EthercatAction::ConfigDiff));
+        assert_eq!(
+            invocation.ethercat.observed_config.as_deref(),
+            Some("o.json")
+        );
+
+        let invocation = parse_ok(&[
+            "ethercat",
+            "config",
+            "capture",
+            "saved.json",
+            "--config",
+            "c.json",
+            "--observed-config",
+            "o.json",
+            "--object",
+            "0:0x6060:1",
+            "--object=1:0x6061:0",
+        ]);
+        assert_eq!(
+            invocation.ethercat.action,
+            Some(EthercatAction::ConfigCapture {
+                output: "saved.json".into(),
+            })
+        );
+        assert_eq!(
+            invocation.ethercat.targets,
+            [(0, 0x6060, 1), (1, 0x6061, 0)]
+        );
+
+        assert_eq!(
+            parse_ok(&["ethercat", "config", "save", "--config", "c.json"])
+                .ethercat
+                .action,
+            Some(EthercatAction::ConfigSave)
+        );
+        let invocation = parse_ok(&[
+            "ethercat",
+            "config",
+            "project",
+            "--config",
+            "c.json",
+            "--out",
+            "io/bench.toml",
+        ]);
+        assert_eq!(
+            invocation.ethercat.action,
+            Some(EthercatAction::ConfigProject)
+        );
+        assert_eq!(invocation.ethercat.out.as_deref(), Some("io/bench.toml"));
+
+        let invocation = parse_ok(&[
+            "ethercat",
+            "sdo",
+            "save-startup",
+            "0",
+            "0x6060",
+            "1",
+            "8",
+            "--config",
+            "c.json",
+            "--type",
+            "unsigned",
+            "--state=safeop",
+            "--verify",
+            "required",
+            "--timeout-ms",
+            "2500",
+        ]);
+        assert_eq!(
+            invocation.ethercat.action,
+            Some(EthercatAction::SdoSaveStartup {
+                position: 0,
+                index: 0x6060,
+                subindex: 1,
+                value: "8".into(),
+            })
+        );
+        assert_eq!(invocation.ethercat.value_type.as_deref(), Some("unsigned"));
+        assert_eq!(invocation.ethercat.state.as_deref(), Some("safeop"));
+        assert_eq!(invocation.ethercat.verify.as_deref(), Some("required"));
+        assert_eq!(invocation.ethercat.timeout_ms, Some(2500));
+
+        for (args, needle) in [
+            (
+                vec![
+                    "ethercat",
+                    "config",
+                    "diff",
+                    "--config",
+                    "c.json",
+                    "--observed-config",
+                    "o.json",
+                    "--object",
+                    "0:0x6060:0",
+                ],
+                "--object",
+            ),
+            (
+                vec![
+                    "ethercat",
+                    "config",
+                    "show",
+                    "--config",
+                    "c.json",
+                    "--observed-config",
+                    "o.json",
+                ],
+                "--observed-config",
+            ),
+            (
+                vec![
+                    "ethercat", "config", "validate", "--config", "c.json", "--out", "p.toml",
+                ],
+                "--out",
+            ),
+            (
+                vec![
+                    "ethercat", "sdo", "write", "0", "0x6060", "8", "--config", "c.json", "--type",
+                    "unsigned",
+                ],
+                "--type",
+            ),
+            (
+                vec![
+                    "ethercat",
+                    "sdo",
+                    "save-startup",
+                    "0",
+                    "0x6060",
+                    "8",
+                    "--config",
+                    "c.json",
+                    "--type",
+                    "float",
+                ],
+                "startup value type",
+            ),
+            (
+                vec![
+                    "ethercat",
+                    "sdo",
+                    "save-startup",
+                    "0",
+                    "0x6060",
+                    "8",
+                    "--config",
+                    "c.json",
+                    "--timeout-ms",
+                    "0",
+                ],
+                "timeout",
+            ),
+            (
+                vec![
+                    "ethercat",
+                    "config",
+                    "capture",
+                    "saved.json",
+                    "--config",
+                    "c.json",
+                    "--observed-config",
+                    "o.json",
+                ],
+                "--object",
+            ),
+            (
+                vec![
+                    "ethercat",
+                    "config",
+                    "capture",
+                    "saved.json",
+                    "--config",
+                    "c.json",
+                    "--observed-config",
+                    "o.json",
+                    "--object",
+                    "0:70000:0",
+                ],
+                "object index",
+            ),
         ] {
             let error = parse_error(&args);
             assert!(error.contains(needle), "{args:?}: {error}");
