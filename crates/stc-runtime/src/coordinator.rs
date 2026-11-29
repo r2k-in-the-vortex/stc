@@ -1296,9 +1296,9 @@ fn no_backend(message: impl Into<String>) -> Error {
     Error::new(codes::BINDING_NO_BACKEND, message)
 }
 
-/// Returns the stable configuration hash over the profile, device tree,
-/// PDO/channel map, device-bound bindings, and routes
-/// (IO-Routing-and-Backends §7).
+/// Returns the stable configuration hash over the profile, engineering
+/// configuration, device tree, PDO/channel map, device-bound bindings, and
+/// routes (IO-Routing-and-Backends §7).
 ///
 /// Only bindings that attach a direct variable to a device channel take part:
 /// they define the backend range. Plain direct-variable bindings are excluded
@@ -1310,6 +1310,11 @@ pub(crate) fn configuration_hash(info: Option<&ModuleInfo>) -> String {
         if let Some(profile) = &info.profile {
             text.push_str("profile\0");
             text.push_str(&profile.digest);
+            text.push('\0');
+        }
+        if let Some(engineering) = &info.engineering {
+            text.push_str("engineering\0");
+            text.push_str(&engineering.digest);
             text.push('\0');
         }
         for route in &info.routes {
@@ -1760,6 +1765,21 @@ mod tests {
             configuration_hash(Some(&info)),
             configuration_hash(Some(&routed))
         );
+
+        // The engineering document digest is a persisted configuration input:
+        // a changed bundle requires a cold download even when the projection is
+        // unchanged (D-263, D-267).
+        info.engineering = Some(crate::module_info::EngineeringInfo {
+            path: "ethercat/engineering.json".into(),
+            protocol: crate::ethercat::config::CONFIG_PROTOCOL.into(),
+            digest: "0x5678".into(),
+            devices: Vec::new(),
+        });
+        let engineering = configuration_hash(Some(&info));
+        assert_ne!(engineering, hash);
+        let mut reauthored = info.clone();
+        reauthored.engineering.as_mut().expect("engineering").digest = "0x9abc".into();
+        assert_ne!(engineering, configuration_hash(Some(&reauthored)));
     }
 
     #[test]

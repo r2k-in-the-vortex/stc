@@ -153,7 +153,9 @@ pub use io_mqtt::MqttBackend;
 pub use loader::LoadedModule;
 pub use memory::{MemoryLimits, RootRegistry, RootStorage, TransientAllocator};
 pub use migration::{PlanDecision, validate_deployable, validate_plan};
-pub use module_info::{DirectBinding, ImageLayout, ModuleInfo};
+pub use module_info::{
+    DirectBinding, EngineeringDeviceInfo, EngineeringInfo, ImageLayout, ModuleInfo,
+};
 pub use run::{IoBackend, RunLoopError, RunOptions, run_loop};
 pub use scheduler::{TaskScheduler, TaskStatus};
 pub use state::{LoadOutcome as StateLoadOutcome, MismatchPolicy, RetainConfig, StateFailure};

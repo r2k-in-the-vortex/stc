@@ -143,6 +143,46 @@ pub struct ProfileInfo {
     pub devices: Vec<String>,
 }
 
+/// The embedded durable EtherCAT engineering configuration summary.
+///
+/// The runtime compares the digest and identities against the on-disk
+/// engineering file and the observed topology; it never reads the compiler's
+/// projection from here (D-263, D-267).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineeringInfo {
+    /// Project-relative engineering file path.
+    pub path: String,
+    /// Document protocol, for example `stc-ethercat-config/1`.
+    pub protocol: String,
+    /// SHA-256 digest of the canonical configuration text as `0x…`.
+    pub digest: String,
+    /// Configured devices, in authoring order.
+    pub devices: Vec<EngineeringDeviceInfo>,
+}
+
+/// One configured EtherCAT device's embedded identity and provenance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineeringDeviceInfo {
+    /// Logical device name, matching `[[io.devices]]`.
+    pub name: String,
+    /// Dense machine position.
+    pub position: u16,
+    /// Exact vendor id.
+    pub vendor: u32,
+    /// Exact product code.
+    pub product: u32,
+    /// Exact revision.
+    pub revision: u32,
+    /// Optional serial instance check.
+    pub serial: Option<u32>,
+    /// Optional alias instance check.
+    pub alias: Option<u16>,
+    /// Project-relative ESI source and its digest.
+    pub esi: Option<(String, String)>,
+    /// The explicitly selected mode bundle.
+    pub selected: String,
+}
+
 /// Byte sizes of the three process-image areas.
 ///
 /// The process image is contiguous: `%I` inputs, then `%Q` outputs, then `%M`
@@ -222,6 +262,8 @@ pub struct ModuleInfo {
     pub routes: Vec<RouteInfo>,
     /// Embedded machine profile, when the project selects one.
     pub profile: Option<ProfileInfo>,
+    /// Embedded engineering configuration, when the project selects one.
+    pub engineering: Option<EngineeringInfo>,
     /// I/O backend selected by the project.
     pub backend: crate::run::IoBackend,
     /// File used by the `file` backend, as written in `stc.toml`.
@@ -253,6 +295,7 @@ impl Default for ModuleInfo {
             devices: Vec::new(),
             routes: Vec::new(),
             profile: None,
+            engineering: None,
             backend: crate::run::IoBackend::Null,
             io_file: None,
             input_defaults: Vec::new(),
@@ -747,6 +790,7 @@ impl ModuleInfo {
         let devices = parse_devices(io.get("devices"))?;
         let routes = parse_routes(io.get("routes"))?;
         let profile = parse_profile(io.get("profile"))?;
+        let engineering = parse_engineering(io.get("engineering"))?;
         Ok(Self {
             inputs_bytes,
             outputs_bytes,
@@ -755,6 +799,7 @@ impl ModuleInfo {
             devices,
             routes,
             profile,
+            engineering,
             backend,
             io_file,
             input_defaults,
@@ -980,6 +1025,100 @@ fn parse_profile(value: Option<&Json>) -> Result<Option<ProfileInfo>> {
     }))
 }
 
+/// Parses the embedded engineering configuration summary.
+fn parse_engineering(value: Option<&Json>) -> Result<Option<EngineeringInfo>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if matches!(value, Json::Null) {
+        return Ok(None);
+    }
+    let object = value.as_object().ok_or_else(metadata_error)?;
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+            .ok_or_else(metadata_error)
+    };
+    let path = text("path")?;
+    let protocol = text("protocol")?;
+    let digest = text("digest")?;
+    let devices = object
+        .get("devices")
+        .and_then(Json::as_array)
+        .ok_or_else(metadata_error)?
+        .iter()
+        .map(|device| {
+            let device = device.as_object().ok_or_else(metadata_error)?;
+            let name = device
+                .get("name")
+                .and_then(Json::as_str)
+                .map(str::to_owned)
+                .ok_or_else(metadata_error)?;
+            let selected = device
+                .get("selected")
+                .and_then(Json::as_str)
+                .map(str::to_owned)
+                .ok_or_else(metadata_error)?;
+            let number = |key: &str| {
+                device
+                    .get(key)
+                    .and_then(Json::as_number)
+                    .and_then(|number| u32::try_from(number).ok())
+                    .ok_or_else(metadata_error)
+            };
+            let position = u16::try_from(number("position")?).map_err(|_| metadata_error())?;
+            let optional_u32 = |key: &str| match device.get(key) {
+                None | Some(Json::Null) => Ok(None),
+                Some(value) => value
+                    .as_number()
+                    .and_then(|number| u32::try_from(number).ok())
+                    .map(Some)
+                    .ok_or_else(metadata_error),
+            };
+            let serial = optional_u32("serial")?;
+            let alias = optional_u32("alias")?
+                .map(|alias| u16::try_from(alias).map_err(|_| metadata_error()))
+                .transpose()?;
+            let esi = match device.get("esi") {
+                None | Some(Json::Null) => None,
+                Some(esi) => {
+                    let esi = esi.as_object().ok_or_else(metadata_error)?;
+                    let source = esi
+                        .get("source")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned)
+                        .ok_or_else(metadata_error)?;
+                    let digest = esi
+                        .get("digest")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned)
+                        .ok_or_else(metadata_error)?;
+                    Some((source, digest))
+                }
+            };
+            Ok(EngineeringDeviceInfo {
+                name,
+                position,
+                vendor: number("vendor")?,
+                product: number("product")?,
+                revision: number("revision")?,
+                serial,
+                alias,
+                esi,
+                selected,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(EngineeringInfo {
+        path,
+        protocol,
+        digest,
+        devices,
+    }))
+}
+
 fn metadata_error() -> Error {
     Error::new(
         codes::MODULE_INVALID,
@@ -1112,6 +1251,68 @@ mod tests {
             binding.width_bits, 8,
             "a missing width defaults to one byte"
         );
+    }
+
+    #[test]
+    fn parses_the_embedded_engineering_summary() {
+        let info = ModuleInfo::parse(
+            r#"{
+                "io": {
+                    "image": {"inputs_bytes": 0, "outputs_bytes": 0, "markers_bytes": 0},
+                    "engineering": {
+                        "path": "ethercat/engineering.json",
+                        "protocol": "stc-ethercat-config/1",
+                        "digest": "0x1234",
+                        "devices": [{
+                            "name": "diewu",
+                            "position": 0,
+                            "vendor": 2965,
+                            "product": 66048,
+                            "revision": 1,
+                            "serial": null,
+                            "alias": 3,
+                            "esi": {"source": "esi/diewu.xml", "digest": "abc"},
+                            "selected": "digital"
+                        }]
+                    }
+                }
+            }"#,
+        )
+        .expect("metadata");
+        let engineering = info.engineering.expect("engineering summary");
+        assert_eq!(engineering.path, "ethercat/engineering.json");
+        assert_eq!(
+            engineering.protocol,
+            crate::ethercat::config::CONFIG_PROTOCOL
+        );
+        assert_eq!(engineering.digest, "0x1234");
+        let device = &engineering.devices[0];
+        assert_eq!(device.name, "diewu");
+        assert_eq!(device.position, 0);
+        assert_eq!(device.vendor, 2965);
+        assert_eq!(device.product, 66048);
+        assert_eq!(device.revision, 1);
+        assert_eq!(device.serial, None);
+        assert_eq!(device.alias, Some(3));
+        assert_eq!(device.selected, "digital");
+        assert_eq!(
+            device
+                .esi
+                .as_ref()
+                .map(|(source, digest)| (source.as_str(), digest.as_str())),
+            Some(("esi/diewu.xml", "abc"))
+        );
+
+        // The summary is required to be complete once present.
+        let incomplete = ModuleInfo::parse(
+            r#"{
+                "io": {
+                    "image": {"inputs_bytes": 0, "outputs_bytes": 0, "markers_bytes": 0},
+                    "engineering": {"path": "a.json", "protocol": "p", "digest": "0x1"}
+                }
+            }"#,
+        );
+        assert!(incomplete.is_err(), "a summary without devices is rejected");
     }
 
     #[test]
