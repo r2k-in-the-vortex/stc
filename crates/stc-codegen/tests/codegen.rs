@@ -582,6 +582,7 @@ fn project_options<'a>(
         }],
         bindings,
         profile: None,
+        engineering: None,
         routes: Vec::new(),
     };
     options.project.retain = stc_codegen::RetainMetadataOptions {

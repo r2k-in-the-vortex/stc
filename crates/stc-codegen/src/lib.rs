@@ -42,9 +42,10 @@ use stc_span::{FileId, SourceMap, Span};
 
 pub use launcher::{generate_launcher, generate_test_launcher};
 pub use metadata::{
-    ChannelMetadata, DebugCheckpointMetadata, DebugMetadata, DeviceMetadata, IoProfileMetadata,
-    IoRoute, IoRouteEndpoint, Json, Metadata, ProjectBinding, ProjectChannel,
-    RouteEndpointMetadata, RouteMetadata, VarAccessMetadata,
+    ChannelMetadata, DebugCheckpointMetadata, DebugMetadata, DeviceMetadata,
+    EngineeringDeviceMetadata, IoEngineeringMetadata, IoProfileMetadata, IoRoute, IoRouteEndpoint,
+    Json, Metadata, ProjectBinding, ProjectChannel, RouteEndpointMetadata, RouteMetadata,
+    VarAccessMetadata,
 };
 pub use module::{
     FunctionTarget, ModuleArtifacts, ModuleError, ModuleOptions, RootTarget, Severity, SlotBinding,
@@ -141,6 +142,8 @@ pub struct IoMetadataOptions {
     pub bindings: Vec<ProjectBinding>,
     /// Embedded machine profile, when `[io].config` selects one.
     pub profile: Option<IoProfileMetadata>,
+    /// Embedded engineering configuration, when `[io].engineering` selects one.
+    pub engineering: Option<IoEngineeringMetadata>,
     /// Profile routes to resolve against the HIR and device tree.
     pub routes: Vec<IoRoute>,
 }
@@ -153,6 +156,7 @@ impl Default for IoMetadataOptions {
             devices: Vec::new(),
             bindings: Vec::new(),
             profile: None,
+            engineering: None,
             routes: Vec::new(),
         }
     }

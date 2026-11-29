@@ -332,6 +332,48 @@ pub struct IoProfileMetadata {
     pub devices: Vec<String>,
 }
 
+/// The embedded durable EtherCAT engineering configuration summary.
+///
+/// The compiler never selects a mode or resolves an ESI; it embeds the
+/// authoritative document digest and the identity/provenance the runtime
+/// needs, so the artifact is self-contained (D-263, D-267, D-277).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IoEngineeringMetadata {
+    /// Project-relative engineering file path as selected by `[io].engineering`.
+    pub path: String,
+    /// Document protocol, for example `stc-ethercat-config/1`.
+    pub protocol: String,
+    /// SHA-256 digest of the canonical configuration text as `0x…`.
+    pub digest: String,
+    /// Configured devices, in authoring order.
+    pub devices: Vec<EngineeringDeviceMetadata>,
+}
+
+/// One configured EtherCAT device's identity and provenance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineeringDeviceMetadata {
+    /// Logical device name, matching `[[io.devices]]`.
+    pub name: String,
+    /// Dense machine position on the managed master.
+    pub position: u16,
+    /// Exact vendor id.
+    pub vendor: u32,
+    /// Exact product code.
+    pub product: u32,
+    /// Exact revision.
+    pub revision: u32,
+    /// Optional serial instance check.
+    pub serial: Option<u32>,
+    /// Optional alias instance check.
+    pub alias: Option<u16>,
+    /// Project-relative ESI source the configuration was authored against.
+    pub esi_source: Option<String>,
+    /// Digest of that ESI source.
+    pub esi_digest: Option<String>,
+    /// The explicitly selected mode bundle.
+    pub selected: String,
+}
+
 /// One `[[io.bindings]]` entry the compiler resolves against HIR.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectBinding {
@@ -400,6 +442,8 @@ pub struct IoMetadata {
     pub bindings: Vec<IoBindingMetadata>,
     /// Embedded machine profile, when `[io].config` selects one.
     pub profile: Option<IoProfileMetadata>,
+    /// Embedded engineering configuration, when `[io].engineering` selects one.
+    pub engineering: Option<IoEngineeringMetadata>,
     /// Resolved route graph from the profile.
     pub routes: Vec<RouteMetadata>,
     /// Resolved `VAR_ACCESS` declarations.
@@ -805,6 +849,53 @@ fn io_json(io: &IoMetadata) -> Json {
             ("text".into(), Json::String(profile.text.clone())),
         ])
     });
+    let engineering = io.engineering.as_ref().map_or(Json::Null, |engineering| {
+        let devices = engineering
+            .devices
+            .iter()
+            .map(|device| {
+                Json::object([
+                    (
+                        "alias".into(),
+                        device
+                            .alias
+                            .map_or(Json::Null, |value| Json::Number(i128::from(value))),
+                    ),
+                    (
+                        "esi".into(),
+                        match (&device.esi_source, &device.esi_digest) {
+                            (Some(source), Some(digest)) => Json::object([
+                                ("digest".into(), Json::String(digest.clone())),
+                                ("source".into(), Json::String(source.clone())),
+                            ]),
+                            _ => Json::Null,
+                        },
+                    ),
+                    ("name".into(), Json::String(device.name.clone())),
+                    ("position".into(), Json::Number(i128::from(device.position))),
+                    ("product".into(), Json::Number(i128::from(device.product))),
+                    ("revision".into(), Json::Number(i128::from(device.revision))),
+                    ("selected".into(), Json::String(device.selected.clone())),
+                    (
+                        "serial".into(),
+                        device
+                            .serial
+                            .map_or(Json::Null, |value| Json::Number(i128::from(value))),
+                    ),
+                    ("vendor".into(), Json::Number(i128::from(device.vendor))),
+                ])
+            })
+            .collect();
+        Json::object([
+            ("devices".into(), Json::Array(devices)),
+            ("digest".into(), Json::String(engineering.digest.clone())),
+            ("path".into(), Json::String(engineering.path.clone())),
+            (
+                "protocol".into(),
+                Json::String(engineering.protocol.clone()),
+            ),
+        ])
+    });
     Json::object([
         ("backend".into(), Json::String(io.backend.clone())),
         ("bindings".into(), Json::Array(bindings)),
@@ -823,6 +914,7 @@ fn io_json(io: &IoMetadata) -> Json {
             Json::String(io.output_defaults_hex.clone()),
         ),
         ("profile".into(), profile),
+        ("engineering".into(), engineering),
         ("routes".into(), Json::Array(routes)),
         ("var_access".into(), Json::Array(var_access)),
     ])

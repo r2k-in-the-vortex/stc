@@ -2993,6 +2993,7 @@ impl Lowerer<'_> {
                 devices,
                 bindings,
                 profile: self.options.project.io.profile.clone(),
+                engineering: self.options.project.io.engineering.clone(),
                 routes: self.routes.clone(),
                 var_access,
             },
