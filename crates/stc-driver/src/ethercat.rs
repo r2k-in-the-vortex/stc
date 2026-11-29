@@ -1107,9 +1107,7 @@ fn profile_device_json(config: &stc_manifest::ConfigValue) -> Json {
     }
     out.insert(
         "mode".into(),
-        table
-            .get("mode")
-            .map_or(Json::Null, project_value),
+        table.get("mode").map_or(Json::Null, project_value),
     );
     out.insert(
         "syncs".into(),
@@ -1124,8 +1122,7 @@ fn profile_device_json(config: &stc_manifest::ConfigValue) -> Json {
                         ),
                         (
                             "direction".into(),
-                            sync.get("direction")
-                                .map_or(Json::Null, project_value),
+                            sync.get("direction").map_or(Json::Null, project_value),
                         ),
                         (
                             "pdos".into(),
@@ -1191,9 +1188,7 @@ fn profile_device_json(config: &stc_manifest::ConfigValue) -> Json {
                     Json::object([
                         (
                             "name".into(),
-                            channel
-                                .get("name")
-                                .map_or(Json::Null, project_value),
+                            channel.get("name").map_or(Json::Null, project_value),
                         ),
                         (
                             "entry".into(),
