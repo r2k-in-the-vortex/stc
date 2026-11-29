@@ -413,6 +413,7 @@ code is never reused. The owning specification is normative if a summary here di
 | `STC-E-PROJECT-011` | lint configuration invalid, unknown code, or downgrades an error | CLI and Manifest §2.2 |
 | `STC-E-PROJECT-012` | `stc.renames.toml` cannot be read/parsed or has an invalid schema | CLI and Manifest §3.1 |
 | `STC-E-PROJECT-013` | rename history conflict, duplicate mapping, or cycle | CLI and Manifest §3.1 |
+| `STC-E-PROJECT-014` | a declared EtherCAT channel and its mapped PDO slice disagree: missing or extra `pdo-channels` mapping, direction, slice width, entry fit, byte alignment, or overlap | I/O Routing and Backends §2.2.1 |
 | `STC-E-LOCK-001` | lockfile missing under `--locked` | CLI and Manifest §3 |
 | `STC-E-LOCK-002` | lockfile out of date | CLI and Manifest §3 |
 | `STC-E-LOCK-003` | lockfile malformed or unsupported schema | CLI and Manifest §3 |

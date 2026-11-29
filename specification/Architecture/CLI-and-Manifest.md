@@ -783,7 +783,10 @@ expect-trap = "STC_TRAP_DIV_ZERO"  # optional; a matching trap makes the test pa
   `engineering` optionally names the durable EtherCAT engineering file (`stc-ethercat-config/1`)
   that the selected profile's EtherCAT tables are projected from; it is relative to the project
   root, must stay inside it, and is described in [I/O Routing and Backends](IO-Routing-and-Backends.md)
-  §2.3.
+  §2.3. Setting it requires `[io].config`: the build validates the file offline, cross-checks the
+  profile projection, and embeds the device identity, ESI reference and document digest. A
+  profile device field that is retired, such as `startup-timeout`, fails the build
+  (`STC-E-PROJECT-009`).
 - `[[io.devices]]` declares a device tree. `name` is unique; `kind` is an opaque string;
   `config` is opaque TOML copied to metadata. `[[io.devices.channels]]` is optional and gives the
   compiler enough information to validate hints (`name`, `direction`, `width`).

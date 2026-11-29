@@ -100,7 +100,6 @@ position = 0
 vendor = "0x00000b95"
 product = "0x00010200"
 revision = "0x00000001"
-startup-timeout = "5s"
 recovery-cycles = 3
 
 [[device.diewu.syncs]]
@@ -146,7 +145,7 @@ Device table rules:
 | `alias` | integer | Non-negative slave alias. |
 | `position` | integer | Non-negative ring position; distinct per device. |
 | `vendor`, `product`, `revision` | integer or hex string | Slave identity; string spellings are accepted for convenience and normalized before comparison. |
-| `startup-timeout` | duration string | Bound on reaching operational state and a healthy working counter. |
+| `startup-timeout` | — | **Retired by D-278.** No startup deadline exists; PLC cycles start after master activation. The profile parser rejects `startup-timeout` and `startup_timeout` as a retired key (`STC-E-PROJECT-009`). |
 | `recovery-cycles` | integer | Consecutive healthy exchanges required before the stale/fault state clears. |
 | `syncs` | array | Sync-manager, PDO, and entry tree, declared in order. |
 | `pdo-channels` | array | Logical channel name to PDO entry and start bit. |
@@ -159,9 +158,10 @@ defines it.
 For the WL-7 engineering schema, `position` must be unique and dense per master; `vendor`,
 `product` and `revision` are required exact values with no wildcard or range; `serial` is an
 optional hard runtime check and `alias` remains optional. `startup-timeout` is retired: the
-engineering schema rejects it (`STC-E-IO-ETH-025`), and the profile parser rejects it from Phase 6
-on. The existing static-profile fields remain valid until that parser change; a later conversion
-follows the cold-download rule (D-267).
+engineering schema rejects it (`STC-E-IO-ETH-025`), and from Phase 6 the profile parser rejects
+both spellings as a retired key (`STC-E-PROJECT-009`) with a migration message. A project that
+still declares it fails the build instead of silently losing the former deadline; removing the key
+changes the effective configuration and follows the cold-download rule (D-267).
 
 The WL-7 profile keys `serial`, `mode` and `startup`, and the optional `width` on
 `[[device.<name>.pdo-channels]]`, are parsed by `stc-manifest` and validated offline. `mode`
@@ -191,6 +191,31 @@ referenced entry.
   profile omits `dc` by owner decision.
 - The V2.0.0 profile model is static: an ESI parser, dynamic PDO discovery, and SDO-based device
   configuration are deferred (WL-7). The hand-maintained map is the contract.
+
+#### 2.2.1 Build-time channel and PDO validation
+
+When a profile device declares `pdo-channels`, the build checks every declared
+`[[io.devices.channels]]` channel against that post-remap process image and reports
+`STC-E-PROJECT-014` for each disagreement:
+
+- **One-to-one mapping.** Every declared channel must map to exactly one `pdo-channels` entry and
+every `pdo-channels` entry must map back to a declared channel; a missing or extra mapping is
+rejected.
+- **Direction.** The sync that owns the channel's entry fixes its direction; a channel declared
+`input` under an output sync (or the reverse) is rejected, and a declared `inout` channel is
+rejected for EtherCAT.
+- **Slice width.** The effective width is the profile's `width` when present and the declared
+channel width otherwise; a `width` that narrows a channel to a different slice than `stc.toml`
+declares is rejected. EtherCAT slices are 1, 8, 16 or 32 bits wide.
+- **Entry fit and alignment.** The slice must lie inside its entry and a slice wider than one bit
+must start on a byte boundary.
+- **Overlap.** Two channels mapped into the same entry must not share a bit range.
+
+Device and channel names are already unique in `stc.toml`, and the profile parser already rejects
+a duplicate `pdo-channels` name, an undeclared entry and a slice outside its entry. Validation runs
+at build time, needs no hardware and no ESI, and reports at the profile's device table. The runtime
+check at cold start (`STC-E-IO-ETH-007`) keeps its meaning for an artifact whose project surface is
+not re-validated.
 
 ### 2.3 WL-7 engineering configuration
 
@@ -237,6 +262,27 @@ read or write is never implicitly saved as desired configuration.
 Phase 5 consumes recorded observations only. Live identity, PDO and SDO reads through ABI 2, and
 therefore live diff and capture, land in Phase 7; until then those commands report the recorded
 document they were given.
+
+**Compiler integration (Phase 6).** A project build that sets `[io].engineering` loads that file
+and requires `[io].config` as well, because the selected-mode projection is the compiler-facing
+device surface: an engineering file without a profile is `STC-E-PROJECT-009`. Every configured
+device must be declared in `[[io.devices]]` with `kind = "ethercat"`; a missing or differently
+kinded declaration is also `STC-E-PROJECT-009`. The build then validates the document offline with
+no ESI resolution — `EngineeringConfiguration::validate` runs with an empty capability resolver, so
+only the persisted facts, identity, dense positions and declared-bound channel exposure are
+checked — and cross-checks the selected modes' projection against the parsed profile, reporting
+each differing device field and the `config project` remedy. A cross-check mismatch is
+`STC-E-PROJECT-009` because the profile is stale relative to its authoring source.
+
+A successful build embeds the engineering summary alongside the profile: the project-relative
+path, the document protocol, the SHA-256 digest of its canonical text, and per device the name,
+position, exact vendor/product/revision, optional serial and alias, the ESI source and digest the
+configuration was authored against, and the selected mode name. The digest covers topology,
+selection, PDO assignment/mapping and the declared-entry remap, startup operations, DC values,
+constraint facts and the ESI reference, so every persisted EtherCAT input reaches the artifact's
+effective-configuration hash (§7) and any change forces a cold download (D-267). Compiler
+projection is a pure function of the persisted document: no hardware, TwinCAT or vendor ESI
+directory is consulted, and the same inputs produce byte-identical metadata.
 
 ### 2.4 Precedence
 
@@ -1026,9 +1072,12 @@ The backend campaign is split so that frame-level evidence is gathered without p
   and parse as TOML, and embeds its canonical contents;
 - validates device and channel uniqueness, route endpoint resolution against the program and
   device tree, the fan-in rule, direction, and width;
+- consumes `[io].engineering` as persisted input: it validates identity, dense positions,
+  constraint facts and channel exposure offline, cross-checks the projection, and embeds the
+  summary and digest, without resolving an ESI, selecting a mode or touching a bus;
 - emits the effective device tree, PDO/channel map, and routes in metadata;
-- does not interpret PDO indices, sync managers, IgH, or Modbus, and adds no protocol-specific
-  field to the language or to generated code.
+- does not load IgH, speak EtherCAT or Modbus, or add a protocol-specific field to the language
+  or to generated code.
 
 **Runtime:**
 
@@ -1053,6 +1102,7 @@ within their family; unused numbers stay reserved, and human text is never parse
 | `STC-E-IO-BINDING-001` | A sink has more than one source (fan-in), or two routes/bindings claim the same output. |
 | `STC-E-IO-BINDING-002` | A route endpoint does not resolve, or its direction or width is invalid. |
 | `STC-E-IO-BINDING-003` | A route or device names a `kind` with no registered backend. |
+| `STC-E-PROJECT-014` | A declared EtherCAT channel disagrees with its mapped PDO slice at build time: missing or extra `pdo-channels` mapping, direction, slice width, entry fit, byte alignment, or overlap. `STC-E-IO-ETH-007` keeps its cold-start meaning. |
 | `STC-W-IO-ROUTE-001` | In a project that selects a machine profile, an unrouted direct `%I` variable keeps its declared/default value. |
 | `STC-W-IO-ROUTE-002` | In a project that selects a machine profile, an unrouted direct `%Q` variable is discarded. |
 | `STC-E-ESI-001`–`009` | ESI import/capability failures: missing/unreadable file or path outside the project root, unsupported version/construct or external resource, malformed input or resource-limit breach, ambiguous identity/revision selection, and a source/identity change requiring re-import. Emitted by the importer with the D-280 structured payload. |
