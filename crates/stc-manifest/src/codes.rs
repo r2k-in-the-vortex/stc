@@ -106,6 +106,7 @@ pub(crate) const KNOWN_CODES: &[&str] = &[
     "STC-E-PROJECT-011",
     "STC-E-PROJECT-012",
     "STC-E-PROJECT-013",
+    "STC-E-PROJECT-014",
     "STC-E-REF-001",
     "STC-E-REF-002",
     "STC-E-REF-003",

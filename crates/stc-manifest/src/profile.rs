@@ -35,7 +35,6 @@ const DEVICE_KEYS: &[&str] = &[
     "product",
     "revision",
     "serial",
-    "startup-timeout",
     "recovery-cycles",
     "mode",
     "startup",
@@ -63,6 +62,8 @@ const DEVICE_KEYS: &[&str] = &[
     "credentials",
     "last-will",
 ];
+/// Device keys retired by D-278; every spelling is rejected wherever it appears.
+const RETIRED_DEVICE_KEYS: &[&str] = &["startup-timeout", "startup_timeout"];
 const SYNC_KEYS: &[&str] = &["index", "direction", "watchdog", "pdos"];
 const PDO_KEYS: &[&str] = &["index", "entries"];
 const ENTRY_KEYS: &[&str] = &["index", "subindex", "bits"];
@@ -364,6 +365,38 @@ impl<'a> ProfileParser<'a> {
         profile
     }
 
+    /// Rejects unknown and retired device keys.
+    ///
+    /// A retired key is named explicitly instead of being reported as merely
+    /// unknown, so a v2.0.0 profile gets an actionable migration message
+    /// (D-278).
+    fn check_device_keys(&mut self, table: &dyn TableLike, owner: &str) {
+        for (key, _) in table.iter() {
+            let span = table
+                .get_key_value(key)
+                .map_or_else(|| self.span(None), |(_, item)| self.item_span(item));
+            if RETIRED_DEVICE_KEYS.contains(&key) {
+                self.error(
+                    "STC-E-PROJECT-009",
+                    format!(
+                        "{owner} `{key}` is retired (D-278); PLC cycles start after master \
+                         activation, so remove the key"
+                    ),
+                    span,
+                );
+            } else if !DEVICE_KEYS.contains(&key) {
+                self.error(
+                    "STC-E-PROJECT-009",
+                    format!(
+                        "unknown key `{key}` in {owner}; expected one of {}",
+                        render_keys(DEVICE_KEYS)
+                    ),
+                    span,
+                );
+            }
+        }
+    }
+
     fn check_unknown(&mut self, table: &dyn TableLike, owner: &str, keys: &[&str]) {
         for (key, _) in table.iter() {
             if !keys.contains(&key) {
@@ -402,7 +435,7 @@ impl<'a> ProfileParser<'a> {
                 continue;
             };
             let span = self.item_span(entry);
-            self.check_unknown(config, &format!("profile device `{name}`"), DEVICE_KEYS);
+            self.check_device_keys(config, &format!("profile device `{name}`"));
             self.validate_device(name, config);
             let value = self.config_table(config);
             devices.push(ProfileDevice {
@@ -454,18 +487,6 @@ impl<'a> ProfileParser<'a> {
         }
         if let Some(item) = table.get("startup") {
             self.parse_startup(device, item);
-        }
-        if let Some(item) = table.get("startup-timeout") {
-            match item.as_str().and_then(parse_duration) {
-                Some(_) => {}
-                None => self.error(
-                    "STC-E-PROJECT-009",
-                    format!(
-                        "profile device `{device}` `startup-timeout` must be a duration such as `5s`"
-                    ),
-                    self.item_span(item),
-                ),
-            }
         }
         if let Some(item) = table.get("recovery-cycles")
             && let Some(value) = item.as_integer()
@@ -1976,7 +1997,6 @@ product = "0x00010200"
 revision = 1
 serial = 305419896
 mode = "production"
-startup-timeout = "5s"
 recovery-cycles = 3
 
 [[device.diewu.syncs]]
@@ -2654,6 +2674,21 @@ product = "0x00010200"
 "#;
 
     #[test]
+    fn the_retired_startup_timeout_is_rejected() {
+        for key in ["startup-timeout", "startup_timeout"] {
+            let text = format!("{MINIMAL_DEVICE}{key} = \"5s\"\n");
+            let diagnostics = parse_profile(&text, file()).expect_err("retired key");
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == "STC-E-PROJECT-009"
+                        && diagnostic.message.contains("is retired (D-278)")),
+                "{diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
     fn device_field_mutations_are_rejected() {
         for text in [
             r#"
@@ -2680,7 +2715,7 @@ revision = [1]
 position = 0
 vendor = 1
 product = 2
-startup-timeout = "soon"
+startup-timeout = "5s"
 "#,
             r#"
 [device.diewu]

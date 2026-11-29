@@ -13,6 +13,7 @@
 
 mod codes;
 mod discover;
+mod exposure;
 mod glob;
 mod graph;
 mod host;
@@ -22,6 +23,7 @@ mod parse;
 mod profile;
 mod renames;
 
+pub use exposure::{PdoChannelExposure, pdo_channel_exposures};
 pub use graph::{
     LoadOptions, Package, PackageDependency, PackageId, ProfileLoadError, ProjectEngineering,
     ProjectError, ProjectGraph, ProjectProfile, load_project, load_project_engineering,
