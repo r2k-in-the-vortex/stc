@@ -336,9 +336,22 @@ impl TestProject {
     ) -> Result<TestBuildConfig, u8> {
         let mut profile_diagnostics = DiagnosticSink::new();
         let mut project_settings = build::ProjectSettings::from_manifest(&self.manifest);
-        if !project_settings.embed_profile(
+        let profile = match project_settings.embed_profile(
             &self.root_dir,
             &self.manifest,
+            &mut self.sources,
+            &mut profile_diagnostics,
+        ) {
+            Ok(profile) => profile,
+            Err(()) => {
+                report_sink(&profile_diagnostics, &self.sources, reporter, log);
+                return Err(crate::project::diagnostic_exit(&profile_diagnostics).max(1));
+            }
+        };
+        if !project_settings.embed_engineering(
+            &self.root_dir,
+            &self.manifest,
+            profile.as_ref(),
             &mut self.sources,
             &mut profile_diagnostics,
         ) {

@@ -466,9 +466,22 @@ fn prepare(
     request.manifest_clang = root.manifest.build.clang.clone();
     request.manifest_runtime = root.manifest.build.runtime.clone();
     request.project = build::ProjectSettings::from_manifest(&root.manifest);
-    if !request.project.embed_profile(
+    let profile = match request.project.embed_profile(
         &root.root_dir,
         &root.manifest,
+        &mut sources,
+        &mut diagnostics,
+    ) {
+        Ok(profile) => profile,
+        Err(()) => {
+            report_sink(&diagnostics, &sources, reporter, log);
+            return Err(diagnostic_exit(&diagnostics).max(1));
+        }
+    };
+    if !request.project.embed_engineering(
+        &root.root_dir,
+        &root.manifest,
+        profile.as_ref(),
         &mut sources,
         &mut diagnostics,
     ) {

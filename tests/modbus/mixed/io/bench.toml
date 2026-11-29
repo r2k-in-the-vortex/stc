@@ -18,7 +18,6 @@ position = 0
 vendor = "0x00000b95"
 product = "0x00010200"
 revision = 1
-startup-timeout = "10s"
 recovery-cycles = 3
 
 # SM0: output byte 0 (OUT0..OUT7), watchdog enabled.

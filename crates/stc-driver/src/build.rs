@@ -10,7 +10,7 @@
 //! CLI > `STC_*` environment > manifest > built-in default
 //! (CLI-and-Manifest §1.2).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use stc_driver::toolchain::system_link_args;
 use stc_got::{Digest32, Manifest, Rename};
 use stc_hir::HirCrate;
 use stc_manifest::{ChannelRef, ConfigValue, EmitKind, LibType, OptLevel};
+use stc_runtime::ethercat::config::EngineeringConfiguration;
 use stc_span::{SourceMap, Span};
 
 use crate::compat::CompatibilityReport;
@@ -104,6 +105,8 @@ pub(crate) struct ProjectSettings {
     pub bindings: Vec<stc_codegen::ProjectBinding>,
     /// Embedded machine profile selected by `[io].config`.
     pub profile: Option<stc_codegen::IoProfileMetadata>,
+    /// Embedded engineering configuration selected by `[io].engineering`.
+    pub engineering: Option<stc_codegen::IoEngineeringMetadata>,
     /// Effective routes from the embedded profile.
     pub routes: Vec<stc_codegen::IoRoute>,
 }
@@ -119,6 +122,7 @@ impl Default for ProjectSettings {
             devices: Vec::new(),
             bindings: Vec::new(),
             profile: None,
+            engineering: None,
             routes: Vec::new(),
         }
     }
@@ -167,6 +171,7 @@ impl ProjectSettings {
                 })
                 .collect(),
             profile: None,
+            engineering: None,
             routes: Vec::new(),
         }
     }
@@ -178,22 +183,23 @@ impl ProjectSettings {
     /// its effective routes. Profile device configuration is merged field by
     /// field over inline `[io.devices].config`; profile fields win.
     ///
-    /// Returns `false` after reporting diagnostics when the profile is
-    /// missing, escapes the project root, cannot be read, or is invalid.
+    /// Returns the parsed profile, or an error after reporting diagnostics
+    /// when the profile is missing, escapes the project root, cannot be read,
+    /// or is invalid.
     pub(crate) fn embed_profile(
         &mut self,
         root_dir: &Path,
         manifest: &stc_manifest::Manifest,
         sources: &mut SourceMap,
         diagnostics: &mut DiagnosticSink,
-    ) -> bool {
+    ) -> Result<Option<stc_manifest::Profile>, ()> {
         let loaded = match stc_manifest::load_project_profile(root_dir, manifest) {
             Ok(Some(loaded)) => loaded,
-            Ok(None) => return true,
+            Ok(None) => return Ok(None),
             Err(error) => {
                 let file = sources.add_file(error.selected.clone(), String::new());
                 diagnostics.error(error.code, error.message, Span::new(file, 0, 0));
-                return false;
+                return Err(());
             }
         };
         let selected = loaded.selected;
@@ -205,9 +211,12 @@ impl ProjectSettings {
                 for diagnostic in errors {
                     diagnostics.push(diagnostic);
                 }
-                return false;
+                return Err(());
             }
         };
+        if !validate_pdo_exposure(&profile, manifest, diagnostics) {
+            return Err(());
+        }
 
         let digest =
             stc_got::Digest32::from_bytes(stc_got::sha256::sha256(text.as_bytes())).to_hex();
@@ -241,8 +250,343 @@ impl ProjectSettings {
                 .map(|device| device.name.clone())
                 .collect(),
         });
+        Ok(Some(profile))
+    }
+
+    /// Loads `[io].engineering` and embeds the durable EtherCAT engineering
+    /// configuration (IO-Routing-and-Backends §2.2–§2.3, D-263, D-267).
+    ///
+    /// The engineering file is the authoring source; the selected machine
+    /// profile is its projection. The build parses the document, validates it
+    /// offline against the declared devices and their bound channels,
+    /// cross-checks the selected-mode projection against the profile, and
+    /// embeds the device identity, provenance and canonical digest the runtime
+    /// compares to decide a cold download.
+    ///
+    /// Returns `false` after reporting diagnostics when the document is
+    /// missing, escapes the project root, cannot be parsed, disagrees with the
+    /// manifest, or fails validation.
+    pub(crate) fn embed_engineering(
+        &mut self,
+        root_dir: &Path,
+        manifest: &stc_manifest::Manifest,
+        profile: Option<&stc_manifest::Profile>,
+        sources: &mut SourceMap,
+        diagnostics: &mut DiagnosticSink,
+    ) -> bool {
+        let loaded = match stc_manifest::load_project_engineering(root_dir, manifest) {
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => return true,
+            Err(error) => {
+                let file = sources.add_file(error.selected.clone(), String::new());
+                diagnostics.error(error.code, error.message, Span::new(file, 0, 0));
+                return false;
+            }
+        };
+        let selected = loaded.selected;
+        let text = loaded.text;
+        let file = sources.add_file(selected.clone(), text.clone());
+        let origin = Span::new(file, 0, 0);
+        let Some(profile) = profile else {
+            diagnostics.error(
+                "STC-E-PROJECT-009",
+                "`[io].engineering` requires `[io].config`: the selected-mode projection \
+                 carries the compiler-facing device tables"
+                    .to_owned(),
+                origin,
+            );
+            return false;
+        };
+        let configuration = match EngineeringConfiguration::parse(&text) {
+            Ok(configuration) => configuration,
+            Err(diagnostic) => {
+                diagnostics.error(diagnostic.code, diagnostic.message(), origin);
+                return false;
+            }
+        };
+        for device in &configuration.devices {
+            match manifest
+                .io
+                .devices
+                .iter()
+                .find(|declared| declared.name == device.name)
+            {
+                Some(declared) if declared.kind == "ethercat" => {}
+                Some(declared) => {
+                    diagnostics.error(
+                        "STC-E-PROJECT-009",
+                        format!(
+                            "engineering device `{}` is declared in `stc.toml` with kind `{}`; \
+                             expected `ethercat`",
+                            device.name, declared.kind
+                        ),
+                        origin,
+                    );
+                    return false;
+                }
+                None => {
+                    diagnostics.error(
+                        "STC-E-PROJECT-009",
+                        format!(
+                            "engineering device `{}` is not declared in `[[io.devices]]`",
+                            device.name
+                        ),
+                        origin,
+                    );
+                    return false;
+                }
+            }
+        }
+        let bound: BTreeMap<String, Vec<String>> = manifest
+            .io
+            .devices
+            .iter()
+            .map(|device| {
+                (
+                    device.name.clone(),
+                    device
+                        .channels
+                        .iter()
+                        .map(|channel| channel.name.clone())
+                        .collect(),
+                )
+            })
+            .collect();
+        let cycle_ns = manifest
+            .run
+            .cycle_time
+            .map_or(1_000_000, stc_manifest::DurationNs::as_nanos);
+        let report = configuration.validate(|_| None, &bound, cycle_ns);
+        if !report.is_valid() {
+            for diagnostic in &report.diagnostics {
+                diagnostics.error(diagnostic.code, diagnostic.message(), origin);
+            }
+            return false;
+        }
+        match crate::ethercat::projection_differences(&configuration, profile) {
+            Ok(differences) if differences.is_empty() => {}
+            Ok(differences) => {
+                for difference in differences {
+                    diagnostics.error(
+                        "STC-E-PROJECT-009",
+                        format!(
+                            "profile device `{}` `{}` is `{}` but the engineering projection is \
+                             `{}`; re-project the profile from `{selected}`",
+                            difference.device,
+                            difference.field,
+                            difference.observed,
+                            difference.expected
+                        ),
+                        origin,
+                    );
+                }
+                return false;
+            }
+            Err(diagnostic) => {
+                diagnostics.error(diagnostic.code, diagnostic.message(), origin);
+                return false;
+            }
+        }
+        let digest = stc_got::Digest32::from_bytes(stc_got::sha256::sha256(
+            configuration.to_text().as_bytes(),
+        ))
+        .to_hex();
+        self.engineering = Some(stc_codegen::IoEngineeringMetadata {
+            path: selected,
+            protocol: stc_runtime::ethercat::config::CONFIG_PROTOCOL.to_owned(),
+            digest,
+            devices: configuration
+                .devices
+                .iter()
+                .map(|device| stc_codegen::EngineeringDeviceMetadata {
+                    name: device.name.clone(),
+                    position: device.position,
+                    vendor: device.identity.vendor_id,
+                    product: device.identity.product_code,
+                    revision: device.identity.revision,
+                    serial: device.serial,
+                    alias: device.alias,
+                    esi_source: device.esi.as_ref().map(|esi| esi.source.clone()),
+                    esi_digest: device.esi.as_ref().map(|esi| esi.digest.clone()),
+                    selected: device.selected.clone(),
+                })
+                .collect(),
+        });
         true
     }
+}
+
+/// A channel slice occupied inside one PDO entry: `(bit, end, channel)`.
+type EntrySpans<'a> = BTreeMap<(u32, u8), Vec<(u32, u32, &'a str)>>;
+
+/// Validates declared device channels against the profile's PDO exposure
+/// (IO-Routing-and-Backends §2.2, D-273).
+///
+/// The profile is the compiler-facing projection of the selected mode, so its
+/// `pdo-channels` are the post-remap process image. Every declared channel
+/// must map to exactly one exposure with the same direction and slice width,
+/// and the slice must be byte-aligned, inside its entry and non-overlapping.
+/// These are the rules the runtime applies at cold start
+/// (`STC-E-IO-ETH-007`); catching them at build time is
+/// `STC-E-PROJECT-014`.
+fn validate_pdo_exposure(
+    profile: &stc_manifest::Profile,
+    manifest: &stc_manifest::Manifest,
+    diagnostics: &mut DiagnosticSink,
+) -> bool {
+    let mut valid = true;
+    for device in &profile.devices {
+        let exposures = stc_manifest::pdo_channel_exposures(&device.config);
+        if exposures.is_empty() {
+            continue;
+        }
+        let Some(declared) = manifest
+            .io
+            .devices
+            .iter()
+            .find(|declared| declared.name == device.name)
+        else {
+            continue;
+        };
+        let mut spans: EntrySpans<'_> = BTreeMap::new();
+        for exposure in &exposures {
+            let Some(channel) = declared
+                .channels
+                .iter()
+                .find(|channel| channel.name == exposure.name)
+            else {
+                valid = false;
+                diagnostics.error(
+                    "STC-E-PROJECT-014",
+                    format!(
+                        "profile device `{}` maps channel `{}`, which is not declared in \
+                         `[[io.devices.channels]]`",
+                        device.name, exposure.name
+                    ),
+                    device.span,
+                );
+                continue;
+            };
+            if exposure
+                .direction
+                .is_some_and(|direction| direction != channel.direction.as_str())
+            {
+                valid = false;
+                diagnostics.error(
+                    "STC-E-PROJECT-014",
+                    format!(
+                        "profile device `{}` channel `{}` is exposed as {} but declared as {}",
+                        device.name,
+                        channel.name,
+                        exposure.direction.unwrap_or("unknown"),
+                        channel.direction.as_str()
+                    ),
+                    device.span,
+                );
+            }
+            let width = exposure.width.unwrap_or(channel.width);
+            if exposure.width.is_some_and(|width| width != channel.width) {
+                valid = false;
+                diagnostics.error(
+                    "STC-E-PROJECT-014",
+                    format!(
+                        "profile device `{}` channel `{}` is a {width}-bit PDO slice but \
+                         `stc.toml` declares {} bits",
+                        device.name, channel.name, channel.width
+                    ),
+                    device.span,
+                );
+            }
+            if !matches!(width, 1 | 8 | 16 | 32) {
+                valid = false;
+                diagnostics.error(
+                    "STC-E-PROJECT-014",
+                    format!(
+                        "profile device `{}` channel `{}` is {width} bits wide; expected 1, 8, \
+                         16, or 32",
+                        device.name, channel.name
+                    ),
+                    device.span,
+                );
+                continue;
+            }
+            let Some(end) = exposure.bit.checked_add(width) else {
+                valid = false;
+                diagnostics.error(
+                    "STC-E-PROJECT-014",
+                    format!(
+                        "profile device `{}` channel `{}` bit range overflows",
+                        device.name, channel.name
+                    ),
+                    device.span,
+                );
+                continue;
+            };
+            if end > exposure.entry_bits {
+                valid = false;
+                diagnostics.error(
+                    "STC-E-PROJECT-014",
+                    format!(
+                        "profile device `{}` channel `{}` does not fit inside PDO entry \
+                         `0x{:04x}:{}`",
+                        device.name, channel.name, exposure.entry_index, exposure.entry_subindex
+                    ),
+                    device.span,
+                );
+                continue;
+            }
+            if width > 1 && exposure.bit % 8 != 0 {
+                valid = false;
+                diagnostics.error(
+                    "STC-E-PROJECT-014",
+                    format!(
+                        "profile device `{}` channel `{}` with width {width} is not byte-aligned \
+                         in its PDO entry",
+                        device.name, channel.name
+                    ),
+                    device.span,
+                );
+            }
+            let occupied = spans
+                .entry((exposure.entry_index, exposure.entry_subindex))
+                .or_default();
+            if let Some((_, _, other)) = occupied
+                .iter()
+                .find(|(start, other_end, _)| exposure.bit < *other_end && *start < end)
+            {
+                valid = false;
+                diagnostics.error(
+                    "STC-E-PROJECT-014",
+                    format!(
+                        "profile device `{}` channels `{}` and `{other}` overlap inside PDO entry \
+                         `0x{:04x}:{}`",
+                        device.name, channel.name, exposure.entry_index, exposure.entry_subindex
+                    ),
+                    device.span,
+                );
+            }
+            occupied.push((exposure.bit, end, exposure.name.as_str()));
+        }
+        let mut mapped = BTreeSet::new();
+        for exposure in &exposures {
+            mapped.insert(exposure.name.as_str());
+        }
+        for channel in &declared.channels {
+            if !mapped.contains(channel.name.as_str()) {
+                valid = false;
+                diagnostics.error(
+                    "STC-E-PROJECT-014",
+                    format!(
+                        "profile device `{}` declares channel `{}` with no `pdo-channels` \
+                         mapping in the selected mode",
+                        device.name, channel.name
+                    ),
+                    device.span,
+                );
+            }
+        }
+    }
+    valid
 }
 
 /// Converts a parsed profile endpoint into the codegen route endpoint.
@@ -715,6 +1059,7 @@ pub(crate) fn generate(
                 devices: request.project.devices.clone(),
                 bindings: request.project.bindings.clone(),
                 profile: request.project.profile.clone(),
+                engineering: request.project.engineering.clone(),
                 routes: request.project.routes.clone(),
             },
         },

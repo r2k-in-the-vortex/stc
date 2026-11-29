@@ -1007,11 +1007,11 @@ fn emit_startup_saved(
 }
 
 /// One divergence between the engineering projection and the profile.
-struct ProjectionDifference {
-    device: String,
-    field: String,
-    expected: String,
-    observed: String,
+pub(crate) struct ProjectionDifference {
+    pub(crate) device: String,
+    pub(crate) field: String,
+    pub(crate) expected: String,
+    pub(crate) observed: String,
 }
 
 /// Cross-checks the selected-mode projection against a machine profile.
@@ -1047,6 +1047,17 @@ fn cross_check_projection(
             .with_source(profile_path)
             .with_observed(detail)
         })?;
+    projection_differences(configuration, &profile)
+}
+
+/// Compares a selected-mode projection against a parsed machine profile.
+///
+/// A build cross-checks the persisted projection without re-reading the file;
+/// the CLI reads and parses first and then calls this function.
+pub(crate) fn projection_differences(
+    configuration: &EngineeringConfiguration,
+    profile: &stc_manifest::Profile,
+) -> Result<Vec<ProjectionDifference>, EngineeringDiagnostic> {
     let projection = ProfileProjection::from_configuration(configuration)?;
     let projected = projection.to_json();
     let Some(projected_devices) = projected.as_object().and_then(|root| root.get("device")) else {
