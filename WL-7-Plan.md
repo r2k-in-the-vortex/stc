@@ -2,13 +2,15 @@
 
 **Status:** Phase 0 approved by the owner on 2026-11-23. Revised proposal incorporating the owner's
 architectural direction, reviewed against the branch on 2026-11-15 and aligned to
-[Feature Development Workflow](workflows/FEATURE-DEVELOPMENT.md). Phases 1–5 are accepted on
+[Feature Development Workflow](workflows/FEATURE-DEVELOPMENT.md). Phases 1–6 are accepted on
 green CI runs (§14); Phase 3 was accepted on 2026-11-27 with the recorded capability limit
 (live PDO read-back and device-refused remap unavailable on the mailbox-less DIEWU, so effective
 configuration stays `unverified`). Phase 4 was accepted on 2026-11-28 with the same mailbox-less
 limitation (no live SDO value was read or written on the bench, and none is claimed). Phase 5 was
 accepted on 2026-11-28 with the durable engineering file, selected-mode projection and observed
-diff/capture commands (live reads land in Phase 7); Phase 6 is next.
+diff/capture commands (live reads land in Phase 7). Phase 6 was accepted on 2026-11-30 with the
+compiler/artifact integration (build-time `STC-E-PROJECT-014`, retired-key rejection, embedded
+engineering summary, Q26 hash coverage); Phase 7 is next.
 
 - Date: 2026-11-15
 - Branch: `WL-7`, branched from `v3.0.0-planning` at `7e053a4`
@@ -1267,6 +1269,8 @@ failing fixture and a passing fixture.
 retired-key tests, constraint-fact and remap compile tests, metadata
 inspection, cold-download/hash tests for every persisted EtherCAT configuration input (Q26), and
 updated CLI/manifest and conformance documents.
+
+Phase 6 is **accepted** on 2026-11-30; Phase 7 is next. See §14.
 
 ### Phase 7 — Runtime application and verification
 
