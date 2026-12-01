@@ -941,6 +941,7 @@ struct ParsedConfig {
 }
 
 struct RuntimeChannel {
+    device: usize,
     image: Option<ImageRange>,
     domain_bit: u64,
     width_bits: u32,
@@ -954,6 +955,9 @@ struct Active {
     channels: Vec<RuntimeChannel>,
     status_channels: Vec<StatusChannel>,
     device_count: usize,
+    /// Per-configured-device failure flags (Phase 7): a failed device is
+    /// isolated and does not enter OP.
+    failed_devices: Vec<bool>,
     dc_active: bool,
 }
 
@@ -1094,6 +1098,16 @@ impl EthercatBackend {
         // is not resized while the master is active.
         let data = unsafe { std::slice::from_raw_parts(active.domain_data, active.domain_size) };
         for channel in &active.channels {
+            // Phase 7 (D-278): a stale/isolated device's inputs are held and
+            // not refreshed from the domain; healthy devices keep copying.
+            if self
+                .device_stale
+                .get(channel.device)
+                .copied()
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let (Some(range), DIR_INPUT) = (channel.image, channel.direction) else {
                 continue;
             };
@@ -1133,6 +1147,15 @@ impl EthercatBackend {
         let data =
             unsafe { std::slice::from_raw_parts_mut(active.domain_data, active.domain_size) };
         for channel in &active.channels {
+            // Phase 7 (D-278): an isolated device's outputs are not applied.
+            if self
+                .device_stale
+                .get(channel.device)
+                .copied()
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let (Some(range), DIR_OUTPUT) = (channel.image, channel.direction) else {
                 continue;
             };
@@ -1267,17 +1290,31 @@ impl DeviceBackend for EthercatBackend {
                 "EtherCAT shim is not loaded",
             ));
         };
+        let failed_devices = active.failed_devices.clone();
         let exchange = exchange_cycle(&mut **shim, active);
+        if let Ok(snapshot) = &exchange {
+            self.snapshot = snapshot.clone();
+            // Phase 7 (D-278): per-device stale truth first, then summary.
+            if self.device_stale.len() == failed_devices.len() {
+                for (index, slot) in self.device_stale.iter_mut().enumerate() {
+                    *slot = failed_devices[index]
+                        || snapshot
+                            .slaves
+                            .get(index)
+                            .map_or(true, |slave| !slave.online || !slave.operational);
+                }
+            }
+        }
         let healthy = exchange
             .as_ref()
             .is_ok_and(|snapshot| is_healthy(snapshot, active.device_size()));
         let error = exchange.as_ref().err();
         self.note_health(healthy, error);
-        if let Ok(snapshot) = &exchange {
-            self.snapshot = snapshot.clone();
+        // Global stale is the summary of per-device stale (D-278).
+        if !self.faulted {
+            self.stale = self.device_stale.iter().any(|slot| *slot);
         }
         if !self.faulted
-            && !self.stale
             && let Err(message) = self.copy_inputs(image)
         {
             self.enter_fault(&message, None);
@@ -1405,14 +1442,9 @@ fn read_snapshot(
 }
 
 fn is_healthy(snapshot: &Snapshot, domain_size: usize) -> bool {
-    snapshot.master.link_up
-        && usize::try_from(snapshot.master.slaves_responding)
-            .is_ok_and(|responding| responding >= snapshot.slaves.len())
-        && snapshot
-            .slaves
-            .iter()
-            .all(|slave| slave.online && slave.operational)
-        && (domain_size == 0 || snapshot.domain.wc_state == WC_COMPLETE)
+    // Phase 7 (D-278): master-level health only. Per-device health is tracked
+    // separately; a missing/mismatched slave no longer fails the whole run.
+    snapshot.master.link_up && (domain_size == 0 || snapshot.domain.wc_state == WC_COMPLETE)
 }
 
 fn start_active(shim: &mut dyn EcShim, parsed: &ParsedConfig) -> Result<Active> {
@@ -1434,23 +1466,40 @@ fn build_active(
     shim.domain_create(master)
         .map_err(|error| Error::new(codes::ETH_ACTIVATE, error.message))?;
 
+    let device_count = parsed.devices.len();
+    let mut failed_devices = vec![false; device_count];
     let mut channels = Vec::new();
+    // Phase 7 (D-278): configure each device independently. A device that
+    // fails identity/configuration/PDO/DC is isolated: it receives no further
+    // writes and its channels are not registered, but the run continues and
+    // healthy devices still activate. Master open/activation stays fatal.
     for (index, device) in parsed.devices.iter().enumerate() {
         let slave = u32::try_from(index).unwrap_or(u32::MAX);
-        shim.slave_configure(master, slave, &device.desc)
-            .map_err(|error| Error::new(codes::ETH_SLAVE, error.message))?;
-        if !device.syncs.is_empty() {
-            shim.slave_configure_pdos(master, slave, &device.syncs, &device.pdos, &device.entries)
-                .map_err(|error| Error::new(codes::ETH_PDO, error.message))?;
-        }
-        if let Some(dc) = &device.dc {
-            shim.slave_configure_dc(master, slave, dc)
-                .map_err(|error| Error::new(codes::ETH_PDO, error.message))?;
+        let configured = shim.slave_configure(master, slave, &device.desc).is_ok()
+            && (device.syncs.is_empty()
+                || shim
+                    .slave_configure_pdos(
+                        master,
+                        slave,
+                        &device.syncs,
+                        &device.pdos,
+                        &device.entries,
+                    )
+                    .is_ok())
+            && device.dc.as_ref().map_or(true, |dc| {
+                shim.slave_configure_dc(master, slave, dc).is_ok()
+            });
+        if !configured {
+            failed_devices[index] = true;
+            continue;
         }
     }
 
     let mut registered: BTreeMap<(u32, u16, u8), (i32, u32)> = BTreeMap::new();
     for (index, device) in parsed.devices.iter().enumerate() {
+        if failed_devices[index] {
+            continue;
+        }
         let slave = u32::try_from(index).unwrap_or(u32::MAX);
         for channel in &device.channels {
             let key = (slave, channel.entry_index, channel.entry_subindex);
@@ -1488,6 +1537,7 @@ fn build_active(
                 ));
             };
             channels.push(RuntimeChannel {
+                device: index,
                 image: channel.image,
                 domain_bit,
                 width_bits: channel.width_bits,
@@ -1532,10 +1582,17 @@ fn build_active(
         domain_size,
         channels,
         status_channels: parsed.status_channels.clone(),
-        device_count: parsed.devices.len(),
-        dc_active: parsed.devices.iter().any(|device| device.dc.is_some()),
+        device_count,
+        failed_devices,
+        dc_active: parsed
+            .devices
+            .iter()
+            .enumerate()
+            .any(|(index, device)| !failed_devices[index] && device.dc.is_some()),
     };
-    wait_for_operational(shim, &active, parsed.startup_timeout)?;
+    // Phase 7 (D-278): startup-timeout is retired as a fatal gate; PLC
+    // cycles start after master activation even with missing/mismatched
+    // slaves. No blocking wait for every slave to reach OP.
     Ok(active)
 }
 
