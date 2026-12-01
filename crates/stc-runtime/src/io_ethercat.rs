@@ -54,6 +54,18 @@ pub mod codes {
     pub const ETH_STARTUP: &str = "STC-E-IO-ETH-008";
     /// A runtime fieldbus fault was observed; inputs are stale.
     pub const W_ETHERCAT_FAULT: &str = "STC-W-IO-ETH-003";
+    /// A device failed identity, configuration, startup, DC or OP and is
+    /// isolated: it does not enter OP, its outputs are not applied and its
+    /// inputs are held and marked stale (D-278, Phase 7).
+    pub const W_DEVICE_ISOLATED: &str = "STC-W-IO-ETH-004";
+    /// A configured DC reference clock is missing at runtime (D-278).
+    pub const W_MISSING_DC_REFERENCE: &str = "STC-W-IO-ETH-006";
+    /// The bus carries a slave the project does not configure (D-278).
+    pub const W_EXTRA_SLAVE: &str = "STC-W-IO-ETH-007";
+    /// A missing slave shifted downstream positions (D-278).
+    pub const W_DOWNSTREAM_SHIFT: &str = "STC-W-IO-ETH-008";
+    /// A required read-back or capability is unavailable at runtime (D-278).
+    pub const W_READ_BACK_UNAVAILABLE: &str = "STC-W-IO-ETH-010";
 }
 
 /// Environment variable naming the shim shared object (decision D-218).
@@ -964,6 +976,9 @@ pub struct EthercatBackend {
     snapshot: Snapshot,
     faulted: bool,
     stale: bool,
+    /// Per-device input-stale flags for status layout 2 (D-278, Phase 7).
+    /// `slave<N>.input_stale` is the per-cycle truth; `stale` is the summary.
+    device_stale: Vec<bool>,
     recovery_streak: u32,
     recovery_cycles: u32,
     recoveries: u64,
@@ -994,6 +1009,7 @@ impl EthercatBackend {
             snapshot: Snapshot::default(),
             faulted: false,
             stale: false,
+            device_stale: Vec::new(),
             recovery_streak: 0,
             recovery_cycles: DEFAULT_RECOVERY_CYCLES,
             recoveries: 0,
@@ -1030,6 +1046,9 @@ impl EthercatBackend {
             self.last_error_code = u32::try_from(code).unwrap_or(0);
         }
         self.stale = true;
+        for slot in &mut self.device_stale {
+            *slot = true;
+        }
         self.recovery_streak = 0;
         self.status.state = BackendState::Faulted;
     }
@@ -1207,6 +1226,7 @@ impl DeviceBackend for EthercatBackend {
         self.snapshot = Snapshot::default();
         self.faulted = false;
         self.stale = false;
+        self.device_stale = vec![false; config.devices.len()];
         self.recovery_streak = 0;
         self.recoveries = 0;
         self.last_error_code = 0;
@@ -1318,6 +1338,12 @@ impl DeviceBackend for EthercatBackend {
             self.snapshot.domain.working_counter.to_string(),
         );
         values.insert("input.stale".into(), u8::from(self.stale).to_string());
+        for (index, stale) in self.device_stale.iter().enumerate() {
+            values.insert(
+                format!("slave{index}.input_stale"),
+                u8::from(*stale).to_string(),
+            );
+        }
         values.insert("master.recoveries".into(), self.recoveries.to_string());
         values.insert("master.last_error".into(), self.last_error_code.to_string());
         values
