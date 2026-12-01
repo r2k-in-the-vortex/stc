@@ -25,9 +25,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define STC_EC_ABI_VERSION 1u
-#define STC_EC_ABI_NAME "stc-io-ethercat/1"
-#define STC_EC_SHIM_VERSION "stc-io-ethercat-shim/1 (IgH ecrt 1.6)"
+#define STC_EC_ABI_VERSION 2u
+#define STC_EC_ABI_NAME "stc-io-ethercat/2"
+#define STC_EC_SHIM_VERSION "stc-io-ethercat-shim/2 (IgH ecrt 1.6)"
 
 #if defined(_WIN32)
 #define STC_EC_API __declspec(dllexport)

@@ -18,10 +18,10 @@ fn configured_shim_resolves_the_versioned_abi_without_a_master() {
         return;
     };
     let info = probe_shim(Path::new(&path)).expect("shim must load and pass the ABI handshake");
-    assert_eq!(info.abi_version, 1);
-    assert_eq!(info.name, "stc-io-ethercat/1");
+    assert_eq!(info.abi_version, 2);
+    assert_eq!(info.name, "stc-io-ethercat/2");
     assert!(
-        info.shim_version.starts_with("stc-io-ethercat-shim/1"),
+        info.shim_version.starts_with("stc-io-ethercat-shim/2"),
         "unexpected shim version `{}`",
         info.shim_version
     );

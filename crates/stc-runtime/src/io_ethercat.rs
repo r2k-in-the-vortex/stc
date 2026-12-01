@@ -63,9 +63,9 @@ pub const SHIM_ENV: &str = "STC_ETHERCAT_LIBRARY";
 pub const SHIM_LIBRARY: &str = "libstc_io_ethercat.so";
 
 /// Versioned shim ABI implemented by `tools/ethercat/stc_ec_shim.h`.
-const SHIM_ABI_VERSION: u32 = 1;
+const SHIM_ABI_VERSION: u32 = 2;
 /// Exact shim ABI name expected by this loader.
-const SHIM_ABI_NAME: &str = "stc-io-ethercat/1";
+const SHIM_ABI_NAME: &str = "stc-io-ethercat/2";
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_RECOVERY_CYCLES: u32 = 3;
@@ -93,9 +93,9 @@ unsafe extern "C" {
 /// The shim's version handshake.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShimInfo {
-    /// Shim ABI version (`1`).
+    /// Shim ABI version (`2`).
     pub abi_version: u32,
-    /// Shim ABI name (`stc-io-ethercat/1`).
+    /// Shim ABI name (`stc-io-ethercat/2`).
     pub name: String,
     /// Human-readable shim build string.
     pub shim_version: String,
