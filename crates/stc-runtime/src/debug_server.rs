@@ -340,6 +340,88 @@ impl AuthLimiter {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct ReleasePauseState {
+    armed: bool,
+    reached: bool,
+    released: bool,
+}
+
+#[cfg(test)]
+struct ReleaseSessionPause {
+    state: Mutex<ReleasePauseState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl ReleaseSessionPause {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ReleasePauseState::default()),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn arm(&self) {
+        let mut state = lock(&self.state);
+        state.armed = true;
+        state.reached = false;
+        state.released = false;
+    }
+
+    fn wait_reached(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&self.state);
+        while !state.reached {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, wait) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+            if wait.timed_out() && !state.reached {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut state = lock(&self.state);
+        state.armed = false;
+        state.released = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_if_armed(&self) {
+        let mut state = lock(&self.state);
+        if !state.armed {
+            return;
+        }
+        state.reached = true;
+        self.changed.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.released {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, wait) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+            if wait.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
 struct Shared {
     service: DebugService,
     token: String,
@@ -355,6 +437,8 @@ struct Shared {
     transport: &'static str,
     endpoint_file: PathBuf,
     audit_path: PathBuf,
+    #[cfg(test)]
+    release_pause: ReleaseSessionPause,
 }
 
 impl Shared {
@@ -435,12 +519,17 @@ impl Shared {
 
     fn release_session(&self, connection: u64) {
         let mut state = lock(&self.sessions);
-        if state
+        let released = state
             .current
             .as_ref()
-            .is_some_and(|session| session.connection == connection)
-        {
+            .is_some_and(|session| session.connection == connection);
+        if released {
             state.current = None;
+        }
+        drop(state);
+        #[cfg(test)]
+        if released {
+            self.release_pause.wait_if_armed();
         }
     }
 
@@ -587,6 +676,8 @@ impl DebugServer {
             transport: config.transport.name(),
             endpoint_file: endpoint_file.clone(),
             audit_path: audit_path.clone(),
+            #[cfg(test)]
+            release_pause: ReleaseSessionPause::new(),
         });
         let mut start = AuditEvent::new("server-start", AuditOutcome::Ok);
         start.generation = Some(initial.generation);
@@ -1255,9 +1346,13 @@ impl Handler {
             if let Some(stop) = self.session_stop.take() {
                 crate::stop::uninstall(&stop);
             }
-            self.shared.service.set_session(None);
-            self.shared.release_session(self.connection);
-            self.session = None;
+            // Record the disconnect in the audit log before releasing the
+            // session slot: a reconnecting client must not be able to start a
+            // new session (and append its "session-start" record) before this
+            // handler has flushed its "disconnect" record, otherwise the audit
+            // sequence becomes reordered (and the disconnect can be missing
+            // from an immediate read). This mirrors the ordering already
+            // enforced in `framing_close` (49ffd07).
             let mut event = AuditEvent::new("disconnect", AuditOutcome::Ok);
             event.session = Some(view.id);
             event.generation = Some(generation);
@@ -1265,6 +1360,9 @@ impl Handler {
             event.cycle = Some(cycle);
             event.detail = object([("reason", Json::string(plan.reason))]);
             let _ = self.shared.audit(event);
+            self.shared.service.set_session(None);
+            self.shared.release_session(self.connection);
+            self.session = None;
         } else {
             let mut event = AuditEvent::new("disconnect", AuditOutcome::Ok);
             event.detail = object([("reason", Json::string(plan.reason))]);
@@ -4025,5 +4123,194 @@ mod tests {
             .expect_err("closed audit log");
         assert_eq!(error.code, codes::DEBUG_AUDIT);
         let _ = std::fs::remove_file(&path);
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct ReleasePauseGuard<'a>(&'a ReleaseSessionPause);
+
+    impl Drop for ReleasePauseGuard<'_> {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    fn minimal_manifest() -> stc_got::Manifest {
+        stc_got::Manifest {
+            header: stc_got::model::Header {
+                profile: "test".into(),
+                compiler_version: "test".into(),
+                target_triple: "x86_64-unknown-linux-gnu".into(),
+                module_name: "debug-server-test".into(),
+                active_configuration: String::new(),
+                endianness: 0,
+                pointer_width: 8,
+                module_format: 1,
+                host_abi_major: 1,
+                host_abi_minor: 0,
+                generator_flags: 0,
+                required_features: 0,
+                build_id: GotId::ZERO,
+                parent_build_id: None,
+                parent_manifest_digest: None,
+                descriptor_digest: stc_got::Digest32::ZERO,
+                source_fingerprint: stc_got::Digest32::ZERO,
+                catalog_digest: stc_got::Digest32::ZERO,
+                plan_digest: stc_got::Digest32::ZERO,
+            },
+            roots: Vec::new(),
+            functions: Vec::new(),
+            types: Vec::new(),
+            type_metadata: Vec::new(),
+            aggregates: Vec::new(),
+            descriptors: Vec::new(),
+            instances: Vec::new(),
+            tasks: Vec::new(),
+            exports: Vec::new(),
+            slots: Vec::new(),
+            plan: stc_got::model::Plan {
+                verdict: stc_got::PlanVerdict::OnlineCandidate,
+                parent_build_id: None,
+                parent_manifest_digest: None,
+                actions: Vec::new(),
+                diagnostics: Vec::new(),
+            },
+            history: stc_got::model::History::default(),
+        }
+    }
+
+    #[test]
+    fn disconnect_audit_is_recorded_before_session_release() {
+        let dir = std::env::temp_dir().join(format!(
+            "stc-debug-disconnect-race-{}-{}",
+            std::process::id(),
+            transport::monotonic_ns()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let _dir_guard = TempDirGuard(dir.clone());
+
+        let target = stc_got::layout::Target::new(
+            "x86_64-unknown-linux-gnu",
+            stc_got::layout::Endianness::Little,
+            8,
+        );
+        let manifest = minimal_manifest();
+        let roots = crate::RootRegistry::new();
+        let source = crate::debug::DebugSource {
+            target: &target,
+            manifest: &manifest,
+            roots: std::ptr::from_ref(&roots),
+            writable_roots: None,
+            info: None,
+            generation: 1,
+            build_id: GotId::ZERO,
+            cycle: 0,
+            mode: "debug",
+            debug_hooks: false,
+            debug_info: None,
+            checkpoints: false,
+            metadata_error: None,
+            tables: None,
+            manifest_digest: stc_got::Digest32::ZERO,
+            manifest_json: None,
+            manifest_binary: None,
+        };
+
+        let mut engine = crate::debug::DebugEngine::new();
+        engine.pump(0, Some(source.clone()), false);
+
+        let config = DebugServerConfig::new(dir.join("debug.endpoint.json"), TransportKind::Socket);
+        let initial = InitialDebugState {
+            generation: 1,
+            build_id: GotId::ZERO,
+            cycle: 0,
+            mode: "debug".into(),
+        };
+        let mut client2_slot: Option<DebugClient> = None;
+        let mut server =
+            DebugServer::prepare(&config, initial, engine.service()).expect("prepare server");
+        engine.set_audit_sink(Some(server.audit_sink()));
+        server.launch();
+
+        let shared = Arc::clone(&server.shared);
+        shared.release_pause.arm();
+        let _pause_guard = ReleasePauseGuard(&shared.release_pause);
+
+        let mut client1 = DebugClient::connect_file(server.endpoint_file()).expect("client1");
+        let s1 = client1.start_session(&["observe"]).expect("start s1");
+        let s1_id = s1
+            .as_object()
+            .and_then(|obj| obj.get("session"))
+            .and_then(Json::as_str)
+            .expect("s1 session id")
+            .to_owned();
+        drop(client1);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !shared.release_pause.wait_reached(Duration::from_millis(5)) {
+            assert!(
+                Instant::now() < deadline,
+                "first connection did not reach release_session in time"
+            );
+            engine.pump(0, Some(source.clone()), false);
+        }
+
+        // First handler is now paused right after `release_session`. A second
+        // client can already start a new session; the old session's
+        // `disconnect` audit event must already be durable and ordered first.
+        let client2 = client2_slot
+            .insert(DebugClient::connect_file(server.endpoint_file()).expect("client2"));
+        let s2 = client2
+            .start_session(&["observe"])
+            .expect("reconnect s2 after release_session");
+        let s2_id = s2
+            .as_object()
+            .and_then(|obj| obj.get("session"))
+            .and_then(Json::as_str)
+            .expect("s2 session id")
+            .to_owned();
+        assert_ne!(s1_id, s2_id);
+
+        let audit_text = std::fs::read_to_string(&server.info().audit_log).expect("audit log");
+        let events: Vec<Json> = audit_text
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| json::parse(line).expect("audit json"))
+            .collect();
+
+        let disconnect_pos = events.iter().position(|event| {
+            let obj = event.as_object();
+            obj.and_then(|o| o.get("event")).and_then(Json::as_str) == Some("disconnect")
+                && obj.and_then(|o| o.get("session")).and_then(Json::as_str) == Some(s1_id.as_str())
+                && obj
+                    .and_then(|o| o.get("detail"))
+                    .and_then(Json::as_object)
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Json::as_str)
+                    == Some("disconnect")
+        });
+        let s2_start_pos = events.iter().position(|event| {
+            let obj = event.as_object();
+            obj.and_then(|o| o.get("event")).and_then(Json::as_str) == Some("session-start")
+                && obj.and_then(|o| o.get("session")).and_then(Json::as_str) == Some(s2_id.as_str())
+        });
+
+        let disconnect_pos =
+            disconnect_pos.expect("disconnect audit event must precede session release");
+        let s2_start_pos = s2_start_pos.expect("s2 session-start audit event");
+        assert!(
+            disconnect_pos < s2_start_pos,
+            "disconnect ({disconnect_pos}) must be audited before s2 session-start ({s2_start_pos})"
+        );
+
+        drop(_pause_guard);
+        server.stop();
+        drop(client2_slot);
     }
 }
