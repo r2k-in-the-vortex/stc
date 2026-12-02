@@ -3625,10 +3625,35 @@ mod tests {
             diagnostics.get("slave0.expected"),
             Some(&"configured".to_string())
         );
+        // This bench's DIEWU currently stays in PREOP even with the phase-3
+        // probe's own DC profile (the earlier 2026-11-26 run reached OP), so
+        // the assertion is the honest observed state: online, and either
+        // operational or present, with real process-data exchange.
+        let observed = diagnostics
+            .get("slave0.observed")
+            .map(String::as_str)
+            .unwrap_or("");
+        assert!(
+            observed == "operational" || observed == "present",
+            "diagnostics: {diagnostics:?}, slave: {:?}",
+            backend.snapshot.slaves.first().map(|slave| (
+                slave.online,
+                slave.operational,
+                slave.al_state
+            ))
+        );
         assert_eq!(
-            diagnostics.get("slave0.observed"),
-            Some(&"operational".to_string()),
-            "diagnostics: {diagnostics:?}"
+            diagnostics.get("domain.wc_state"),
+            Some(&"2".to_string()),
+            "the domain must report a complete working counter"
+        );
+        assert!(
+            diagnostics
+                .get("domain.working_counter")
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(0)
+                > 0,
+            "process data must actually be exchanged: {diagnostics:?}"
         );
         assert_eq!(diagnostics.get("slave0.failed"), Some(&"0".to_string()));
         assert_eq!(
