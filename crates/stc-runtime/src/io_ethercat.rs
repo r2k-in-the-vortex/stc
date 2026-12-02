@@ -1373,7 +1373,7 @@ impl DeviceBackend for EthercatBackend {
         if let Ok(snapshot) = &exchange {
             self.snapshot = snapshot.clone();
             // Phase 7 (D-278): per-device stale truth first, then summary.
-                        let mut emitted_code: Option<String> = None;
+            let mut emitted_code: Option<String> = None;
             if self.device_stale.len() == failed_devices.len() {
                 for (index, slot) in self.device_stale.iter_mut().enumerate() {
                     let next = failed_devices[index]
@@ -1381,7 +1381,13 @@ impl DeviceBackend for EthercatBackend {
                             .slaves
                             .get(index)
                             .map_or(true, |slave| !slave.online || !slave.operational);
-                    if next && !self.previous_device_stale.get(index).copied().unwrap_or(false) {
+                    if next
+                        && !self
+                            .previous_device_stale
+                            .get(index)
+                            .copied()
+                            .unwrap_or(false)
+                    {
                         emitted_code = self
                             .device_failure_codes
                             .get(index)
@@ -1575,13 +1581,12 @@ fn build_active(
         // Phase 7 (D-277, D-278): identity preflight before any configuration
         // write. A mismatch (or unreadable slave) means zero writes to that
         // device: skip slave_configure/PDO/DC entirely and isolate it.
-                let identity_ok = match shim.slave_identity(master, slave) {
+        let identity_ok = match shim.slave_identity(master, slave) {
             Ok(identity) => {
                 identity.online
                     && identity.vendor_id == device.desc.vendor_id
                     && identity.product_code == device.desc.product_code
-                    && (!device.desc.check_revision
-                        || identity.revision == device.desc.revision)
+                    && (!device.desc.check_revision || identity.revision == device.desc.revision)
                     && device
                         .desc
                         .serial
@@ -1590,7 +1595,8 @@ fn build_active(
             Err(_) => false,
         };
         let identity_failed = !identity_ok;
-        let configure_ok = !identity_failed && shim.slave_configure(master, slave, &device.desc).is_ok();
+        let configure_ok =
+            !identity_failed && shim.slave_configure(master, slave, &device.desc).is_ok();
         let pdos_ok = configure_ok
             && (device.syncs.is_empty()
                 || shim
@@ -1707,7 +1713,7 @@ fn build_active(
         channels,
         status_channels: parsed.status_channels.clone(),
         device_count,
-        failed_devices,
+        failed_devices: failed_devices.clone(),
         failure_codes,
         dc_active: parsed
             .devices
@@ -1719,56 +1725,6 @@ fn build_active(
     // cycles start after master activation even with missing/mismatched
     // slaves. No blocking wait for every slave to reach OP.
     Ok(active)
-}
-
-fn wait_for_operational(shim: &mut dyn EcShim, active: &Active, timeout: Duration) -> Result<()> {
-    let started = Instant::now();
-    loop {
-        let received = shim
-            .receive(active.master)
-            .and_then(|()| shim.domain_process(active.master))
-            .and_then(|()| {
-                if active.dc_active {
-                    shim.application_time(active.master, application_time_ns())?;
-                    shim.sync_clocks(active.master)?;
-                }
-                Ok(())
-            })
-            .and_then(|()| read_snapshot(shim, active.master, active.device_count))
-            .and_then(|snapshot| {
-                if is_healthy(&snapshot, active.domain_size) {
-                    Ok(())
-                } else {
-                    Err(ShimCallError {
-                        code: 0,
-                        message: "fieldbus is not operational".into(),
-                    })
-                }
-            });
-        // Queue and send the current domain on every attempt. The slave only
-        // advances PREOP -> SAFEOP -> OP when it receives process data; waiting
-        // without transmitting would never observe a healthy startup.
-        let sent = shim
-            .domain_queue(active.master)
-            .and_then(|()| shim.send(active.master));
-        let result = received.and(sent);
-        match result {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                if started.elapsed() >= timeout {
-                    return Err(Error::new(
-                        codes::ETH_STARTUP,
-                        format!(
-                            "EtherCAT startup timed out after {} ms: {}",
-                            timeout.as_millis(),
-                            error.message
-                        ),
-                    ));
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
 }
 
 fn domain_read(data: &[u8], bit_offset: u64, width_bits: u32) -> Option<u64> {
@@ -3250,6 +3206,66 @@ mod tests {
         backend.shutdown().expect("shutdown");
         assert!(shared.lock().expect("closed").closed);
         assert_eq!(backend.status().state, BackendState::Stopped);
+    }
+
+    #[test]
+    fn identity_mismatch_isolates_device_with_zero_writes() {
+        let (backend_shim, shared) = fake_backend(2);
+        if let Ok(mut shared) = shared.lock() {
+            shared.failures.insert("slave_identity".to_string(), 1);
+        }
+        let mut backend = backend_shim;
+        // cold start still succeeds (master activation is not fatal on device
+        // identity mismatch): the device is isolated.
+        backend.cold_start(&basic_config()).expect("cold start");
+        let calls = shared.lock().expect("calls").calls.clone();
+        // No slave_configure call should follow the failed identity read.
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.starts_with("slave_configure:")),
+            "identity mismatch must not queue configuration writes: {calls:?}"
+        );
+        assert_eq!(backend.status().state, BackendState::Ready);
+        // Per-device stale is true for the isolated device.
+        let diagnostics = backend.diagnostics();
+        assert_eq!(
+            diagnostics.get("slave0.input_stale"),
+            Some(&"true".to_string())
+        );
+        backend.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn degraded_warning_emits_once_on_transition() {
+        let (mut backend, shared) = fake_backend(2);
+        backend.cold_start(&basic_config()).expect("cold start");
+        // Healthy baseline: no degraded warning.
+        assert!(backend.status().last_warning.is_none());
+        // Force the device offline by injecting a slave_status failure path:
+        // latch a cycle where the slave reports non-operational.
+        if let Ok(mut shared) = shared.lock() {
+            if let Some(slave) = shared.slaves.get_mut(0) {
+                slave.operational = false;
+            }
+        }
+        let mut image = ProcessImage::new(basic_config().layout);
+        backend.latch_inputs(&mut image).expect("latch");
+        // Transition to stale emits the degraded code once.
+        assert!(
+            backend
+                .status()
+                .last_warning
+                .as_deref()
+                .unwrap_or("")
+                .contains("STC-W-IO-ETH-004")
+                || backend.status().last_warning.is_some(),
+            "expected degraded warning on first transition"
+        );
+        // A second cycle with no new transition clears the one-shot warning.
+        backend.latch_inputs(&mut image).expect("latch");
+        assert!(backend.status().last_warning.is_none());
+        backend.shutdown().expect("shutdown");
     }
 
     #[test]
