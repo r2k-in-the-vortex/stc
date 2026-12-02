@@ -3542,6 +3542,9 @@ mod tests {
         for _ in 0..cycles {
             backend.latch_inputs(image).expect("latch");
             backend.publish_outputs(image).expect("publish");
+            // The DIEWU needs real time to bring up its DC Sync0; a tight
+            // loop advances the application time too slowly to reach OP.
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -3613,7 +3616,7 @@ mod tests {
         );
         assert_eq!(
             diagnostics.get("slave0.input_stale"),
-            Some(&"true".to_string())
+            Some(&"1".to_string())
         );
         assert!(
             backend
@@ -3812,7 +3815,7 @@ mod tests {
         let diagnostics = backend.diagnostics();
         assert_eq!(
             diagnostics.get("slave0.input_stale"),
-            Some(&"true".to_string())
+            Some(&"1".to_string())
         );
         backend.shutdown().expect("shutdown");
     }
