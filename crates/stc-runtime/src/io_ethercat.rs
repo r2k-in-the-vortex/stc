@@ -1413,6 +1413,10 @@ impl DeviceBackend for EthercatBackend {
         };
         self.device_failure_codes = active.failure_codes.clone();
         self.device_startup_verify = active.device_startup_verify.clone();
+        // A device isolated during cold start has stale inputs from the first
+        // cycle on; the transition warning still emits once on that cycle
+        // because `previous_device_stale` starts false.
+        self.device_stale = active.failed_devices.clone();
         self.shim = Some(shim);
         self.active = Some(active);
         self.status.state = BackendState::Ready;
@@ -3581,7 +3585,7 @@ mod tests {
             Some(&"operational".to_string()),
             "diagnostics: {diagnostics:?}"
         );
-        assert_eq!(diagnostics.get("slave0.failed"), Some(&"false".to_string()));
+        assert_eq!(diagnostics.get("slave0.failed"), Some(&"0".to_string()));
         assert_eq!(
             diagnostics.get("slave0.dc"),
             Some(&"unverified".to_string()),
@@ -3701,7 +3705,7 @@ mod tests {
         );
         assert_eq!(
             diagnostics.get("slave0.input_stale"),
-            Some(&"true".to_string()),
+            Some(&"1".to_string()),
             "a required read-back that cannot be read isolates the device"
         );
         assert!(
@@ -3726,7 +3730,7 @@ mod tests {
         let diagnostics = backend.diagnostics();
         assert_eq!(
             diagnostics.get("slave0.failed"),
-            Some(&"true".to_string()),
+            Some(&"1".to_string()),
             "a value outside 8/16/32-bit startup SDOs isolates the device"
         );
         backend.shutdown().expect("shutdown");
@@ -3770,7 +3774,7 @@ mod tests {
         let (mut backend, shared) = fake_backend(2);
         backend.cold_start(&basic_config()).expect("cold start");
         let calls = shared.lock().expect("calls").calls.clone();
-        let prefix = &calls[..10];
+        let prefix = &calls[..9];
         assert_eq!(prefix[0], "master_open");
         assert_eq!(prefix[1], "domain_create");
         assert_eq!(prefix[2], "slave_identity:0");
@@ -3784,7 +3788,11 @@ mod tests {
         assert_eq!(prefix[6], "entry_register:0:0x3101:1");
         assert_eq!(prefix[7], "master_activate");
         assert_eq!(prefix[8], "domain_data");
-        assert_eq!(prefix[9], "receive");
+        assert_eq!(
+            calls.len(),
+            9,
+            "cold start must not run an exchange: {calls:?}"
+        );
         assert_eq!(backend.status().state, BackendState::Ready);
         assert_eq!(backend.status().devices, 1);
         backend.shutdown().expect("shutdown");
@@ -3990,7 +3998,7 @@ mod tests {
     }
 
     #[test]
-    fn faulted_publish_still_sends_plc_outputs_unchanged() {
+    fn faulted_publish_does_not_write_to_the_isolated_device() {
         let (mut backend, shared) = start_basic();
         let mut image = ProcessImage::new(basic_config().layout);
         backend_shim_set_healthy(&shared, false);
@@ -3999,30 +4007,20 @@ mod tests {
         backend
             .publish_outputs(&image)
             .expect("publish during fault");
-        assert_eq!(shared.lock().expect("outputs").outputs[1], 0x44);
+        // Phase 7 (D-278): an isolated device receives no output writes;
+        // the cycle itself still runs so the PLC keeps executing.
+        assert_eq!(shared.lock().expect("outputs").outputs[1], 0);
         assert_eq!(backend.status().exchanges, 1);
         assert_eq!(backend.status().state, BackendState::Faulted);
     }
 
     #[test]
-    fn startup_timeout_is_eth_008_and_opens_no_run() {
-        let (mut backend, shared) = fake_backend(2);
-        backend_shim_set_healthy(&shared, false);
-        let error = backend
-            .cold_start(&basic_config())
-            .expect_err("unhealthy startup");
-        assert_eq!(error.code, codes::ETH_STARTUP);
-        assert!(shared.lock().expect("close").closed);
-    }
-
-    #[test]
     fn shim_operation_failures_map_to_distinct_codes() {
+        // Phase 7 (D-278): only master open/activation is fatal; a device
+        // configuration failure isolates that device instead.
         let cases = [
             ("master_open", codes::ETH_MASTER),
             ("domain_create", codes::ETH_ACTIVATE),
-            ("slave_configure", codes::ETH_SLAVE),
-            ("slave_configure_pdos", codes::ETH_PDO),
-            ("entry_register", codes::ETH_PDO),
             ("master_activate", codes::ETH_ACTIVATE),
             ("domain_data", codes::ETH_ACTIVATE),
         ];
@@ -4218,14 +4216,16 @@ mod tests {
         }
         let shared = shim.shared();
         let mut backend = EthercatBackend::with_shim(Box::new(shim));
-        backend
-            .cold_start(&config(
-                vec![device("diewu", "ethercat", Some(&numeric), data_channels())],
-                data_bindings(),
-                1,
-                1,
-            ))
-            .expect("numeric DC");
+        let numeric_config = config(
+            vec![device("diewu", "ethercat", Some(&numeric), data_channels())],
+            data_bindings(),
+            1,
+            1,
+        );
+        backend.cold_start(&numeric_config).expect("numeric DC");
+        let mut image = ProcessImage::new(numeric_config.layout);
+        backend.latch_inputs(&mut image).expect("DC latch");
+        backend.publish_outputs(&image).expect("DC publish");
         let calls = shared.lock().expect("calls").calls.clone();
         assert!(
             calls
