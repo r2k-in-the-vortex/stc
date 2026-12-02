@@ -1184,9 +1184,7 @@ impl EthercatBackend {
             self.last_error_code = u32::try_from(code).unwrap_or(0);
         }
         self.stale = true;
-        for slot in &mut self.device_stale {
-            *slot = true;
-        }
+        self.device_stale.fill(true);
         self.recovery_streak = 0;
         self.status.state = BackendState::Faulted;
     }
