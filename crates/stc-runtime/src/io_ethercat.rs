@@ -1025,6 +1025,8 @@ struct Active {
     failed_devices: Vec<bool>,
     /// Per-device degraded diagnostic code emitted on isolation (Phase 7).
     failure_codes: Vec<Option<String>>,
+    /// Per-device declared DC configuration (Phase 7 read-back is unverified).
+    device_dc_configured: Vec<bool>,
     dc_active: bool,
 }
 
@@ -1482,6 +1484,45 @@ impl DeviceBackend for EthercatBackend {
                 format!("slave{index}.input_stale"),
                 u8::from(*stale).to_string(),
             );
+            if let Some(active) = self.active.as_ref() {
+                let failed = active.failed_devices.get(index).copied().unwrap_or(false);
+                let online = self
+                    .snapshot
+                    .slaves
+                    .get(index)
+                    .is_some_and(|slave| slave.online);
+                let operational = self
+                    .snapshot
+                    .slaves
+                    .get(index)
+                    .is_some_and(|slave| slave.operational);
+                // Expected vs observed state per position (D-279, D-280).
+                values.insert(format!("slave{index}.expected"), "configured".into());
+                let observed = if failed {
+                    "isolated"
+                } else if !online {
+                    "offline"
+                } else if operational {
+                    "operational"
+                } else {
+                    "present"
+                };
+                values.insert(format!("slave{index}.observed"), observed.into());
+                values.insert(format!("slave{index}.failed"), u8::from(failed).to_string());
+                // DC read-back is not exposed by the master: report
+                // `unverified`, never `match` (D-276).
+                let dc = if active
+                    .device_dc_configured
+                    .get(index)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    "unverified"
+                } else {
+                    "free-run"
+                };
+                values.insert(format!("slave{index}.dc"), dc.into());
+            }
         }
         values.insert("master.recoveries".into(), self.recoveries.to_string());
         values.insert("master.last_error".into(), self.last_error_code.to_string());
@@ -1571,6 +1612,7 @@ fn build_active(
     let device_count = parsed.devices.len();
     let mut failed_devices = vec![false; device_count];
     let mut failure_codes = vec![None; device_count];
+    let mut device_dc_configured = vec![false; device_count];
     let mut channels = Vec::new();
     // Phase 7 (D-278): configure each device independently. A device that
     // fails identity/configuration/PDO/DC is isolated: it receives no further
@@ -1614,6 +1656,7 @@ fn build_active(
             });
         let dc_failed = pdos_ok && !dc_ok;
         let configured = dc_ok;
+        device_dc_configured[index] = device.dc.is_some();
         if !configured {
             failed_devices[index] = true;
             failure_codes[index] = Some(if dc_failed {
@@ -1715,6 +1758,7 @@ fn build_active(
         device_count,
         failed_devices: failed_devices.clone(),
         failure_codes,
+        device_dc_configured: device_dc_configured.clone(),
         dc_active: parsed
             .devices
             .iter()
