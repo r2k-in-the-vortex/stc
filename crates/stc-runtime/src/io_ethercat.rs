@@ -3466,6 +3466,170 @@ mod tests {
         )
     }
 
+    /// Real bench profile for the attached DIEWU (vendor 0x00000b95,
+    /// product 0x00010200, revision 1, three sync managers, no CoE).
+    /// The `PRODUCT`/`REVISION` placeholders let the isolation tests declare
+    /// a mismatched identity without changing the rest of the profile.
+    const HIL_DEVICE: &str = r#"{
+        "master": 0,
+        "alias": 0,
+        "position": 0,
+        "vendor": "0xb95",
+        "product": PRODUCT,
+        "revision": REVISION,
+        "startup-timeout": "0ns",
+        "recovery-cycles": 0,
+        "syncs": [
+            {"index": 0, "direction": "output", "watchdog": "enable",
+             "pdos": [{"index": "0x1a00", "entries": [{"index": "0x3101", "subindex": 1, "bits": 8}]}]},
+            {"index": 1, "direction": "output", "watchdog": "enable",
+             "pdos": [{"index": "0x1a01", "entries": [{"index": "0x3101", "subindex": 2, "bits": 8}]}]},
+            {"index": 2, "direction": "input", "watchdog": "disable",
+             "pdos": [{"index": "0x1600", "entries": [{"index": "0x3001", "subindex": 1, "bits": 8}]},
+                      {"index": "0x1601", "entries": [{"index": "0x3001", "subindex": 2, "bits": 8}]}]}
+        ],
+        "pdo-channels": [
+            {"name": "IN0", "entry": {"index": "0x3001", "subindex": 1}, "bit": 0},
+            {"name": "IN1", "entry": {"index": "0x3001", "subindex": 2}, "bit": 0},
+            {"name": "OUT0", "entry": {"index": "0x3101", "subindex": 1}, "bit": 0},
+            {"name": "OUT1", "entry": {"index": "0x3101", "subindex": 2}, "bit": 0}
+        ]
+    }"#;
+
+    fn hil_config(product: u32, revision: u32) -> BackendConfig {
+        let text = HIL_DEVICE
+            .replace("PRODUCT", &product.to_string())
+            .replace("REVISION", &revision.to_string());
+        let text: &'static str = Box::leak(text.into_boxed_str());
+        let channels = vec![
+            bound("IN0", "input", 8, 1, 0),
+            bound("IN1", "input", 8, 1, 8),
+            bound("OUT0", "output", 8, 2, 0),
+            bound("OUT1", "output", 8, 2, 8),
+        ];
+        let bindings = vec![
+            binding("diewu", "IN0", "input", 1, 0, 8),
+            binding("diewu", "IN1", "input", 1, 8, 8),
+            binding("diewu", "OUT0", "output", 2, 0, 8),
+            binding("diewu", "OUT1", "output", 2, 8, 8),
+        ];
+        config(
+            vec![device("diewu", "ethercat", Some(text), channels)],
+            bindings,
+            2,
+            2,
+        )
+    }
+
+    fn hil_enabled() -> bool {
+        if std::env::var_os("STC_ETHERCAT_HARDWARE").is_some() {
+            return true;
+        }
+        eprintln!("skipping hardware test: STC_ETHERCAT_HARDWARE is not set");
+        false
+    }
+
+    fn run_cycles(backend: &mut EthercatBackend, image: &mut ProcessImage, cycles: u32) {
+        for _ in 0..cycles {
+            backend.latch_inputs(image).expect("latch");
+            backend.publish_outputs(image).expect("publish");
+        }
+    }
+
+    #[test]
+    fn hil_diewu_configures_and_runs_cycles() {
+        if !hil_enabled() {
+            return;
+        }
+        let config = hil_config(0x0001_0200, 1);
+        let mut image = ProcessImage::new(config.layout);
+        let mut backend = EthercatBackend::new();
+        backend
+            .cold_start(&config)
+            .expect("cold start with the attached DIEWU");
+        assert_eq!(backend.status().state, BackendState::Ready);
+        run_cycles(&mut backend, &mut image, 20);
+        let status = backend.status();
+        assert_eq!(status.state, BackendState::Running);
+        let diagnostics = backend.diagnostics();
+        assert_eq!(
+            diagnostics.get("slave0.expected"),
+            Some(&"configured".to_string())
+        );
+        assert_eq!(
+            diagnostics.get("slave0.observed"),
+            Some(&"operational".to_string()),
+            "diagnostics: {diagnostics:?}"
+        );
+        assert_eq!(diagnostics.get("slave0.failed"), Some(&"false".to_string()));
+        assert_eq!(
+            diagnostics.get("slave0.dc"),
+            Some(&"free-run".to_string()),
+            "no DC is configured for this profile"
+        );
+        backend.shutdown().expect("shutdown");
+        assert_eq!(backend.status().state, BackendState::Stopped);
+    }
+
+    #[test]
+    fn hil_diewu_identity_mismatch_isolates_with_zero_writes() {
+        if !hil_enabled() {
+            return;
+        }
+        let config = hil_config(0x0000_dead, 1);
+        let mut image = ProcessImage::new(config.layout);
+        let mut backend = EthercatBackend::new();
+        backend
+            .cold_start(&config)
+            .expect("a device identity mismatch does not fail the master");
+        assert_eq!(
+            backend.diagnostics().get("slave0.failed"),
+            Some(&"true".to_string()),
+            "a mismatched device is isolated"
+        );
+        run_cycles(&mut backend, &mut image, 2);
+        let diagnostics = backend.diagnostics();
+        assert_eq!(
+            diagnostics.get("slave0.observed"),
+            Some(&"isolated".to_string()),
+            "diagnostics: {diagnostics:?}"
+        );
+        assert_eq!(
+            diagnostics.get("slave0.input_stale"),
+            Some(&"true".to_string())
+        );
+        assert!(
+            backend
+                .status()
+                .last_warning
+                .as_deref()
+                .unwrap_or("")
+                .contains("STC-W-IO-ETH-004"),
+            "the isolation transition emits once: {:?}",
+            backend.status().last_warning
+        );
+        backend.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn hil_diewu_revision_mismatch_isolates() {
+        if !hil_enabled() {
+            return;
+        }
+        let config = hil_config(0x0001_0200, 2);
+        let mut image = ProcessImage::new(config.layout);
+        let mut backend = EthercatBackend::new();
+        backend
+            .cold_start(&config)
+            .expect("a revision mismatch does not fail the master");
+        assert_eq!(
+            backend.diagnostics().get("slave0.failed"),
+            Some(&"true".to_string()),
+            "a revision mismatch is isolated"
+        );
+        backend.shutdown().expect("shutdown");
+    }
+
     #[test]
     fn startup_sdos_are_queued_in_declared_order() {
         let config = startup_config(
