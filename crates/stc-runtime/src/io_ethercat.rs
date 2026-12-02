@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use stc_got::error::{Error, Result};
 use stc_got::json::{self, Json};
@@ -1085,8 +1085,6 @@ struct Active {
     /// Per-device startup read-back policy (0 none, 1 best-effort, 2 required).
     device_startup_verify: Vec<u8>,
     dc_active: bool,
-    /// Monotonic base for the DC application time.
-    time_base: Instant,
 }
 
 #[derive(Clone, Default)]
@@ -1648,7 +1646,7 @@ fn exchange_cycle(shim: &mut dyn EcShim, active: &Active) -> ShimResult<Snapshot
         shim.domain_process(active.master)?;
     }
     if active.dc_active {
-        shim.application_time(active.master, application_time_ns(active.time_base))?;
+        shim.application_time(active.master, application_time_ns())?;
         shim.sync_clocks(active.master)?;
     }
     read_snapshot(
@@ -1659,13 +1657,35 @@ fn exchange_cycle(shim: &mut dyn EcShim, active: &Active) -> ShimResult<Snapshot
     )
 }
 
-/// Monotonic application time in nanoseconds since the active master opened.
+/// `CLOCK_MONOTONIC` nanoseconds, matching the DC reference clock's time base.
 ///
-/// IgH compares this against the DC reference clock, so it must start near
-/// zero and advance with real time; the wall-clock epoch (as used before
-/// WL-7 Phase 7) is an enormous offset that keeps the DIEWU in SAFEOP.
-fn application_time_ns(base: Instant) -> u64 {
-    u64::try_from(base.elapsed().as_nanos()).unwrap_or(u64::MAX)
+/// IgH compares the application time against the reference clock's system
+/// time. The wall-clock epoch (used before WL-7 Phase 7) is an enormous offset
+/// and a from-zero counter is also wrong; both keep the DIEWU in SAFEOP.
+fn application_time_ns() -> u64 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    unsafe extern "C" {
+        fn clock_gettime(clock_id: i32, tp: *mut Timespec) -> i32;
+    }
+
+    const CLOCK_MONOTONIC: i32 = 1;
+    let mut now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the shim runs on Linux; `clock_gettime` fills a caller-owned
+    // `timespec` and the pointer is valid for the call.
+    if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut now) } != 0 {
+        return 0;
+    }
+    let secs = u64::try_from(now.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
 }
 
 fn read_snapshot(
@@ -1772,7 +1792,7 @@ fn build_active(
         // unsupported value or a queue failure isolates the device; required
         // read-back is never claimed without a live read.
         let mut startup_verify = 0_u8;
-        let mut startup_ok = dc_ok;
+        let mut startup_failed = false;
         if dc_ok {
             for operation in &device.startup {
                 startup_verify = startup_verify.max(operation.verify);
@@ -1790,18 +1810,17 @@ fn build_active(
                 {
                     continue;
                 }
-                startup_ok = false;
+                startup_failed = true;
                 break;
             }
         }
         device_startup_verify[index] = startup_verify;
-        let configured = dc_ok && startup_ok;
-        if !configured {
+        if !dc_ok || startup_failed {
             failed_devices[index] = true;
             failure_codes[index] = Some(
                 if dc_failed {
                     codes::W_MISSING_DC_REFERENCE
-                } else if !startup_ok {
+                } else if startup_failed {
                     codes::W_READ_BACK_UNAVAILABLE
                 } else {
                     codes::W_DEVICE_ISOLATED
@@ -1909,7 +1928,6 @@ fn build_active(
             .iter()
             .enumerate()
             .any(|(index, device)| !failed_devices[index] && device.dc.is_some()),
-        time_base: Instant::now(),
     };
     // Phase 7 (D-278): startup-timeout is retired as a fatal gate; PLC
     // cycles start after master activation even with missing/mismatched
