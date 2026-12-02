@@ -70,11 +70,6 @@ status = "not-implemented"
 reason = "Reserved by D-280 for a missing DC reference; WL-7 Phase 7 implements the engineering/runtime check with an emitting test and traceability entry."
 
 [[rule]]
-id = "STC-W-IO-ETH-006"
-status = "not-implemented"
-reason = "Reserved by D-280 for a missing DC reference at runtime; WL-7 Phase 7 implements the degraded diagnostic with an emitting test and traceability entry."
-
-[[rule]]
 id = "STC-W-IO-ETH-007"
 status = "not-implemented"
 reason = "Reserved by D-280 for an extra slave at runtime; WL-7 Phase 7 implements the degraded diagnostic with an emitting test and traceability entry."

@@ -1023,6 +1023,8 @@ struct Active {
     /// Per-configured-device failure flags (Phase 7): a failed device is
     /// isolated and does not enter OP.
     failed_devices: Vec<bool>,
+    /// Per-device degraded diagnostic code emitted on isolation (Phase 7).
+    failure_codes: Vec<Option<String>>,
     dc_active: bool,
 }
 
@@ -1048,6 +1050,8 @@ pub struct EthercatBackend {
     /// Per-device input-stale flags for status layout 2 (D-278, Phase 7).
     /// `slave<N>.input_stale` is the per-cycle truth; `stale` is the summary.
     device_stale: Vec<bool>,
+    /// Per-device degraded diagnostic code (Phase 7).
+    device_failure_codes: Vec<Option<String>>,
     /// Previous per-device stale flags, used for transition-only warning
     /// emission (D-278, Phase 7).
     previous_device_stale: Vec<bool>,
@@ -1082,6 +1086,7 @@ impl EthercatBackend {
             faulted: false,
             stale: false,
             device_stale: Vec::new(),
+            device_failure_codes: Vec::new(),
             previous_device_stale: Vec::new(),
             recovery_streak: 0,
             recovery_cycles: DEFAULT_RECOVERY_CYCLES,
@@ -1320,6 +1325,7 @@ impl DeviceBackend for EthercatBackend {
         self.faulted = false;
         self.stale = false;
         self.device_stale = vec![false; config.devices.len()];
+        self.device_failure_codes = vec![None; config.devices.len()];
         self.previous_device_stale = vec![false; config.devices.len()];
         self.recovery_streak = 0;
         self.recoveries = 0;
@@ -1342,6 +1348,7 @@ impl DeviceBackend for EthercatBackend {
             slaves: vec![SlaveStatus::default(); active.device_count],
             ..Snapshot::default()
         };
+        self.device_failure_codes = active.failure_codes.clone();
         self.shim = Some(shim);
         self.active = Some(active);
         self.status.state = BackendState::Ready;
@@ -1366,7 +1373,7 @@ impl DeviceBackend for EthercatBackend {
         if let Ok(snapshot) = &exchange {
             self.snapshot = snapshot.clone();
             // Phase 7 (D-278): per-device stale truth first, then summary.
-            let mut transition_to_stale = false;
+                        let mut emitted_code: Option<String> = None;
             if self.device_stale.len() == failed_devices.len() {
                 for (index, slot) in self.device_stale.iter_mut().enumerate() {
                     let next = failed_devices[index]
@@ -1374,23 +1381,21 @@ impl DeviceBackend for EthercatBackend {
                             .slaves
                             .get(index)
                             .map_or(true, |slave| !slave.online || !slave.operational);
-                    if next
-                        && !self
-                            .previous_device_stale
+                    if next && !self.previous_device_stale.get(index).copied().unwrap_or(false) {
+                        emitted_code = self
+                            .device_failure_codes
                             .get(index)
-                            .copied()
-                            .unwrap_or(false)
-                    {
-                        transition_to_stale = true;
+                            .cloned()
+                            .flatten()
+                            .or_else(|| Some(codes::W_DEVICE_ISOLATED.to_string()));
                     }
                     *slot = next;
                 }
             }
             // Transition-only emission: warn once when a device newly becomes
             // isolated; clear otherwise so warnings are not repeated every cycle.
-            if transition_to_stale {
-                self.status.last_warning =
-                    Some(format!("{}: device isolated", codes::W_DEVICE_ISOLATED));
+            if let Some(code) = emitted_code {
+                self.status.last_warning = Some(format!("{code}: device isolated"));
             } else {
                 self.status.last_warning = None;
             }
@@ -1559,6 +1564,7 @@ fn build_active(
 
     let device_count = parsed.devices.len();
     let mut failed_devices = vec![false; device_count];
+    let mut failure_codes = vec![None; device_count];
     let mut channels = Vec::new();
     // Phase 7 (D-278): configure each device independently. A device that
     // fails identity/configuration/PDO/DC is isolated: it receives no further
@@ -1569,12 +1575,13 @@ fn build_active(
         // Phase 7 (D-277, D-278): identity preflight before any configuration
         // write. A mismatch (or unreadable slave) means zero writes to that
         // device: skip slave_configure/PDO/DC entirely and isolate it.
-        let identity_ok = match shim.slave_identity(master, slave) {
+                let identity_ok = match shim.slave_identity(master, slave) {
             Ok(identity) => {
                 identity.online
                     && identity.vendor_id == device.desc.vendor_id
                     && identity.product_code == device.desc.product_code
-                    && (!device.desc.check_revision || identity.revision == device.desc.revision)
+                    && (!device.desc.check_revision
+                        || identity.revision == device.desc.revision)
                     && device
                         .desc
                         .serial
@@ -1582,8 +1589,9 @@ fn build_active(
             }
             Err(_) => false,
         };
-        let configured = identity_ok
-            && shim.slave_configure(master, slave, &device.desc).is_ok()
+        let identity_failed = !identity_ok;
+        let configure_ok = !identity_failed && shim.slave_configure(master, slave, &device.desc).is_ok();
+        let pdos_ok = configure_ok
             && (device.syncs.is_empty()
                 || shim
                     .slave_configure_pdos(
@@ -1593,12 +1601,20 @@ fn build_active(
                         &device.pdos,
                         &device.entries,
                     )
-                    .is_ok())
+                    .is_ok());
+        let dc_ok = pdos_ok
             && device.dc.as_ref().map_or(true, |dc| {
                 shim.slave_configure_dc(master, slave, dc).is_ok()
             });
+        let dc_failed = pdos_ok && !dc_ok;
+        let configured = dc_ok;
         if !configured {
             failed_devices[index] = true;
+            failure_codes[index] = Some(if dc_failed {
+                codes::W_MISSING_DC_REFERENCE.to_string()
+            } else {
+                codes::W_DEVICE_ISOLATED.to_string()
+            });
             continue;
         }
     }
@@ -1692,6 +1708,7 @@ fn build_active(
         status_channels: parsed.status_channels.clone(),
         device_count,
         failed_devices,
+        failure_codes,
         dc_active: parsed
             .devices
             .iter()
@@ -2887,9 +2904,9 @@ mod tests {
                 return Err(error);
             }
             Ok(SlaveIdentityInfo {
-                vendor_id: 1,
-                product_code: 2,
-                revision: 3,
+                vendor_id: 2,
+                product_code: 3,
+                revision: 4,
                 serial: None,
                 online: true,
             })
@@ -3213,20 +3230,21 @@ mod tests {
         let (mut backend, shared) = fake_backend(2);
         backend.cold_start(&basic_config()).expect("cold start");
         let calls = shared.lock().expect("calls").calls.clone();
-        let prefix = &calls[..9];
+        let prefix = &calls[..10];
         assert_eq!(prefix[0], "master_open");
         assert_eq!(prefix[1], "domain_create");
+        assert_eq!(prefix[2], "slave_identity:0");
         assert!(
-            prefix[2].starts_with("slave_configure:0:0:1:2:3:true"),
+            prefix[3].starts_with("slave_configure:0:0:1:2:3:true"),
             "unexpected slave descriptor: {}",
-            prefix[2]
+            prefix[3]
         );
-        assert_eq!(prefix[3], "slave_configure_pdos:0:2:2:2");
-        assert_eq!(prefix[4], "entry_register:0:0x3001:1");
-        assert_eq!(prefix[5], "entry_register:0:0x3101:1");
-        assert_eq!(prefix[6], "master_activate");
-        assert_eq!(prefix[7], "domain_data");
-        assert_eq!(prefix[8], "receive");
+        assert_eq!(prefix[4], "slave_configure_pdos:0:2:2:2");
+        assert_eq!(prefix[5], "entry_register:0:0x3001:1");
+        assert_eq!(prefix[6], "entry_register:0:0x3101:1");
+        assert_eq!(prefix[7], "master_activate");
+        assert_eq!(prefix[8], "domain_data");
+        assert_eq!(prefix[9], "receive");
         assert_eq!(backend.status().state, BackendState::Ready);
         assert_eq!(backend.status().devices, 1);
         backend.shutdown().expect("shutdown");
