@@ -3561,7 +3561,13 @@ mod tests {
         // phase-3 bench reached OP around cycle 200).
         run_cycles(&mut backend, &mut image, 300);
         let status = backend.status();
-        assert_eq!(status.state, BackendState::Running);
+        let diagnostics = backend.diagnostics();
+        assert_eq!(
+            status.state,
+            BackendState::Running,
+            "last_fault: {:?}, diagnostics: {diagnostics:?}",
+            status.last_fault
+        );
         let diagnostics = backend.diagnostics();
         assert_eq!(
             diagnostics.get("slave0.expected"),
@@ -3595,7 +3601,7 @@ mod tests {
             .expect("a device identity mismatch does not fail the master");
         assert_eq!(
             backend.diagnostics().get("slave0.failed"),
-            Some(&"true".to_string()),
+            Some(&"1".to_string()),
             "a mismatched device is isolated"
         );
         run_cycles(&mut backend, &mut image, 2);
@@ -3635,7 +3641,7 @@ mod tests {
             .expect("a revision mismatch does not fail the master");
         assert_eq!(
             backend.diagnostics().get("slave0.failed"),
-            Some(&"true".to_string()),
+            Some(&"1".to_string()),
             "a revision mismatch is isolated"
         );
         backend.shutdown().expect("shutdown");
