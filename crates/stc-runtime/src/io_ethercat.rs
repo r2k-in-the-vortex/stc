@@ -1452,7 +1452,7 @@ impl DeviceBackend for EthercatBackend {
                         || snapshot
                             .slaves
                             .get(index)
-                            .map_or(true, |slave| !slave.online || !slave.operational);
+                            .is_none_or(|slave| !slave.online || !slave.operational);
                     if next
                         && !self
                             .previous_device_stale
@@ -1760,7 +1760,7 @@ fn build_active(
                     && device
                         .desc
                         .serial
-                        .map_or(true, |expected| identity.serial == Some(expected))
+                        .is_none_or(|expected| identity.serial == Some(expected))
             }
             Err(_) => false,
         };
@@ -1779,9 +1779,10 @@ fn build_active(
                     )
                     .is_ok());
         let dc_ok = pdos_ok
-            && device.dc.as_ref().map_or(true, |dc| {
-                shim.slave_configure_dc(master, slave, dc).is_ok()
-            });
+            && device
+                .dc
+                .as_ref()
+                .is_none_or(|dc| shim.slave_configure_dc(master, slave, dc).is_ok());
         let dc_failed = pdos_ok && !dc_ok;
         device_dc_configured[index] = device.dc.is_some();
         // Phase 7 (D-274, D-278): queue the ordered generic startup SDOs at
@@ -3572,6 +3573,16 @@ mod tests {
         false
     }
 
+    /// The hardware tests each own EtherCAT master 0, so they must not run in
+    /// parallel with each other.
+    static HIL_MASTER: Mutex<()> = Mutex::new(());
+
+    fn hil_master() -> std::sync::MutexGuard<'static, ()> {
+        HIL_MASTER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn run_cycles(backend: &mut EthercatBackend, image: &mut ProcessImage, cycles: u32) {
         for _ in 0..cycles {
             backend.latch_inputs(image).expect("latch");
@@ -3587,6 +3598,7 @@ mod tests {
         if !hil_enabled() {
             return;
         }
+        let _master = hil_master();
         let config = hil_config(0x0001_0200, 1);
         let mut image = ProcessImage::new(config.layout);
         let mut backend = EthercatBackend::new();
@@ -3660,6 +3672,7 @@ mod tests {
         if !hil_enabled() {
             return;
         }
+        let _master = hil_master();
         let config = hil_config(0x0000_dead, 1);
         let mut image = ProcessImage::new(config.layout);
         let mut backend = EthercatBackend::new();
@@ -3706,6 +3719,7 @@ mod tests {
         if !hil_enabled() {
             return;
         }
+        let _master = hil_master();
         let config = hil_config(0x0001_0200, 2);
         let mut backend = EthercatBackend::new();
         backend
@@ -3901,10 +3915,10 @@ mod tests {
         assert!(backend.status().last_warning.is_none());
         // Force the device offline by injecting a slave_status failure path:
         // latch a cycle where the slave reports non-operational.
-        if let Ok(mut shared) = shared.lock() {
-            if let Some(slave) = shared.slaves.get_mut(0) {
-                slave.operational = false;
-            }
+        if let Ok(mut shared) = shared.lock()
+            && let Some(slave) = shared.slaves.get_mut(0)
+        {
+            slave.operational = false;
         }
         let mut image = ProcessImage::new(basic_config().layout);
         backend.latch_inputs(&mut image).expect("latch");
