@@ -27,6 +27,7 @@ struct stc_ec_master {
     size_t slave_count;
     uint8_t *domain_data;
     size_t domain_size;
+    int activated;
 };
 
 static void set_error(char *err, size_t err_len, const char *format, ...)
@@ -376,17 +377,26 @@ int stc_ec_master_activate(stc_ec_master *master, char *err, size_t err_len)
         set_error(err, err_len, "cannot activate EtherCAT master (%d)", rc);
         return STC_EC_E_ACTIVATE;
     }
-    master->domain_data = ecrt_domain_data(master->domain);
-    if (master->domain_data == NULL) {
-        set_error(err, err_len, "master activation returned no domain data");
-        return STC_EC_E_ACTIVATE;
-    }
     size = ecrt_domain_size(master->domain);
     if (size > (size_t)UINT32_MAX) {
         set_error(err, err_len, "domain size is out of range");
         return STC_EC_E_ACTIVATE;
     }
+    // Phase 7 (D-278): when every configured device is isolated no slave is
+    // configured, so the master activates with a size-0 domain and no process
+    // data. That is a valid empty activation; the instance keeps running with
+    // stale inputs and zero writes, not a fatal backend error.
+    if (size > 0) {
+        master->domain_data = ecrt_domain_data(master->domain);
+        if (master->domain_data == NULL) {
+            set_error(err, err_len, "master activation returned no domain data");
+            return STC_EC_E_ACTIVATE;
+        }
+    } else {
+        master->domain_data = NULL;
+    }
     master->domain_size = size;
+    master->activated = 1;
     return STC_EC_OK;
 }
 
@@ -397,10 +407,12 @@ int stc_ec_domain_data(stc_ec_master *master, uint8_t **data, size_t *size,
         set_error(err, err_len, "invalid domain data argument");
         return STC_EC_E_ARGUMENT;
     }
-    if (master->domain_data == NULL) {
+    if (!master->activated) {
         set_error(err, err_len, "master is not activated");
         return STC_EC_E_ACTIVATE;
     }
+    // `data` stays NULL when every device is isolated (size-0 domain); the
+    // runtime must then skip process-image copies instead of dereferencing it.
     *data = master->domain_data;
     *size = master->domain_size;
     return STC_EC_OK;

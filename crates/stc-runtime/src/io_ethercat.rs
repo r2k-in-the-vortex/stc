@@ -1482,7 +1482,7 @@ impl DeviceBackend for EthercatBackend {
         }
         let healthy = exchange
             .as_ref()
-            .is_ok_and(|snapshot| is_healthy(snapshot, active.device_size()));
+            .is_ok_and(|snapshot| is_healthy(snapshot, active.domain_size));
         let error = exchange.as_ref().err();
         self.note_health(healthy, error);
         // Global stale is the summary of per-device stale (D-278).
@@ -1509,9 +1509,12 @@ impl DeviceBackend for EthercatBackend {
         let Some(shim) = self.shim.as_mut() else {
             return Ok(());
         };
-        let result = shim
-            .domain_queue(active.master)
-            .and_then(|()| shim.send(active.master));
+        let result = if active.domain_size > 0 {
+            shim.domain_queue(active.master)
+        } else {
+            Ok(())
+        }
+        .and_then(|()| shim.send(active.master));
         match result {
             Ok(()) => {
                 self.status.exchanges = self.status.exchanges.saturating_add(1);
@@ -1632,7 +1635,12 @@ impl Active {
 
 fn exchange_cycle(shim: &mut dyn EcShim, active: &Active) -> ShimResult<Snapshot> {
     shim.receive(active.master)?;
-    shim.domain_process(active.master)?;
+    // Phase 7 (D-278): an empty domain (every device isolated) has no process
+    // data to process, but the master cycle still runs so the instance keeps
+    // going and no process-image offset shifts.
+    if active.domain_size > 0 {
+        shim.domain_process(active.master)?;
+    }
     if active.dc_active {
         shim.application_time(active.master, application_time_ns())?;
         shim.sync_clocks(active.master)?;
@@ -3479,6 +3487,7 @@ mod tests {
         "revision": REVISION,
         "startup-timeout": "0ns",
         "recovery-cycles": 0,
+        "dc": {"assign-activate": 768, "sync0-cycle": 1000000, "sync0-shift": 0},
         "syncs": [
             {"index": 0, "direction": "output", "watchdog": "enable",
              "pdos": [{"index": "0x1a00", "entries": [{"index": "0x3101", "subindex": 1, "bits": 8}]}]},
@@ -3548,7 +3557,9 @@ mod tests {
             .cold_start(&config)
             .expect("cold start with the attached DIEWU");
         assert_eq!(backend.status().state, BackendState::Ready);
-        run_cycles(&mut backend, &mut image, 20);
+        // The DIEWU only leaves PREOP once its DC Sync0 is running (the
+        // phase-3 bench reached OP around cycle 200).
+        run_cycles(&mut backend, &mut image, 300);
         let status = backend.status();
         assert_eq!(status.state, BackendState::Running);
         let diagnostics = backend.diagnostics();
@@ -3564,8 +3575,8 @@ mod tests {
         assert_eq!(diagnostics.get("slave0.failed"), Some(&"false".to_string()));
         assert_eq!(
             diagnostics.get("slave0.dc"),
-            Some(&"free-run".to_string()),
-            "no DC is configured for this profile"
+            Some(&"unverified".to_string()),
+            "DC is configured and read-back is not exposed, so never `match`"
         );
         backend.shutdown().expect("shutdown");
         assert_eq!(backend.status().state, BackendState::Stopped);
