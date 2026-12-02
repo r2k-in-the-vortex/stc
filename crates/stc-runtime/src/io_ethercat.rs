@@ -1651,7 +1651,12 @@ fn exchange_cycle(shim: &mut dyn EcShim, active: &Active) -> ShimResult<Snapshot
         shim.application_time(active.master, application_time_ns(active.time_base))?;
         shim.sync_clocks(active.master)?;
     }
-    read_snapshot(shim, active.master, active.device_count)
+    read_snapshot(
+        shim,
+        active.master,
+        active.device_count,
+        &active.failed_devices,
+    )
 }
 
 /// Monotonic application time in nanoseconds since the active master opened.
@@ -1667,11 +1672,19 @@ fn read_snapshot(
     shim: &mut dyn EcShim,
     master: *mut c_void,
     device_count: usize,
+    failed_devices: &[bool],
 ) -> ShimResult<Snapshot> {
     let master_status = shim.master_status(master)?;
     let domain_status = shim.domain_status(master)?;
     let mut slaves = Vec::with_capacity(device_count);
     for slave in 0..device_count {
+        // Phase 7 (D-278): an isolated device has no slave configuration, so
+        // its status cannot be polled; keep it offline instead of failing
+        // the whole cycle (which would fault the healthy chain).
+        if failed_devices.get(slave).copied().unwrap_or(false) {
+            slaves.push(SlaveStatus::default());
+            continue;
+        }
         slaves.push(shim.slave_status(master, u32::try_from(slave).unwrap_or(u32::MAX))?);
     }
     Ok(Snapshot {
