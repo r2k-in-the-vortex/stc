@@ -735,6 +735,7 @@ impl DeviceBackend for MqttBackend {
             exchanges: self.counters.exchanges.load(Ordering::SeqCst),
             faults: self.counters.faults.load(Ordering::SeqCst),
             last_fault: self.last_fault(),
+            last_warning: None,
         }
     }
 

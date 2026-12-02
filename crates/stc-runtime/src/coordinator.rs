@@ -225,6 +225,9 @@ pub struct BackendStatus {
     pub faults: u64,
     /// Last fault message.
     pub last_fault: Option<String>,
+    /// Last degraded (warning) message, emitted on state transitions only
+    /// (D-278, Phase 7).
+    pub last_warning: Option<String>,
 }
 
 impl Default for BackendStatus {
@@ -236,6 +239,7 @@ impl Default for BackendStatus {
             exchanges: 0,
             faults: 0,
             last_fault: None,
+            last_warning: None,
         }
     }
 }
@@ -425,6 +429,7 @@ struct Instance {
     devices: usize,
     faults: u64,
     last_fault: Option<String>,
+    last_warning: Option<String>,
 }
 
 /// Per-backend report with the coordinator's aggregate view.
@@ -442,6 +447,8 @@ pub struct BackendReport {
     pub faults: u64,
     /// Last fault message.
     pub last_fault: Option<String>,
+    /// Last degraded (warning) message, emitted on state transitions only.
+    pub last_warning: Option<String>,
     /// Configuration hash carried in the status (IO-Routing-and-Backends §7).
     pub config_hash: String,
     /// Backend-specific diagnostic values.
@@ -794,6 +801,7 @@ impl Coordinator {
                 devices: devices.len(),
                 faults: 0,
                 last_fault: None,
+                last_warning: None,
             });
         }
 
@@ -913,6 +921,7 @@ impl Coordinator {
                     exchanges: status.exchanges,
                     faults: status.faults.saturating_add(instance.faults),
                     last_fault: instance.last_fault.clone().or(status.last_fault),
+                    last_warning: instance.last_warning.clone().or(status.last_warning),
                     config_hash: self.config_hash.clone(),
                     diagnostics: instance.backend.diagnostics(),
                 }

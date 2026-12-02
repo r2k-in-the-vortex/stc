@@ -115,6 +115,16 @@ typedef struct {
     uint8_t operational;
 } stc_ec_slave_status_t;
 
+typedef struct {
+    uint32_t vendor_id;
+    uint32_t product_code;
+    uint32_t revision;
+    uint32_t serial;
+    uint8_t has_serial;
+    uint8_t online;
+    uint8_t reserved[2];
+} stc_ec_slave_identity_t;
+
 STC_EC_API uint32_t stc_ec_abi_version(void);
 STC_EC_API const char *stc_ec_abi_name(void);
 STC_EC_API const char *stc_ec_shim_version(void);
@@ -148,6 +158,9 @@ STC_EC_API int stc_ec_domain_status(stc_ec_master *master,
         stc_ec_domain_status_t *out);
 STC_EC_API int stc_ec_slave_status(stc_ec_master *master, uint32_t slave,
         stc_ec_slave_status_t *out);
+
+STC_EC_API int stc_ec_slave_identity(stc_ec_master *master, uint32_t position,
+        stc_ec_slave_identity_t *out, char *err, size_t err_len);
 
 STC_EC_API int stc_ec_receive(stc_ec_master *master);
 STC_EC_API int stc_ec_domain_process(stc_ec_master *master);

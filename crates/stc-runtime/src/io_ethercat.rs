@@ -270,11 +270,25 @@ struct CShimSlaveStatus {
     operational: u8,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CShimSlaveIdentity {
+    vendor_id: u32,
+    product_code: u32,
+    revision: u32,
+    serial: u32,
+    has_serial: u8,
+    online: u8,
+    reserved: [u8; 2],
+}
+
 type MasterOpenFn = unsafe extern "C" fn(u16, *mut *mut c_void, *mut c_char, usize) -> c_int;
 type MasterCloseFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type MasterOpFn = unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> c_int;
 type SlaveConfigureFn =
     unsafe extern "C" fn(*mut c_void, u32, *const CShimSlaveDesc, *mut c_char, usize) -> c_int;
+type SlaveIdentityFn =
+    unsafe extern "C" fn(*mut c_void, u32, *mut CShimSlaveIdentity, *mut c_char, usize) -> c_int;
 type SlaveConfigurePdosFn = unsafe extern "C" fn(
     *mut c_void,
     u32,
@@ -312,6 +326,7 @@ struct Api {
     master_open: MasterOpenFn,
     master_close: MasterCloseFn,
     domain_create: MasterOpFn,
+    slave_identity: SlaveIdentityFn,
     slave_configure: SlaveConfigureFn,
     slave_configure_pdos: SlaveConfigurePdosFn,
     slave_configure_dc: SlaveConfigureDcFn,
@@ -403,6 +418,7 @@ impl LoadedShim {
             master_open: resolve_symbol!(handle, "stc_ec_master_open", _)?,
             master_close: resolve_symbol!(handle, "stc_ec_master_close", _)?,
             domain_create: resolve_symbol!(handle, "stc_ec_domain_create", _)?,
+            slave_identity: resolve_symbol!(handle, "stc_ec_slave_identity", _)?,
             slave_configure: resolve_symbol!(handle, "stc_ec_slave_configure", _)?,
             slave_configure_pdos: resolve_symbol!(handle, "stc_ec_slave_configure_pdos", _)?,
             slave_configure_dc: resolve_symbol!(handle, "stc_ec_slave_configure_dc", _)?,
@@ -496,6 +512,38 @@ impl EcShim for LoadedShim {
             return Err(call_error(rc, &error, "domain create"));
         }
         Ok(())
+    }
+
+    fn slave_identity(
+        &mut self,
+        master: *mut c_void,
+        position: u32,
+    ) -> ShimResult<SlaveIdentityInfo> {
+        let mut out = CShimSlaveIdentity::default();
+        let mut error = [0_u8; ERROR_BUFFER];
+        let rc = unsafe {
+            (self.api.slave_identity)(
+                master,
+                position,
+                &mut out,
+                error.as_mut_ptr().cast::<c_char>(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(call_error(rc, &error, "slave identity"));
+        }
+        Ok(SlaveIdentityInfo {
+            vendor_id: out.vendor_id,
+            product_code: out.product_code,
+            revision: out.revision,
+            serial: if out.has_serial != 0 {
+                Some(out.serial)
+            } else {
+                None
+            },
+            online: out.online != 0,
+        })
     }
 
     fn slave_configure(
@@ -771,6 +819,7 @@ struct SlaveDesc {
     product_code: u32,
     revision: u32,
     check_revision: bool,
+    serial: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -816,6 +865,17 @@ struct SlaveStatus {
     operational: bool,
 }
 
+/// Identity facts read from a slave before any configuration is queued
+/// (D-277, D-278, Phase 7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SlaveIdentityInfo {
+    vendor_id: u32,
+    product_code: u32,
+    revision: u32,
+    serial: Option<u32>,
+    online: bool,
+}
+
 /// The shim operations the backend uses.
 ///
 /// The trait exists so lifecycle and policy can be tested without a master or
@@ -824,6 +884,11 @@ trait EcShim: Send {
     fn master_open(&mut self, master_index: u16) -> ShimResult<*mut c_void>;
     fn master_close(&mut self, master: *mut c_void) -> ShimResult<()>;
     fn domain_create(&mut self, master: *mut c_void) -> ShimResult<()>;
+    fn slave_identity(
+        &mut self,
+        master: *mut c_void,
+        position: u32,
+    ) -> ShimResult<SlaveIdentityInfo>;
     fn slave_configure(
         &mut self,
         master: *mut c_void,
@@ -983,6 +1048,9 @@ pub struct EthercatBackend {
     /// Per-device input-stale flags for status layout 2 (D-278, Phase 7).
     /// `slave<N>.input_stale` is the per-cycle truth; `stale` is the summary.
     device_stale: Vec<bool>,
+    /// Previous per-device stale flags, used for transition-only warning
+    /// emission (D-278, Phase 7).
+    previous_device_stale: Vec<bool>,
     recovery_streak: u32,
     recovery_cycles: u32,
     recoveries: u64,
@@ -1014,6 +1082,7 @@ impl EthercatBackend {
             faulted: false,
             stale: false,
             device_stale: Vec::new(),
+            previous_device_stale: Vec::new(),
             recovery_streak: 0,
             recovery_cycles: DEFAULT_RECOVERY_CYCLES,
             recoveries: 0,
@@ -1245,11 +1314,13 @@ impl DeviceBackend for EthercatBackend {
             exchanges: 0,
             faults: 0,
             last_fault: None,
+            last_warning: None,
         };
         self.snapshot = Snapshot::default();
         self.faulted = false;
         self.stale = false;
         self.device_stale = vec![false; config.devices.len()];
+        self.previous_device_stale = vec![false; config.devices.len()];
         self.recovery_streak = 0;
         self.recoveries = 0;
         self.last_error_code = 0;
@@ -1295,15 +1366,35 @@ impl DeviceBackend for EthercatBackend {
         if let Ok(snapshot) = &exchange {
             self.snapshot = snapshot.clone();
             // Phase 7 (D-278): per-device stale truth first, then summary.
+            let mut transition_to_stale = false;
             if self.device_stale.len() == failed_devices.len() {
                 for (index, slot) in self.device_stale.iter_mut().enumerate() {
-                    *slot = failed_devices[index]
+                    let next = failed_devices[index]
                         || snapshot
                             .slaves
                             .get(index)
                             .map_or(true, |slave| !slave.online || !slave.operational);
+                    if next
+                        && !self
+                            .previous_device_stale
+                            .get(index)
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        transition_to_stale = true;
+                    }
+                    *slot = next;
                 }
             }
+            // Transition-only emission: warn once when a device newly becomes
+            // isolated; clear otherwise so warnings are not repeated every cycle.
+            if transition_to_stale {
+                self.status.last_warning =
+                    Some(format!("{}: device isolated", codes::W_DEVICE_ISOLATED));
+            } else {
+                self.status.last_warning = None;
+            }
+            self.previous_device_stale = self.device_stale.clone();
         }
         let healthy = exchange
             .as_ref()
@@ -1475,7 +1566,24 @@ fn build_active(
     // healthy devices still activate. Master open/activation stays fatal.
     for (index, device) in parsed.devices.iter().enumerate() {
         let slave = u32::try_from(index).unwrap_or(u32::MAX);
-        let configured = shim.slave_configure(master, slave, &device.desc).is_ok()
+        // Phase 7 (D-277, D-278): identity preflight before any configuration
+        // write. A mismatch (or unreadable slave) means zero writes to that
+        // device: skip slave_configure/PDO/DC entirely and isolate it.
+        let identity_ok = match shim.slave_identity(master, slave) {
+            Ok(identity) => {
+                identity.online
+                    && identity.vendor_id == device.desc.vendor_id
+                    && identity.product_code == device.desc.product_code
+                    && (!device.desc.check_revision || identity.revision == device.desc.revision)
+                    && device
+                        .desc
+                        .serial
+                        .map_or(true, |expected| identity.serial == Some(expected))
+            }
+            Err(_) => false,
+        };
+        let configured = identity_ok
+            && shim.slave_configure(master, slave, &device.desc).is_ok()
             && (device.syncs.is_empty()
                 || shim
                     .slave_configure_pdos(
@@ -1968,6 +2076,7 @@ fn parse_data_device(device: &BackendDeviceConfig) -> Result<ParsedDevice> {
             product_code,
             revision,
             check_revision,
+            serial: None,
         },
         startup_timeout,
         recovery_cycles,
@@ -2766,6 +2875,24 @@ mod tests {
         fn domain_create(&mut self, _master: *mut c_void) -> ShimResult<()> {
             self.record("domain_create");
             self.failure("domain_create").map_or(Ok(()), Err)
+        }
+
+        fn slave_identity(
+            &mut self,
+            _master: *mut c_void,
+            position: u32,
+        ) -> ShimResult<SlaveIdentityInfo> {
+            self.record(&format!("slave_identity:{position}"));
+            if let Some(error) = self.failure("slave_identity") {
+                return Err(error);
+            }
+            Ok(SlaveIdentityInfo {
+                vendor_id: 1,
+                product_code: 2,
+                revision: 3,
+                serial: None,
+                online: true,
+            })
         }
 
         fn slave_configure(

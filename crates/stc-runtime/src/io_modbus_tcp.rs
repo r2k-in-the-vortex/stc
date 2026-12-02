@@ -2027,6 +2027,7 @@ impl DeviceBackend for ModbusTcpBackend {
             exchanges: 0,
             faults: 0,
             last_fault: None,
+            last_warning: None,
         };
 
         let (plans, status_bindings) = parse_backend_config(config)?;

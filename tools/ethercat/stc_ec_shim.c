@@ -443,6 +443,32 @@ int stc_ec_domain_status(stc_ec_master *master, stc_ec_domain_status_t *out)
     return STC_EC_OK;
 }
 
+int stc_ec_slave_identity(stc_ec_master *master, uint32_t position,
+        stc_ec_slave_identity_t *out, char *err, size_t err_len)
+{
+    ec_slave_info_t info;
+    int rc;
+
+    if (master == NULL || master->master == NULL || out == NULL) {
+        set_error(err, err_len, "invalid slave identity argument");
+        return STC_EC_E_ARGUMENT;
+    }
+    memset(out, 0, sizeof(*out));
+    rc = ecrt_master_get_slave(master->master, position, &info);
+    if (rc < 0) {
+        set_error(err, err_len, "cannot read slave %u identity (%d)",
+                (unsigned int)position, rc);
+        return STC_EC_E_SLAVE;
+    }
+    out->vendor_id = info.vendor_id;
+    out->product_code = info.product_code;
+    out->revision = info.revision_number;
+    out->serial = info.serial_number;
+    out->has_serial = 1u;
+    out->online = 1u;
+    return STC_EC_OK;
+}
+
 int stc_ec_slave_status(stc_ec_master *master, uint32_t slave,
         stc_ec_slave_status_t *out)
 {
