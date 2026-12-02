@@ -1085,6 +1085,8 @@ struct Active {
     /// Per-device startup read-back policy (0 none, 1 best-effort, 2 required).
     device_startup_verify: Vec<u8>,
     dc_active: bool,
+    /// Monotonic base for the DC application time.
+    time_base: Instant,
 }
 
 #[derive(Clone, Default)]
@@ -1646,18 +1648,19 @@ fn exchange_cycle(shim: &mut dyn EcShim, active: &Active) -> ShimResult<Snapshot
         shim.domain_process(active.master)?;
     }
     if active.dc_active {
-        shim.application_time(active.master, application_time_ns())?;
+        shim.application_time(active.master, application_time_ns(active.time_base))?;
         shim.sync_clocks(active.master)?;
     }
     read_snapshot(shim, active.master, active.device_count)
 }
 
-fn application_time_ns() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| {
-            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
-        })
+/// Monotonic application time in nanoseconds since the active master opened.
+///
+/// IgH compares this against the DC reference clock, so it must start near
+/// zero and advance with real time; the wall-clock epoch (as used before
+/// WL-7 Phase 7) is an enormous offset that keeps the DIEWU in SAFEOP.
+fn application_time_ns(base: Instant) -> u64 {
+    u64::try_from(base.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn read_snapshot(
@@ -1893,6 +1896,7 @@ fn build_active(
             .iter()
             .enumerate()
             .any(|(index, device)| !failed_devices[index] && device.dc.is_some()),
+        time_base: Instant::now(),
     };
     // Phase 7 (D-278): startup-timeout is retired as a fatal gate; PLC
     // cycles start after master activation even with missing/mismatched
@@ -3631,8 +3635,12 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("STC-W-IO-ETH-004"),
-            "the isolation transition emits once: {:?}",
-            backend.status().last_warning
+            "the isolation transition emits once: {:?}, exchanges: {}, state: {:?}, previous: {:?}, stale: {:?}",
+            backend.status().last_warning,
+            backend.status().exchanges,
+            backend.status().state,
+            backend.previous_device_stale,
+            backend.device_stale
         );
         backend.shutdown().expect("shutdown");
     }
