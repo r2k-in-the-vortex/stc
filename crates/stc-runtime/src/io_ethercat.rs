@@ -1518,6 +1518,13 @@ impl DeviceBackend for EthercatBackend {
         } else {
             Ok(())
         }
+        .and_then(|()| {
+            if active.dc_active {
+                shim.application_time(active.master, application_time_ns())?;
+                shim.sync_clocks(active.master)?;
+            }
+            Ok(())
+        })
         .and_then(|()| shim.send(active.master));
         match result {
             Ok(()) => {
@@ -1645,10 +1652,8 @@ fn exchange_cycle(shim: &mut dyn EcShim, active: &Active) -> ShimResult<Snapshot
     if active.domain_size > 0 {
         shim.domain_process(active.master)?;
     }
-    if active.dc_active {
-        shim.application_time(active.master, application_time_ns())?;
-        shim.sync_clocks(active.master)?;
-    }
+    // DC application time and clock sync are sent in the publish phase, after
+    // the domain is queued (IgH's documented cycle order).
     read_snapshot(
         shim,
         active.master,
@@ -3607,8 +3612,13 @@ mod tests {
         assert_eq!(
             status.state,
             BackendState::Running,
-            "last_fault: {:?}, diagnostics: {diagnostics:?}",
-            status.last_fault
+            "last_fault: {:?}, diagnostics: {diagnostics:?}, slave: {:?}",
+            status.last_fault,
+            backend.snapshot.slaves.first().map(|slave| (
+                slave.online,
+                slave.operational,
+                slave.al_state
+            ))
         );
         let diagnostics = backend.diagnostics();
         assert_eq!(
