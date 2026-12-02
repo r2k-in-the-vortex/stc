@@ -601,12 +601,26 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                     .with_position(*position),
                 );
             };
+            let Some(width) = invocation.ethercat.width else {
+                return reject(
+                    &EngineeringDiagnostic::new(
+                        codes::CONFIG_PERSISTENCE,
+                        "startup.save",
+                        "pass `--width <8|16|32>` for a saved startup operation",
+                    )
+                    .with_device(device.as_str())
+                    .with_position(*position)
+                    .with_object(*index, *subindex)
+                    .with_expected("an explicit startup SDO width"),
+                );
+            };
             let operation = StartupOperation {
                 id: format!("startup_{position}_0x{index:04x}_{subindex}"),
                 action: StartupAction::Write,
                 index: *index,
                 subindex: *subindex,
                 value: parsed,
+                width,
                 state: match invocation.ethercat.state.as_deref() {
                     Some("safeop") => StartupState::SafeOp,
                     _ => StartupState::PreOp,

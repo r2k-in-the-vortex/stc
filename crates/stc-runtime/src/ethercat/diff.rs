@@ -1022,6 +1022,7 @@ pub fn capture_startup_values(
             index: selection.index,
             subindex: selection.subindex,
             value,
+            width: 32,
             state: StartupState::PreOp,
             verify: StartupVerification::BestEffort,
             timeout_ms,

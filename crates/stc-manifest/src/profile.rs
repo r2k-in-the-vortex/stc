@@ -75,6 +75,7 @@ const STARTUP_KEYS: &[&str] = &[
     "subindex",
     "type",
     "value",
+    "width",
     "state",
     "verify",
     "timeout-ms",
@@ -1485,6 +1486,16 @@ impl<'a> ProfileParser<'a> {
                         .map_or_else(|| self.span(None), |item| self.item_span(item)),
                 );
             }
+            match operation.get("width").and_then(Item::as_integer) {
+                Some(8 | 16 | 32) => {}
+                _ => self.error(
+                    "STC-E-PROJECT-009",
+                    format!("{owner} `width` must be an integer of 8, 16 or 32 bits"),
+                    operation
+                        .get("width")
+                        .map_or_else(|| self.span(None), |item| self.item_span(item)),
+                ),
+            }
             if !matches!(
                 operation.get("state").and_then(Item::as_str),
                 Some("preop" | "safeop")
@@ -2025,6 +2036,7 @@ index = "0x6060"
 subindex = 0
 type = "unsigned"
 value = "8"
+width = 8
 state = "preop"
 verify = "required"
 timeout-ms = 1000
@@ -2204,39 +2216,43 @@ bit = 8
             ("mode = \"\"\n", "`mode` must be a non-empty mode name"),
             ("mode = 1\n", "`mode` must be a non-empty mode name"),
             (
-                "[[device.diewu.startup]]\nid = \"a\"\naction = \"read\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"read\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nwidth = 8\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
                 "`action` must be `write` or `verify`",
             ),
             (
-                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x1600\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x1600\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nwidth = 8\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
                 "must not address PDO assignment/mapping object",
             ),
             (
-                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"float\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"float\"\nvalue = \"8\"\nwidth = 8\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
                 "`type` must be one of",
             ),
             (
-                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = 8\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = 8\nwidth = 8\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
                 "`value` must be a string interpreted by its `type`",
             ),
             (
-                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"op\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nwidth = 8\nstate = \"op\"\nverify = \"required\"\ntimeout-ms = 1000\n",
                 "`state` must be `preop` or `safeop`",
             ),
             (
-                "[[device.diewu.startup]]\nid = \"a\"\naction = \"verify\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"none\"\ntimeout-ms = 1000\n",
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"verify\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nwidth = 8\nstate = \"preop\"\nverify = \"none\"\ntimeout-ms = 1000\n",
                 "`verify` must read back the object when `action = \"verify\"`",
             ),
             (
-                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 0\n",
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nwidth = 64\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "`width` must be an integer of 8, 16 or 32 bits",
+            ),
+            (
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nwidth = 8\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 0\n",
                 "`timeout-ms`",
             ),
             (
-                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n\n[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6061\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"9\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nwidth = 8\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n\n[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6061\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"9\"\nwidth = 8\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\n",
                 "more than once",
             ),
             (
-                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\nextra = 1\n",
+                "[[device.diewu.startup]]\nid = \"a\"\naction = \"write\"\nindex = \"0x6060\"\nsubindex = 0\ntype = \"unsigned\"\nvalue = \"8\"\nwidth = 8\nstate = \"preop\"\nverify = \"required\"\ntimeout-ms = 1000\nextra = 1\n",
                 "unknown key `extra`",
             ),
             (

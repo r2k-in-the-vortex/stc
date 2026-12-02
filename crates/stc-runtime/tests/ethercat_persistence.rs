@@ -25,7 +25,7 @@ const PDOS: &str = r#"[
 ]"#;
 
 const STARTUP: &str = r#"{"id":"op","action":"write","index":24672,"subindex":0,
-  "value":{"type":"unsigned","value":8},"state":"preop","verify":"required",
+  "value":{"type":"unsigned","value":8},"width":32,"state":"preop","verify":"required",
   "timeout_ms":1000}"#;
 
 fn document(serial: &str, alias: &str) -> String {
@@ -242,6 +242,7 @@ fn startup_settings_save_only_into_the_selected_mode() {
         index: 0x6060,
         subindex: 0,
         value: SdoValue::Signed(8),
+        width: 8,
         state: StartupState::PreOp,
         verify: StartupVerification::BestEffort,
         timeout_ms: 1_000,

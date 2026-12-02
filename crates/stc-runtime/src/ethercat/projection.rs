@@ -412,6 +412,7 @@ impl ProjectedDevice {
                 "value = {}\n",
                 toml_string(&operation.value.profile_text())
             ));
+            text.push_str(&format!("width = {}\n", operation.width));
             text.push_str(&format!("state = \"{}\"\n", state_str(operation.state)));
             text.push_str(&format!(
                 "verify = \"{}\"\n",
@@ -459,6 +460,7 @@ fn startup_json(operation: &StartupOperation) -> Json {
         ),
         ("type".into(), Json::string(operation.value.type_name())),
         ("value".into(), Json::string(operation.value.profile_text())),
+        ("width".into(), Json::unsigned(u64::from(operation.width))),
         ("state".into(), Json::string(state_str(operation.state))),
         (
             "verify".into(),

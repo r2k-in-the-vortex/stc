@@ -595,6 +595,9 @@ pub struct StartupOperation {
     pub subindex: u8,
     /// Typed value.
     pub value: SdoValue,
+    /// Declared wire width in bits (8, 16 or 32); the startup SDO width is
+    /// explicit, never inferred (D-274, owner decision 2026-12-01).
+    pub width: u16,
     /// Required EtherCAT state before the operation.
     pub state: StartupState,
     /// Read-back verification policy.
@@ -853,6 +856,7 @@ impl StartupOperation {
             ),
             ("subindex".into(), Json::unsigned(u64::from(self.subindex))),
             ("value".into(), self.value.to_json()),
+            ("width".into(), Json::unsigned(u64::from(self.width))),
             ("state".into(), Json::string(self.state.as_str())),
             ("verify".into(), Json::string(self.verify.as_str())),
             (
@@ -911,6 +915,15 @@ pub fn validate_startup(
                 position,
                 "a timeout in 1..=600000 ms",
                 &format!("timeout {} ms", operation.timeout_ms),
+            ));
+        }
+        if !matches!(operation.width, 8 | 16 | 32) {
+            return Err(mode_error(
+                "startup.validate",
+                device,
+                position,
+                "a declared width of 8, 16 or 32 bits",
+                &format!("width {} bits", operation.width),
             ));
         }
         if is_pdo_configuration_object(operation.index) {
@@ -1998,6 +2011,7 @@ fn parse_startup(
             "index_hex",
             "subindex",
             "value",
+            "width",
             "state",
             "verify",
             "timeout_ms",
@@ -2058,12 +2072,25 @@ fn parse_startup(
             )
         })
         .and_then(|value| parse_sdo_value(value, device, position))?;
+    let width = match u16_field(object, "width", "config.parse", device, position)? {
+        8 | 16 | 32 => u16_field(object, "width", "config.parse", device, position)?,
+        other => {
+            return Err(mode_error(
+                "config.parse",
+                device,
+                position,
+                "width `8`, `16` or `32`",
+                &format!("width `{other}`"),
+            ));
+        }
+    };
     Ok(StartupOperation {
         id: string(object, "id", "config.parse", device, position)?,
         action,
         index: u16_field(object, "index", "config.parse", device, position)?,
         subindex: u8_field(object, "subindex", "config.parse", device, position)?,
         value,
+        width,
         state,
         verify,
         timeout_ms: u32_field(object, "timeout_ms", "config.parse", device, position)?,
@@ -2765,6 +2792,7 @@ mod tests {
             index,
             subindex: 0,
             value,
+            width: 32,
             state: StartupState::PreOp,
             verify: StartupVerification::Required,
             timeout_ms: 1_000,
@@ -2792,6 +2820,7 @@ mod tests {
                     index: 0x6065,
                     subindex: 0,
                     value: SdoValue::Bytes(vec![1, 2, 255]),
+                    width: 16,
                     state: StartupState::SafeOp,
                     verify: StartupVerification::Required,
                     timeout_ms: 5_000,
@@ -2802,6 +2831,7 @@ mod tests {
                     index: 0x6066,
                     subindex: 1,
                     value: SdoValue::Unsigned(1),
+                    width: 32,
                     state: StartupState::PreOp,
                     verify: StartupVerification::BestEffort,
                     timeout_ms: 6_000,

@@ -104,6 +104,8 @@ pub(crate) struct EthercatOptions {
     pub(crate) verify: Option<String>,
     /// `--timeout-ms <ms>`: saved startup operation timeout.
     pub(crate) timeout_ms: Option<u32>,
+    /// `--width <8|16|32>`: saved startup SDO wire width.
+    pub(crate) width: Option<u16>,
     /// `--bound-channel <device:channel>`: a channel `stc.toml` binds.
     pub(crate) bound_channels: Vec<String>,
     /// `--cycle-ns <ns>`: runtime cycle used to resolve declared DC factors.
@@ -1017,6 +1019,14 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
             other if command == Command::Ethercat && other.starts_with("--timeout-ms=") => {
                 ethercat.timeout_ms = Some(parse_timeout_ms(&other["--timeout-ms=".len()..])?);
             }
+            "--width" if command == Command::Ethercat => {
+                ethercat.width = Some(parse_startup_width(&next_value(
+                    args, &mut index, "--width",
+                )?)?);
+            }
+            other if command == Command::Ethercat && other.starts_with("--width=") => {
+                ethercat.width = Some(parse_startup_width(&other["--width=".len()..])?);
+            }
             "--bound-channel" if command == Command::Ethercat => {
                 ethercat
                     .bound_channels
@@ -1402,12 +1412,13 @@ fn validate_ethercat_options(ethercat: &EthercatOptions) -> Result<(), String> {
     if (ethercat.value_type.is_some()
         || ethercat.state.is_some()
         || ethercat.verify.is_some()
-        || ethercat.timeout_ms.is_some())
+        || ethercat.timeout_ms.is_some()
+        || ethercat.width.is_some())
         && !matches!(action, EthercatAction::SdoSaveStartup { .. })
     {
         return Err(
-            "`--type`, `--state`, `--verify` and `--timeout-ms` are only valid with `sdo \
-             save-startup`"
+            "`--type`, `--width`, `--state`, `--verify` and `--timeout-ms` are only valid with \
+             `sdo save-startup`"
                 .into(),
         );
     }
@@ -1484,6 +1495,15 @@ fn parse_capture_target(text: &str) -> Result<(u16, u16, u8), String> {
         parse_object_index(index)?,
         parse_subindex(subindex)?,
     ))
+}
+
+fn parse_startup_width(text: &str) -> Result<u16, String> {
+    match text {
+        "8" => Ok(8),
+        "16" => Ok(16),
+        "32" => Ok(32),
+        _ => Err(format!("`--width` must be `8`, `16` or `32`, not `{text}`")),
+    }
 }
 
 fn parse_timeout_ms(text: &str) -> Result<u32, String> {
@@ -4104,6 +4124,8 @@ mod tests {
             "required",
             "--timeout-ms",
             "2500",
+            "--width",
+            "32",
         ]);
         assert_eq!(
             invocation.ethercat.action,
@@ -4118,6 +4140,7 @@ mod tests {
         assert_eq!(invocation.ethercat.state.as_deref(), Some("safeop"));
         assert_eq!(invocation.ethercat.verify.as_deref(), Some("required"));
         assert_eq!(invocation.ethercat.timeout_ms, Some(2500));
+        assert_eq!(invocation.ethercat.width, Some(32));
 
         for (args, needle) in [
             (
