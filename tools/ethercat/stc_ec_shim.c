@@ -469,6 +469,46 @@ int stc_ec_slave_identity(stc_ec_master *master, uint32_t position,
     return STC_EC_OK;
 }
 
+int stc_ec_slave_startup_sdo(stc_ec_master *master, uint32_t slave,
+        uint16_t index, uint8_t subindex, uint8_t width, uint64_t value,
+        char *err, size_t err_len)
+{
+    ec_slave_config_t *config;
+    int rc;
+
+    if (index == 0u || (width != 8u && width != 16u && width != 32u)) {
+        set_error(err, err_len, "invalid startup SDO argument");
+        return STC_EC_E_ARGUMENT;
+    }
+    config = slave_get(master, slave);
+    if (config == NULL) {
+        set_error(err, err_len, "slave %u is not configured", slave);
+        return STC_EC_E_CONFIG;
+    }
+    switch (width) {
+    case 8u:
+        rc = ecrt_slave_config_sdo8(config, index, subindex,
+                (uint8_t)value);
+        break;
+    case 16u:
+        rc = ecrt_slave_config_sdo16(config, index, subindex,
+                (uint16_t)value);
+        break;
+    default:
+        rc = ecrt_slave_config_sdo32(config, index, subindex,
+                (uint32_t)value);
+        break;
+    }
+    if (rc != 0) {
+        set_error(err, err_len,
+                "cannot queue slave %u startup SDO 0x%04x:%u width %u (%d)",
+                slave, (unsigned int)index, (unsigned int)subindex,
+                (unsigned int)width, rc);
+        return STC_EC_E_STARTUP;
+    }
+    return STC_EC_OK;
+}
+
 int stc_ec_slave_status(stc_ec_master *master, uint32_t slave,
         stc_ec_slave_status_t *out)
 {

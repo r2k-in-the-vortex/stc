@@ -162,6 +162,11 @@ STC_EC_API int stc_ec_slave_status(stc_ec_master *master, uint32_t slave,
 STC_EC_API int stc_ec_slave_identity(stc_ec_master *master, uint32_t position,
         stc_ec_slave_identity_t *out, char *err, size_t err_len);
 
+/* Queue one startup SDO. `width` is 8, 16 or 32 bits (D-274). */
+STC_EC_API int stc_ec_slave_startup_sdo(stc_ec_master *master, uint32_t slave,
+        uint16_t index, uint8_t subindex, uint8_t width, uint64_t value,
+        char *err, size_t err_len);
+
 STC_EC_API int stc_ec_receive(stc_ec_master *master);
 STC_EC_API int stc_ec_domain_process(stc_ec_master *master);
 STC_EC_API int stc_ec_domain_queue(stc_ec_master *master);

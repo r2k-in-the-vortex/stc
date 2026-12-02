@@ -78,8 +78,3 @@ reason = "Reserved by D-280 for an extra slave at runtime; WL-7 Phase 7 implemen
 id = "STC-W-IO-ETH-008"
 status = "not-implemented"
 reason = "Reserved by D-280 for a downstream position shift; WL-7 Phase 7 implements the degraded diagnostic with an emitting test and traceability entry."
-
-[[rule]]
-id = "STC-W-IO-ETH-010"
-status = "not-implemented"
-reason = "Reserved by D-280 for unavailable required read-back or capability; WL-7 Phases 4/7 implement the degraded diagnostic with an emitting test and traceability entry."

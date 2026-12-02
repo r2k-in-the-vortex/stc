@@ -289,6 +289,8 @@ type SlaveConfigureFn =
     unsafe extern "C" fn(*mut c_void, u32, *const CShimSlaveDesc, *mut c_char, usize) -> c_int;
 type SlaveIdentityFn =
     unsafe extern "C" fn(*mut c_void, u32, *mut CShimSlaveIdentity, *mut c_char, usize) -> c_int;
+type SlaveStartupSdoFn =
+    unsafe extern "C" fn(*mut c_void, u32, u16, u8, u8, u64, *mut c_char, usize) -> c_int;
 type SlaveConfigurePdosFn = unsafe extern "C" fn(
     *mut c_void,
     u32,
@@ -327,6 +329,7 @@ struct Api {
     master_close: MasterCloseFn,
     domain_create: MasterOpFn,
     slave_identity: SlaveIdentityFn,
+    slave_startup_sdo: SlaveStartupSdoFn,
     slave_configure: SlaveConfigureFn,
     slave_configure_pdos: SlaveConfigurePdosFn,
     slave_configure_dc: SlaveConfigureDcFn,
@@ -419,6 +422,7 @@ impl LoadedShim {
             master_close: resolve_symbol!(handle, "stc_ec_master_close", _)?,
             domain_create: resolve_symbol!(handle, "stc_ec_domain_create", _)?,
             slave_identity: resolve_symbol!(handle, "stc_ec_slave_identity", _)?,
+            slave_startup_sdo: resolve_symbol!(handle, "stc_ec_slave_startup_sdo", _)?,
             slave_configure: resolve_symbol!(handle, "stc_ec_slave_configure", _)?,
             slave_configure_pdos: resolve_symbol!(handle, "stc_ec_slave_configure_pdos", _)?,
             slave_configure_dc: resolve_symbol!(handle, "stc_ec_slave_configure_dc", _)?,
@@ -544,6 +548,34 @@ impl EcShim for LoadedShim {
             },
             online: out.online != 0,
         })
+    }
+
+    fn slave_startup_sdo(
+        &mut self,
+        master: *mut c_void,
+        slave: u32,
+        index: u16,
+        subindex: u8,
+        width: u8,
+        value: u64,
+    ) -> ShimResult<()> {
+        let mut error = [0_u8; ERROR_BUFFER];
+        let rc = unsafe {
+            (self.api.slave_startup_sdo)(
+                master,
+                slave,
+                index,
+                subindex,
+                width,
+                value,
+                error.as_mut_ptr().cast::<c_char>(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(call_error(rc, &error, "slave startup SDO"));
+        }
+        Ok(())
     }
 
     fn slave_configure(
@@ -889,6 +921,15 @@ trait EcShim: Send {
         master: *mut c_void,
         position: u32,
     ) -> ShimResult<SlaveIdentityInfo>;
+    fn slave_startup_sdo(
+        &mut self,
+        master: *mut c_void,
+        slave: u32,
+        index: u16,
+        subindex: u8,
+        width: u8,
+        value: u64,
+    ) -> ShimResult<()>;
     fn slave_configure(
         &mut self,
         master: *mut c_void,
@@ -971,6 +1012,20 @@ struct ParsedDevice {
     entries: Vec<EntryDesc>,
     channels: Vec<ChannelConfig>,
     dc: Option<DcConfig>,
+    startup: Vec<StartupSdo>,
+}
+
+/// One ordered startup SDO (D-274, D-278, Phase 7).
+#[derive(Clone, Copy, Debug)]
+struct StartupSdo {
+    index: u16,
+    subindex: u8,
+    width: u8,
+    value: u64,
+    /// 0 = none, 1 = best-effort, 2 = required read-back.
+    verify: u8,
+    /// Whether the value fits the master's 8/16/32-bit startup SDO path.
+    supported: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1027,6 +1082,8 @@ struct Active {
     failure_codes: Vec<Option<String>>,
     /// Per-device declared DC configuration (Phase 7 read-back is unverified).
     device_dc_configured: Vec<bool>,
+    /// Per-device startup read-back policy (0 none, 1 best-effort, 2 required).
+    device_startup_verify: Vec<u8>,
     dc_active: bool,
 }
 
@@ -1054,6 +1111,8 @@ pub struct EthercatBackend {
     device_stale: Vec<bool>,
     /// Per-device degraded diagnostic code (Phase 7).
     device_failure_codes: Vec<Option<String>>,
+    /// Per-device startup read-back policy (0 none, 1 best-effort, 2 required).
+    device_startup_verify: Vec<u8>,
     /// Previous per-device stale flags, used for transition-only warning
     /// emission (D-278, Phase 7).
     previous_device_stale: Vec<bool>,
@@ -1089,6 +1148,7 @@ impl EthercatBackend {
             stale: false,
             device_stale: Vec::new(),
             device_failure_codes: Vec::new(),
+            device_startup_verify: Vec::new(),
             previous_device_stale: Vec::new(),
             recovery_streak: 0,
             recovery_cycles: DEFAULT_RECOVERY_CYCLES,
@@ -1328,6 +1388,7 @@ impl DeviceBackend for EthercatBackend {
         self.stale = false;
         self.device_stale = vec![false; config.devices.len()];
         self.device_failure_codes = vec![None; config.devices.len()];
+        self.device_startup_verify = vec![0; config.devices.len()];
         self.previous_device_stale = vec![false; config.devices.len()];
         self.recovery_streak = 0;
         self.recoveries = 0;
@@ -1351,6 +1412,7 @@ impl DeviceBackend for EthercatBackend {
             ..Snapshot::default()
         };
         self.device_failure_codes = active.failure_codes.clone();
+        self.device_startup_verify = active.device_startup_verify.clone();
         self.shim = Some(shim);
         self.active = Some(active);
         self.status.state = BackendState::Ready;
@@ -1378,7 +1440,13 @@ impl DeviceBackend for EthercatBackend {
             let mut emitted_code: Option<String> = None;
             if self.device_stale.len() == failed_devices.len() {
                 for (index, slot) in self.device_stale.iter_mut().enumerate() {
+                    // A `required` startup read-back that cannot be read is
+                    // fail-closed: the device is isolated (D-278, owner
+                    // decision 2026-12-01).
+                    let readback_required =
+                        self.device_startup_verify.get(index).copied().unwrap_or(0) == 2;
                     let next = failed_devices[index]
+                        || readback_required
                         || snapshot
                             .slaves
                             .get(index)
@@ -1390,12 +1458,15 @@ impl DeviceBackend for EthercatBackend {
                             .copied()
                             .unwrap_or(false)
                     {
-                        emitted_code = self
-                            .device_failure_codes
-                            .get(index)
-                            .cloned()
-                            .flatten()
-                            .or_else(|| Some(codes::W_DEVICE_ISOLATED.to_string()));
+                        emitted_code = if readback_required {
+                            Some(codes::W_READ_BACK_UNAVAILABLE.to_string())
+                        } else {
+                            self.device_failure_codes
+                                .get(index)
+                                .cloned()
+                                .flatten()
+                                .or_else(|| Some(codes::W_DEVICE_ISOLATED.to_string()))
+                        };
                     }
                     *slot = next;
                 }
@@ -1522,6 +1593,17 @@ impl DeviceBackend for EthercatBackend {
                     "free-run"
                 };
                 values.insert(format!("slave{index}.dc"), dc.into());
+                let verify = active
+                    .device_startup_verify
+                    .get(index)
+                    .copied()
+                    .unwrap_or(0);
+                let startup = match verify {
+                    2 => "required-unverified",
+                    1 => "best-effort-unverified",
+                    _ => "queued",
+                };
+                values.insert(format!("slave{index}.startup"), startup.into());
             }
         }
         values.insert("master.recoveries".into(), self.recoveries.to_string());
@@ -1613,6 +1695,7 @@ fn build_active(
     let mut failed_devices = vec![false; device_count];
     let mut failure_codes = vec![None; device_count];
     let mut device_dc_configured = vec![false; device_count];
+    let mut device_startup_verify = vec![0_u8; device_count];
     let mut channels = Vec::new();
     // Phase 7 (D-278): configure each device independently. A device that
     // fails identity/configuration/PDO/DC is isolated: it receives no further
@@ -1655,15 +1738,48 @@ fn build_active(
                 shim.slave_configure_dc(master, slave, dc).is_ok()
             });
         let dc_failed = pdos_ok && !dc_ok;
-        let configured = dc_ok;
         device_dc_configured[index] = device.dc.is_some();
+        // Phase 7 (D-274, D-278): queue the ordered generic startup SDOs at
+        // their declared states through the master's startup SDO path. An
+        // unsupported value or a queue failure isolates the device; required
+        // read-back is never claimed without a live read.
+        let mut startup_verify = 0_u8;
+        let mut startup_ok = dc_ok;
+        if dc_ok {
+            for operation in &device.startup {
+                startup_verify = startup_verify.max(operation.verify);
+                if operation.supported
+                    && shim
+                        .slave_startup_sdo(
+                            master,
+                            slave,
+                            operation.index,
+                            operation.subindex,
+                            operation.width,
+                            operation.value,
+                        )
+                        .is_ok()
+                {
+                    continue;
+                }
+                startup_ok = false;
+                break;
+            }
+        }
+        device_startup_verify[index] = startup_verify;
+        let configured = dc_ok && startup_ok;
         if !configured {
             failed_devices[index] = true;
-            failure_codes[index] = Some(if dc_failed {
-                codes::W_MISSING_DC_REFERENCE.to_string()
-            } else {
-                codes::W_DEVICE_ISOLATED.to_string()
-            });
+            failure_codes[index] = Some(
+                if dc_failed {
+                    codes::W_MISSING_DC_REFERENCE
+                } else if !startup_ok {
+                    codes::W_READ_BACK_UNAVAILABLE
+                } else {
+                    codes::W_DEVICE_ISOLATED
+                }
+                .to_string(),
+            );
             continue;
         }
     }
@@ -1759,6 +1875,7 @@ fn build_active(
         failed_devices: failed_devices.clone(),
         failure_codes,
         device_dc_configured: device_dc_configured.clone(),
+        device_startup_verify: device_startup_verify.clone(),
         dc_active: parsed
             .devices
             .iter()
@@ -1969,6 +2086,7 @@ fn parse_data_device(device: &BackendDeviceConfig) -> Result<ParsedDevice> {
             })?,
     };
     let dc = parse_dc(device, object)?;
+    let startup = parse_startup(device, object)?;
 
     let (syncs, pdos, entries, entry_info) = parse_syncs(device, object)?;
     let channels = parse_pdo_channels(device, object, &entry_info)?;
@@ -2102,6 +2220,7 @@ fn parse_data_device(device: &BackendDeviceConfig) -> Result<ParsedDevice> {
         entries,
         channels: channel_configs,
         dc,
+        startup,
     })
 }
 
@@ -2556,6 +2675,131 @@ fn validate_channel_image(
     Ok(())
 }
 
+fn parse_startup(
+    device: &BackendDeviceConfig,
+    object: &BTreeMap<String, Json>,
+) -> Result<Vec<StartupSdo>> {
+    let Some(value) = object.get("startup") else {
+        return Ok(Vec::new());
+    };
+    let operations = value.as_array().ok_or_else(|| {
+        cfg_error(format!(
+            "device `{}` `startup` must be an array of startup operations",
+            device.name
+        ))
+    })?;
+    let mut startup = Vec::with_capacity(operations.len());
+    for operation in operations {
+        let table = operation.as_object().ok_or_else(|| {
+            cfg_error(format!(
+                "device `{}` startup operation must be a table/object",
+                device.name
+            ))
+        })?;
+        let index = required_u16(table, "index", device)?;
+        let subindex = required_u8(table, "subindex", device, "startup operation")?;
+        let width = required_u8(table, "width", device, "startup operation")?;
+        if !matches!(width, 8 | 16 | 32) {
+            return Err(cfg_error(format!(
+                "device `{}` startup operation `width` must be 8, 16 or 32",
+                device.name
+            )));
+        }
+        let verify = match table.get("verify").and_then(Json::as_str) {
+            Some("required") => 2,
+            Some("best-effort") => 1,
+            Some("none") | None => 0,
+            Some(other) => {
+                return Err(cfg_error(format!(
+                    "device `{}` startup `verify` must be `none`, `best-effort` or `required`, not \
+                     `{other}`",
+                    device.name
+                )));
+            }
+        };
+        let (value, supported) = parse_startup_value(device, table)?;
+        startup.push(StartupSdo {
+            index,
+            subindex,
+            width,
+            value,
+            verify,
+            supported,
+        });
+    }
+    Ok(startup)
+}
+
+fn parse_startup_value(
+    device: &BackendDeviceConfig,
+    table: &BTreeMap<String, Json>,
+) -> Result<(u64, bool)> {
+    let Some(ty) = table.get("type").and_then(Json::as_str) else {
+        return Err(cfg_error(format!(
+            "device `{}` startup operation is missing `type`",
+            device.name
+        )));
+    };
+    let Some(text) = table.get("value").and_then(Json::as_str) else {
+        return Err(cfg_error(format!(
+            "device `{}` startup `value` must be a string interpreted by its `type`",
+            device.name
+        )));
+    };
+    let text = text.trim();
+    let integer = || match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => i128::from_str_radix(hex, 16).ok(),
+        None => text.parse::<i128>().ok(),
+    };
+    // Values that do not fit the master's 8/16/32-bit startup SDO path are
+    // a capability gap: the device is isolated at configuration time, never
+    // silently ignored (D-278).
+    let unsupported = Ok((0, false));
+    match ty {
+        "bool" => match text {
+            "true" => Ok((1, true)),
+            "false" => Ok((0, true)),
+            _ => Err(cfg_error(format!(
+                "device `{}` startup `bool` value must be `true` or `false`",
+                device.name
+            ))),
+        },
+        "unsigned" => integer()
+            .and_then(|value| u64::try_from(value).ok())
+            .map(|value| (value, true))
+            .ok_or_else(|| {
+                cfg_error(format!(
+                    "device `{}` startup `unsigned` value is not an unsigned integer",
+                    device.name
+                ))
+            }),
+        "signed" => integer()
+            .and_then(|value| i64::try_from(value).ok())
+            .map(|value| (value.cast_unsigned(), true))
+            .ok_or_else(|| {
+                cfg_error(format!(
+                    "device `{}` startup `signed` value is not a signed integer",
+                    device.name
+                ))
+            }),
+        "f32" => text
+            .parse::<f32>()
+            .map(|value| (u64::from(value.to_bits()), true))
+            .map_err(|_| {
+                cfg_error(format!(
+                    "device `{}` startup `f32` value is not a number",
+                    device.name
+                ))
+            }),
+        "f64" | "string" | "bytes" => unsupported,
+        other => Err(cfg_error(format!(
+            "device `{}` startup `type` `{other}` is not `bool`, `unsigned`, `signed`, `f32`, `f64`, \
+             `string` or `bytes`",
+            device.name
+        ))),
+    }
+}
+
 fn parse_dc(
     device: &BackendDeviceConfig,
     object: &BTreeMap<String, Json>,
@@ -2912,6 +3156,21 @@ mod tests {
             })
         }
 
+        fn slave_startup_sdo(
+            &mut self,
+            _master: *mut c_void,
+            slave: u32,
+            index: u16,
+            subindex: u8,
+            width: u8,
+            value: u64,
+        ) -> ShimResult<()> {
+            self.record(&format!(
+                "slave_startup_sdo:{slave}:{index}:{subindex}:{width}:{value}"
+            ));
+            self.failure("slave_startup_sdo").map_or(Ok(()), Err)
+        }
+
         fn slave_configure(
             &mut self,
             _master: *mut c_void,
@@ -3190,6 +3449,103 @@ mod tests {
             1,
             1,
         )
+    }
+
+    fn startup_config(startup: &str) -> BackendConfig {
+        let text = DATA_CONFIG.replacen(
+            "\"pdo-channels\": [",
+            &format!("\"startup\": [{startup}],\n        \"pdo-channels\": ["),
+            1,
+        );
+        let text: &'static str = Box::leak(text.into_boxed_str());
+        config(
+            vec![device("diewu", "ethercat", Some(text), data_channels())],
+            data_bindings(),
+            1,
+            1,
+        )
+    }
+
+    #[test]
+    fn startup_sdos_are_queued_in_declared_order() {
+        let config = startup_config(
+            r#"{"index": 24672, "subindex": 0, "type": "unsigned", "value": "8", "width": 16, "verify": "none"},
+               {"index": 24674, "subindex": 1, "type": "bool", "value": "true", "width": 8, "verify": "none"}"#,
+        );
+        let (mut backend, shared) = fake_backend(2);
+        backend.cold_start(&config).expect("cold start");
+        let calls = shared.lock().expect("calls").calls.clone();
+        let queued: Vec<&String> = calls
+            .iter()
+            .filter(|call| call.starts_with("slave_startup_sdo:"))
+            .collect();
+        assert_eq!(
+            queued,
+            vec![
+                "slave_startup_sdo:0:24672:0:16:8",
+                "slave_startup_sdo:0:24674:1:8:1",
+            ]
+        );
+        let first = calls
+            .iter()
+            .position(|call| call.starts_with("slave_startup_sdo:"))
+            .expect("queued");
+        let activate = calls
+            .iter()
+            .position(|call| call == "master_activate")
+            .expect("activate");
+        assert!(
+            first < activate,
+            "startup SDOs are queued before activation"
+        );
+        backend.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn required_startup_readback_isolates_device() {
+        let config = startup_config(
+            r#"{"index": 24672, "subindex": 0, "type": "unsigned", "value": "8", "width": 16, "verify": "required"}"#,
+        );
+        let mut image = ProcessImage::new(config.layout);
+        let (mut backend, _shared) = fake_backend(2);
+        backend.cold_start(&config).expect("cold start");
+        backend.latch_inputs(&mut image).expect("latch");
+        let diagnostics = backend.diagnostics();
+        assert_eq!(
+            diagnostics.get("slave0.startup"),
+            Some(&"required-unverified".to_string())
+        );
+        assert_eq!(
+            diagnostics.get("slave0.input_stale"),
+            Some(&"true".to_string()),
+            "a required read-back that cannot be read isolates the device"
+        );
+        assert!(
+            backend
+                .status()
+                .last_warning
+                .as_deref()
+                .unwrap_or("")
+                .contains("STC-W-IO-ETH-010"),
+            "the required read-back emits its degraded code on the transition"
+        );
+        backend.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn unsupported_startup_value_isolates_device() {
+        let config = startup_config(
+            r#"{"index": 24672, "subindex": 0, "type": "f64", "value": "1.5", "width": 32, "verify": "none"}"#,
+        );
+        let (mut backend, _shared) = fake_backend(2);
+        backend.cold_start(&config).expect("cold start");
+        let diagnostics = backend.diagnostics();
+        assert_eq!(
+            diagnostics.get("slave0.failed"),
+            Some(&"true".to_string()),
+            "a value outside 8/16/32-bit startup SDOs isolates the device"
+        );
+        backend.shutdown().expect("shutdown");
     }
 
     fn start_basic() -> (EthercatBackend, Arc<Mutex<FakeShared>>) {
