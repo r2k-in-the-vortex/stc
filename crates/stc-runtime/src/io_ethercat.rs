@@ -3611,7 +3611,9 @@ mod tests {
             Some(&"1".to_string()),
             "a mismatched device is isolated"
         );
-        run_cycles(&mut backend, &mut image, 2);
+        // Transition-only emission: read the warning after the isolation
+        // cycle; a second cycle clears it (D-274).
+        run_cycles(&mut backend, &mut image, 1);
         let diagnostics = backend.diagnostics();
         assert_eq!(
             diagnostics.get("slave0.observed"),
