@@ -1005,7 +1005,6 @@ struct ParsedDevice {
     name: String,
     master: u16,
     desc: SlaveDesc,
-    startup_timeout: Duration,
     recovery_cycles: u32,
     syncs: Vec<SyncDesc>,
     pdos: Vec<PdoDesc>,
@@ -1056,7 +1055,6 @@ struct ParsedConfig {
     master: u16,
     devices: Vec<ParsedDevice>,
     status_channels: Vec<StatusChannel>,
-    startup_timeout: Duration,
     recovery_cycles: u32,
 }
 
@@ -1638,12 +1636,6 @@ impl DeviceBackend for EthercatBackend {
     }
 }
 
-impl Active {
-    fn device_size(&self) -> usize {
-        self.device_count
-    }
-}
-
 fn exchange_cycle(shim: &mut dyn EcShim, active: &Active) -> ShimResult<Snapshot> {
     shim.receive(active.master)?;
     // Phase 7 (D-278): an empty domain (every device isolated) has no process
@@ -2035,7 +2027,6 @@ fn parse_config(config: &BackendConfig) -> Result<ParsedConfig> {
 
     let mut devices = Vec::with_capacity(data_devices.len());
     let mut master = None;
-    let mut startup_timeout = Duration::ZERO;
     let mut recovery_cycles = 0_u32;
     for device in &data_devices {
         let parsed = parse_data_device(device)?;
@@ -2049,7 +2040,6 @@ fn parse_config(config: &BackendConfig) -> Result<ParsedConfig> {
             )));
         }
         master = Some(parsed.master);
-        startup_timeout = startup_timeout.max(parsed.startup_timeout);
         recovery_cycles = recovery_cycles.max(parsed.recovery_cycles);
         devices.push(parsed);
     }
@@ -2075,7 +2065,6 @@ fn parse_config(config: &BackendConfig) -> Result<ParsedConfig> {
         master: master.unwrap_or(0),
         devices,
         status_channels,
-        startup_timeout,
         recovery_cycles,
     })
 }
@@ -2107,7 +2096,9 @@ fn parse_data_device(device: &BackendDeviceConfig) -> Result<ParsedDevice> {
     let product_code = required_identity(object, "product", device)?;
     let check_revision = object.contains_key("revision");
     let revision = optional_identity(object, "revision", device)?.unwrap_or(0);
-    let startup_timeout = match object.get("startup-timeout") {
+    // `startup-timeout` is retired as a fatal gate (Phase 7); it is still
+    // validated so an invalid value keeps failing configuration.
+    let _startup_timeout = match object.get("startup-timeout") {
         None => DEFAULT_STARTUP_TIMEOUT,
         Some(value) => {
             let text = value.as_str().ok_or_else(|| {
@@ -2265,7 +2256,6 @@ fn parse_data_device(device: &BackendDeviceConfig) -> Result<ParsedDevice> {
             check_revision,
             serial: None,
         },
-        startup_timeout,
         recovery_cycles,
         syncs,
         pdos,
@@ -3717,7 +3707,6 @@ mod tests {
             return;
         }
         let config = hil_config(0x0001_0200, 2);
-        let mut image = ProcessImage::new(config.layout);
         let mut backend = EthercatBackend::new();
         backend
             .cold_start(&config)
