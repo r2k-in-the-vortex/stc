@@ -78,3 +78,8 @@ reason = "Reserved by D-280 for an extra slave at runtime; WL-7 Phase 7 implemen
 id = "STC-W-IO-ETH-008"
 status = "not-implemented"
 reason = "Reserved by D-280 for a downstream position shift; WL-7 Phase 7 implements the degraded diagnostic with an emitting test and traceability entry."
+
+[[rule]]
+id = "STC-E-IO-ETH-008"
+status = "not-implemented"
+reason = "Startup-timeout is retired as a fatal gate (WL-7 Phase 7, owner decision 2026-12-01); the PLC cycle starts after master activation regardless of slave AL state, so no startup-timeout error is emitted."

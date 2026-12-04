@@ -50,8 +50,6 @@ pub mod codes {
     pub const ETH_CONFIG: &str = "STC-E-IO-ETH-006";
     /// A bound channel does not resolve or disagrees with the image.
     pub const ETH_BINDING: &str = "STC-E-IO-ETH-007";
-    /// The startup timeout expired before every slave reached OP.
-    pub const ETH_STARTUP: &str = "STC-E-IO-ETH-008";
     /// A runtime fieldbus fault was observed; inputs are stale.
     pub const W_ETHERCAT_FAULT: &str = "STC-W-IO-ETH-003";
     /// A device failed identity, configuration, startup, DC or OP and is
