@@ -233,9 +233,10 @@ reviewable offline and does not need the ESI to revalidate.
   explicitly selected; only the selected mode's PDO/channel/startup/DC projection reaches the
   compiler-facing profile.
 - Generic startup operations form one ordered, required plan. Each operation names an object,
-  an explicit value type, an explicit `preop`/`safeop` state, a bounded timeout and a verification
-  policy (`none`, `best-effort`, `required`). Values are typed at parse time and stored with an
-  unambiguous spelling, so an unsigned `8` and a float `8.0` never alias. An operation that
+  an explicit value type, an explicit 8/16/32-bit wire width, an explicit `preop`/`safeop` state,
+  a bounded timeout and a verification policy (`none`, `best-effort`, `required`). Values are typed
+  at parse time and stored with an unambiguous spelling, so an unsigned `8` and a float `8.0` never
+  alias. An operation that
   addresses PDO assignment or mapping objects is rejected (`STC-E-IO-ETH-020`); PDO configuration
   is applied only through the native PDO path.
 - The former fatal `startup-timeout` device field is retired from this schema. `startup-timeout`

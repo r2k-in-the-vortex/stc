@@ -357,6 +357,9 @@ fn config_validate_cross_checks_the_engineering_projection() {
 fn save_startup_appends_to_the_selected_mode_and_rejects_pdo_objects() {
     let directory = workdir("startup");
     let config = write(&directory, "config.json", CONFIG);
+
+    // The startup SDO width is explicit, never inferred (D-274): without
+    // `--width` the operation is rejected and the source stays untouched.
     let output = run(&[
         "ethercat",
         "sdo",
@@ -369,6 +372,33 @@ fn save_startup_appends_to_the_selected_mode_and_rejects_pdo_objects() {
         path_string(&config),
         "--type",
         "unsigned",
+    ]);
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(
+        text(&output).contains("STC-E-IO-ETH-025"),
+        "{}",
+        text(&output)
+    );
+    let rejected = std::fs::read_to_string(&config).expect("configuration");
+    assert!(
+        !rejected.contains("startup_0_0x6060_0"),
+        "an operation without an explicit width is never persisted: {rejected}"
+    );
+
+    let output = run(&[
+        "ethercat",
+        "sdo",
+        "save-startup",
+        "0",
+        "0x6060",
+        "0",
+        "8",
+        "--config",
+        path_string(&config),
+        "--type",
+        "unsigned",
+        "--width",
+        "8",
         "--state",
         "safeop",
         "--verify",
@@ -385,6 +415,7 @@ fn save_startup_appends_to_the_selected_mode_and_rejects_pdo_objects() {
     assert!(saved.contains("\"state\": \"safeop\""), "{saved}");
     assert!(saved.contains("\"verify\": \"required\""), "{saved}");
     assert!(saved.contains("\"timeout_ms\": 2500"), "{saved}");
+    assert!(saved.contains("\"width\": 8"), "{saved}");
 
     let output = run(&[
         "ethercat",
@@ -398,6 +429,8 @@ fn save_startup_appends_to_the_selected_mode_and_rejects_pdo_objects() {
         path_string(&config),
         "--type",
         "unsigned",
+        "--width",
+        "8",
     ]);
     assert!(!output.status.success(), "{}", text(&output));
     assert!(
@@ -418,6 +451,8 @@ fn save_startup_appends_to_the_selected_mode_and_rejects_pdo_objects() {
         path_string(&config),
         "--type",
         "unsigned",
+        "--width",
+        "8",
     ]);
     assert!(!output.status.success(), "{}", text(&output));
     assert!(
