@@ -1341,7 +1341,11 @@ Phase 9 owner walkthrough and manual acceptance remain the closure gate.
 --check` pass; on `ecat` the runtime lib suite (589 passed, 1 ignored, including
 the three HIL tests), the integration suites (27 binaries) and the shim smoke test
 pass, `cargo clippy -p stc-runtime --all-targets -- -D warnings` is clean, and
-`stc-manifest`/`stc-driver` pass.
+`stc-manifest` passes. `stc-driver` passes 8/9: `release_embedding_archive_is_debug_free`
+is blocked by this host's `llvm-objcopy` 18.1.3, which rewrites the `ring`
+`curve25519.o` member into an object GNU `ld` rejects (GNU `objcopy
+--strip-debug` strips the same member linkably). That is a toolchain gap outside
+WL-7, not a runtime result.
 
 ### Phase 8 — Corpus, simulator, HIL and acceptance evidence
 
