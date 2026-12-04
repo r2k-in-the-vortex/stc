@@ -1311,6 +1311,38 @@ startup-ordering tests, DC apply/free-run/read-back-unavailable tests, transitio
 `STC-W-IO-ETH-004`–`019`, the emitting-test/traceability record for the ABI/ownership and runtime
 families, and the runtime section of the verification report.
 
+**Bench evidence (2026-12-02).** Host `ecat-host`, kernel `6.12.115-ecat-rt`, IgH
+EtherCAT master 1.6.13, one DIEWU slave in PREOP (vendor `0x00000b95`, product
+`0x00010200`, revision 1, serial 0, three sync managers, `sdo_count=0`, no CoE).
+The ABI 2 shim built against IgH loads and passes the version/symbol handshake on
+this host. The phase-3 `dc` probe run on the same bench now stops in PREOP (WC 3,
+`wc_state=2`, `al_state=2`) although its 2026-11-26 run reached OP, so this
+bench slave currently does not enter OP even with the probe's own DC profile; with
+`STC_ETHERCAT_HARDWARE=1` the three HIL tests pass
+(`hil_diewu_configures_and_runs_cycles`,
+`hil_diewu_identity_mismatch_isolates_with_zero_writes`,
+`hil_diewu_revision_mismatch_isolates`). The runtime reports
+`slave0.observed = present`, `domain.wc_state = 2`, a nonzero working counter and
+`slave0.input_stale = 1` accordingly, and the identity/revision mismatch tests
+confirm cold start succeeds, the device is isolated with zero writes, and the
+`STC-W-IO-ETH-004` transition warning emits once. Required read-back and
+best-effort verification need a CoE-capable slave and remain mock/unit-tested only;
+`startup-timeout` stays retired. No hard-real-time or safety claim is added. The
+Phase 9 owner walkthrough and manual acceptance remain the closure gate.
+
+| Evidence | SHA-256 |
+| --- | --- |
+| `~/stc-wl7-phase7/logs/runtime-tests-20261202.log` | `6aab7d066a0c75d7e1f4997de0ce03236c4828435c2e9b5d3d12d253c73f5abe` |
+| `~/stc-wl7-phase7/logs/clippy-20261202.log` | `afb9dad3a20e76b6d5e2a3a42176aecef2fa94af86b5093cabd9e4725d0887af` |
+| `target/wl7/libstc_io_ethercat.so` | `4b5426bf1040b0aa97aa746b2c225a97d3f3b58fa319deda811315f0b63e787c` |
+
+**Local checks (2026-12-02).** `cargo fmt --all --check`, `git diff --check`,
+`check_docs.py`, `cargo xtask traceability --check` and `cargo xtask host-audit
+--check` pass; on `ecat` the runtime lib suite (589 passed, 1 ignored, including
+the three HIL tests), the integration suites (27 binaries) and the shim smoke test
+pass, `cargo clippy -p stc-runtime --all-targets -- -D warnings` is clean, and
+`stc-manifest`/`stc-driver` pass.
+
 ### Phase 8 — Corpus, simulator, HIL and acceptance evidence
 
 **Goal:** demonstrate the engineering workflow with synthetic, vendor-format and hardware evidence.
