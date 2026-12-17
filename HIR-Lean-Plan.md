@@ -1,0 +1,417 @@
+# Selective verification of Structured Text with Lean
+
+Let an engineer prove properties of selected ST functions, function blocks (FBs)
+and single-task programs while the rest of the application continues to build
+normally. Each phase ends with a runnable industrial example and a checked proof.
+
+## Launch status — plan and Phase 1a approved
+
+This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
+with the branch and delivery exceptions below. The owner answered Q1–Q8 on
+2026-12-16 and approved this plan and Phase 1a scope the same day.
+Implementation starts after the baseline passes CI. The semantics 1.1
+fixes and exploratory Lean files are baseline work, not a shipped backend.
+
+## Phase 0 — close owner questions and lock scope
+
+**Goal.** Set the delivery boundary, semantic obligations and acceptance process.
+
+**Work.** Record the owner's answers, separate the first useful release from
+optional extensions, and identify which evidence supports each claim.
+
+| ID | Owner answer, 2026-12-16 | Decision |
+| --- | --- | --- |
+| Q1 | Continue on `codex/hir-lean-plan`, started from `WL-7` at `821c47c`. WL-7 and v3 can ship independently. Target post-v3 by default, with early inclusion possible if ready. | D-293 |
+| Q2 | First ship the smallest useful Lean emission. Develop subsequent capabilities as viable, each independently mergeable. No bundle of phases is required for release. | D-293 |
+| Q3 | Preserve the meaning of ST across both outputs. Share lowering, compare every supported construct and prove direct-to-core agreement for the first showcase. Track the scope of evidence without imposing a proof-count target. | D-294 |
+| Q4 | Adopt the selective CLI and transitive eligibility contract below. Ordinary builds remain unchanged. | D-295 |
+| Q5 | Emit disposable modules and a versioned manifest under `target/stc/lean/`. Keep user proofs in a separate Lake project. Use pinned core Lean through phase 3. | D-295 |
+| Q6 | Preserve machine operations and traps, require evidence for stronger mathematical domains, and distinguish initialization, calls, scans and explicit time. The exclusions below apply. | D-294 |
+| Q7 | Green CI and phase evidence cover automated checks. The owner reviews each independent specification against its engineering requirement and approves each pre-PR walkthrough. No timing gates. | D-293 |
+| Q8 | Isolate pinned Mathlib in a showcase package. Use exact or bounded instances with explicit rounding. Require scalar proportional stability in phase 6. Keep floating-point error bounds, PI/PID stability and finite-precision convergence as research extensions. | D-296 |
+
+**Exit and evidence.** The answers are recorded in [Decisions.md](specification/Decisions.md)
+as D-293 through D-296. Before starting, record the planning commit and green CI, and establish
+a clean baseline on this branch. Keep prerequisite fixes separately reviewable.
+No new wishlist ID, v3 scope change or branch recreation is required.
+
+## Central design principle — resolve ST semantics once
+
+**Both backends must implement the same observable behavior for the same
+typed program.** Resolve dialect choices once, before the backend split.
+Observations include results, state after each invocation, evaluation order
+where observable, termination and traps. A different parser or a second
+implementation of ST type promotion could prove a property of a different
+program. Even a shared syntax tree alone cannot prevent that mistake.
+
+Feed the same resolved, typed `stc_hir::HirCrate` to the existing LLVM backend
+and a new Lean backend alongside `stc-codegen`. Share type resolution, constants,
+implicit conversions and build configuration. Never reparse ST in a separate
+verification frontend. Record the compiler version, configuration and HIR digest
+with each generated module so CI can identify stale proofs.
+
+Keep the current HIR as the input. Add a shared, target-independent elaboration
+pass in or beside `stc-hir` that produces explicit operations and ordered steps
+for both consumers. Reuse facts already in HIR. Put uniform rules in shared
+operation contracts rather than duplicating flags on every expression.
+Keep SSA, basic block layout, intrinsics, addresses, calling conventions and
+GOT mechanics in LLVM codegen. Verify their observable effects separately.
+
+- **Compiler-owned** Lean definitions describe what the ST does. Emit readable
+  functions and explicit state transitions. Preserve source locations for diagnostics.
+- **Engineer-owned** specifications describe what it should do. Keep them and
+  their proofs in separate files that regeneration never overwrites.
+- **Shared library** models scalar operations, initialization, state updates,
+  iteration and traces. Reuse `Stc.Exact` and `Stc.Sem` where applicable. Derive
+  reusable lemmas for bounds, successful evaluation and induction over calls.
+
+Start with direct Lean emission. Alongside it, emit `Stc.Hir` terms for the
+supported core and check agreement with the reference interpreter, including
+termination with sufficient fuel. Generate agreement proofs independently of
+user specifications as coverage grows. The existing core models scalar program
+cycles but excludes FB calls, enums and aggregates. Extend it incrementally or
+justify each lowering to the core. Report agreement coverage separately.
+
+[ProofSketch](lean/ProofSketch.lean) and [EdgeSketch](lean/EdgeSketch.lean) are
+hand-written examples of the desired output. The first derives agreement via
+the specification. Neither establishes correctness of a generator.
+
+## Where semantics still live in LLVM lowering
+
+Initial audit of the planned subset on WL-7. Rust HIR already records expression
+types, resolved operands and [casts](crates/stc-hir/src/hir.rs#L781). The
+following rules are still implemented during lowering. Some also have Lean
+models. The migration goal is to remove independent choices from the emitters.
+
+| Phase | Current decision point | Shared contract to implement |
+| --- | --- | --- |
+| 1a | [Expression scheduling](crates/stc-codegen/src/expr.rs#L174) | Distinguish lazy Boolean AND/OR from eager bit operations. Sequence operands left to right, including which trap wins. |
+| 1b | [Call evaluation](crates/stc-codegen/src/expr.rs#L214) and [binding](crates/stc-codegen/src/call.rs#L165) | Evaluate actuals in source order into temporaries, then bind by resolved formal. Preserve both orders in the model. |
+| 1a, 1b | [Arithmetic](crates/stc-codegen/src/expr.rs#L1302) and [division](crates/stc-codegen/src/expr.rs#L1475) | Select typed checked operations using resolved widths and signedness. Specify overflow, zero divisors and signed minimum with −1 for DIV and MOD. Reuse exact scalar contracts. |
+| 1b, 5 | [Conversions](crates/stc-codegen/src/expr.rs#L1579) | Resolve conversion behavior beyond implicit/explicit syntax. Define accepted ranges, narrowing, NaN rejection, conversion traps and real-to-integer truncation. |
+| 2, 3 | [Initialization](crates/stc-codegen/src/unit.rs#L1903) and [FB calls](crates/stc-codegen/src/oop.rs#L126) | Specify defaults and initializer order separately from calls. Sequence input evaluation and writes, body execution, retained fields and output copies including negation. |
+| 3 | [Standard FB bodies](crates/stc-codegen/src/stdlib.rs#L100) | Give edge detectors, latches, counters and timers versioned transition contracts. Lower their bodies through shared operations or validate the specialized implementations. |
+| 4 | [FOR lowering](crates/stc-codegen/src/stmt.rs#L235) | Assign start before sampling end and step once. Specify direction, inclusive tests, zero-step policy, CONTINUE and checked increment after the last body. Reject unsupported step cases. |
+| 4 | [Indexing](crates/stc-codegen/src/place.rs#L2371) | Check each index against its declared bounds and normalize by the lower bound. Keep address calculations target-specific. |
+
+### First agreement checks
+
+1. **Boolean short-circuiting (fixed in semantics 1.1).** With default-zero
+   DINT `x` and BOOL `y`, compile `y := (x <> 0) AND ((10 / x) > 1);`.
+   [STC-GRAM-013](specification/Syntax/Grammar.md#L610) requires short-circuiting.
+   The inspected IR branches around signed division and selects false.
+   Running the equivalent hand-built Lean HIR through `stcSem` returned
+   `divZero` before the fix. [Machine.binaryL](lean/Stc/Sem/Machine.lean#L553)
+   now skips the right operand when the Boolean result is determined.
+   Keep both skipped and required trapping operands in the regression suite.
+2. **Named argument order (fixed in semantics 1.1).** The [exporter](crates/stc-hir/src/core_dump.rs#L1753)
+   previously sorted actual expressions before evaluation, changing the first
+   trap from division by zero to overflow. A forwarding function now captures
+   values in source order before formal binding. Keep both the competing-trap
+   and global-read-before-write cases when moving ordering into shared HIR.
+
+## Reusing the Lean IR specification
+
+[Stc.Codegen.Ir](lean/Stc/Codegen/Ir.lean) defines an in-memory target fragment
+and well-formedness. [Stc.Codegen.Semantics](lean/Stc/Codegen/Semantics.lean#L1783)
+relates its executor to target steps. These are useful for checking what the
+emitted IR does. They do not establish that Rust lowering implements the source
+semantics. Use the existing [verification roadmap](specification/Verification/VerificationProgramPlan.md#L753)
+for artifact validation and source-to-target simulation.
+
+The long-term compiler verification roadmap has two links to the same source
+model. Each increment reports which links it has established. The first release
+requires the first link for scaling and differential evidence for the second.
+
+1. Prove the readable generated Lean function agrees with source evaluation
+   for related inputs and initial states. Include traps and termination.
+2. Validate the actual emitted IR against the modeled fragment, then prove its
+   execution refines that same source evaluation under documented ABI and
+   memory assumptions. Relate decoded results, traps and next state. For FBs,
+   prove initialization and preservation of the state relation on each call.
+
+Compose these results to transfer application properties to covered IR.
+Start with the guarded division example and checked arithmetic. Compare
+executions while building proofs, but label tests as evidence only. The
+fragment excludes floating point, process images and debug instrumentation,
+among other features. Track unsupported cases separately. LLVM optimization,
+machine code and the host runtime remain outside this guarantee.
+
+## Eligibility is transitive
+
+Analyze the typed project before emission. `stc verify --coverage` lists all POUs
+and succeeds for a valid mixed project. `stc emit-lean` accepts repeatable
+`--pou` selections. Invalid projects, unknown or excluded explicit roots, empty
+emission and generation failures return a nonzero status. Neither command
+executes user Lean. The manifest records stable qualified names, source spans,
+input digests and the versions needed to reproduce the output.
+
+1. Collect local exclusions with source spans for each program organization
+   unit (POU). Check its signature, state, initializers, body and referenced types.
+2. Build edges for direct calls, nested FB invocations, initializers and library
+   dependencies. Require a supported implementation or an explicit, versioned
+   semantic model for each dependency. Reject unresolved calls and recursive
+   components initially. Never silently substitute an unconstrained result.
+3. Propagate exclusions to callers until stable. Report a dependency path to
+   the original source location. An excluded caller leaves its callees eligible.
+4. Emit all eligible POUs by default, or a selected root and its dependencies.
+   Skip excluded roots in coverage mode. Fail an explicit request for an excluded
+   root and fail CI if a required proof disappears. Clear stale generated entries
+   from the build manifest. An unexpected emission error is a build failure.
+5. Report eligibility, emission, checked properties, assumptions and translation
+   agreement separately. A green property applies only to its stated scope.
+
+Example coverage report
+
+```text
+CommunicationHandler  excluded   pointer dereference at comm.st:142
+CommunicationMonitor  excluded   calls CommunicationHandler
+Main                  excluded   Main -> CommunicationMonitor -> CommunicationHandler
+Watchdog              eligible   consumes explicit received/sequence/time inputs
+```
+
+A caller can isolate the driver and pass sampled values to a pure watchdog.
+Its proof then covers the watchdog's response to those values. It makes no
+claim about the driver delivering correct data.
+
+## Delivery phases and showcases
+
+Each phase adds to the supported subset. Put examples under
+`examples/verification/<name>/` with ST source, an independent Lean specification,
+proofs, a short engineering explanation and one deliberate mutation. From a clean
+build, compile the ST, regenerate Lean and check proofs with Lake without proof
+holes or new unreviewed axioms. Run the original and mutated examples against
+a concrete witness when possible. A failed proof alone does not establish a bug.
+
+### Phase exits and evidence
+
+The numbered sections define each goal and work package. The table gives
+the acceptance tests for each increment alongside the common gates. Accept
+and release each row independently. Confirm the scope of the next increment
+before starting it. If a later feature is infeasible, earlier releases stand.
+
+| Phase | Exit criteria | Evidence to retain |
+| --- | --- | --- |
+| 1a | Mixed projects emit exactly the eligible dependency closure. Negative selection, changed dependencies and stale files fail as specified. Boolean guard regressions pass. Scaling meets its specification and Q3 agreement gate. | Coverage and manifest fixtures, Lean theorems, LLVM comparisons, multiply-before-clamping overflow witness |
+| 1b | Emit composed pure functions across the added scalar types. Preserve argument order, conversions and trap priority. | Generated call graph, mixed-width tests, guarded division and reversed-name regressions |
+| 2 | Prove the 100-call deadline, boundary priority, alarm latch and output invariant for arbitrary histories. Reject invalid enum and subrange assumptions. | Initialization and induction proofs, boundary traces at calls 99–101, conflicting-command witness |
+| 3 | Prove watchdog timeout and recovery with explicit clock assumptions. Match runtime traces for skipped, repeated, nested and independent calls, retained inputs and output copying. | Mixed-project exclusion paths, scan traces, freshness proof and duplicate-message counterexample |
+| 4 | Prove moving-average history equivalence and matrix indexing, bounds and product correctness. | Lean proofs, wraparound and nonsymmetric matrix witnesses, package pin record |
+| 5 | Check exact inverse identities and singular handling, derivative and integral specifications and the concrete representation bridge approved in Q8. | Theorems with stated domains, cofactor and sample-period witnesses |
+| 6 | Verify controller equations and invariants. Prove the agreed closed-loop theorem under explicit plant and sampling assumptions. | Plant model, stability proof, missing-factor and divergent-gain traces |
+
+### Execution and acceptance
+
+After approval, delegate one implementation phase at a time with its locked
+scope, constraints and exit tests. Review the returned files, commands, results
+and unresolved questions. Keep small conventional commits and a clean handoff.
+Run applicable checks before pushing, including `python tools/ci/check_docs.py`,
+Markdown lint, `cargo xtask traceability --check`, `cargo xtask host-audit --check`,
+`git diff --check`, Rust tests, Lake build, registry audit and differential corpus.
+Target 95% line coverage for new code. Check project coverage locally for large
+changes and do not push below 85%.
+
+Push each phase and link the covering CI run. Dispatch `ci.yml` if needed.
+Wait without writing code while CI runs. Record acceptance only after green CI,
+reviewed evidence and any required owner acceptance. Do not advance earlier.
+Stop for owner direction on contract or scope changes, unmet exits, ambiguous
+base conflicts, two consecutive CI failures, or any intermittent or apparently
+unrelated failure. Record the failure even if a rerun passes.
+
+| Phase | Status | Acceptance date | Commit | CI | Evidence and owner reference |
+| --- | --- | --- | --- | --- | --- |
+| 0 | Owner approved, baseline CI pending | — | — | — | Owner approval 2026-12-16, D-293–296 |
+| 1a | Scope approved 2026-12-16, awaiting baseline CI | — | — | — | — |
+| 1b | Scalar extension | — | — | — | — |
+| 2 | State-machine extension | — | — | — | — |
+| 3 | Scan extension | — | — | — | — |
+| 4 | Collections extension | — | — | — | — |
+| 5 | Numerical extension | — | — | — | — |
+| 6 | Control extension | — | — | — | — |
+
+### Owner walkthrough and closeout
+
+Before each PR, build from the branch and demonstrate a mixed project,
+an exclusion path, a successful proof, a mutation with a concrete witness and
+a clean regeneration preserving hand-written proofs. Capture commands and logs
+and obtain owner approval. Confirm the intended integration branch at release
+time. Early v3 inclusion needs an explicit owner decision. Update the relevant
+release records and durable specifications for the increment. Report green PR
+CI and leave merging to the owner. Record the merge SHA and verify parent CI.
+Keep this plan and branch while work continues. Retire them at final closeout
+under workflow sections 9–10, without blocking WL-7 or the v3 release.
+
+### 1a. First usable Lean emission
+
+**Goal.** Let an engineer select a real ST function, import its generated
+definition into Lean, prove an independent requirement and repeat after an edit.
+
+**Work.** Implement eligibility, both CLI commands, the manifest and deterministic
+Lean module generation. Start with leaf `FUNCTION` bodies using BOOL and DINT,
+typed inputs, literals, locals, assignments, IF, comparisons, Boolean guards
+and checked integer operations needed for scaling. Route these operations
+through shared elaboration in both backends. Support a unit with a selected
+pure function even when its enclosing application cannot be dumped as core.
+Generate a minimal core harness for the selected function and compare the
+same inputs with the compiled implementation. Report unsupported constructs
+explicitly. Leave general calls, FBs and other numeric types for later releases.
+
+**Showcase — analog scaling.** Clamp DINT counts to 0–4095 and scale to
+0–10000 with integer truncation. Prove monotonicity, endpoint values, range,
+less than one unit of error and absence of traps. Prove the generated function
+agrees with the core harness independently of the mathematical specification.
+Move multiplication before clamping to expose overflow on a large DINT input.
+Use an excluded driver and its callers to exercise the eligibility report.
+
+### 1b. Composable scalar functions
+
+**Goal.** Verify a reusable library of pure functions from a single selected root.
+
+**Work.** Extend emission to acyclic calls, aliases, named constants, additional
+fixed-width integers, bit strings, conversions and bitwise operations. Bind named
+arguments after evaluating them in source order. Add modeled standard operations
+MIN, MAX, ABS, LIMIT, SEL and MUX as their contracts become available. Generate
+imports in dependency order and invalidate callers when a dependency changes.
+
+**Showcase — a sensor conversion library.** Refactor the scaler into clamp and
+conversion helpers and prove the same result. Exercise guarded division, swapped
+named arguments and the existing competing-trap and captured-read regressions.
+
+### 2. Readable state machines
+
+**Goal.** Generate a model of one FB instance that an engineer can reason
+about over arbitrary input histories, with state names preserved from ST.
+
+**Work.** Generate Lean types for closed enums, named values, subranges and
+structures. Lower CASE labels and ranges with their default behavior. Generate
+an initializer, input and instance records, a transition for one call and an
+output projection. Preserve ordered assignments, unassigned fields and traps.
+Require every input on each call initially. Supply a trace runner and induction
+lemmas so proofs can use an initial condition and a one-step invariant.
+
+**Timeout sequence.** From entry to Extending with a zero counter, prove that
+within the next 100 invocations the FB reaches Complete or Alarm for every
+feedback history without reset or cancellation. Specify feedback priority on
+call 100, prove absent feedback forces Alarm and prove Alarm latches until reset.
+Mutate the deadline comparison to delay the alarm by one call.
+
+**Direction commands.** Prove by induction from initialization that forward
+and reverse commands are never simultaneously true. Remove a guard and show
+the conflicting request trace. This concerns commanded outputs only.
+
+### 3. Composition and single-task scans
+
+**Goal.** Verify collaborating FBs and a deterministic single-task PROGRAM
+while keeping device drivers outside the model.
+
+**Work.** Allocate separate state for each nested instance. Sequence input
+writes, calls and output copies, preserving omitted inputs and accounting for
+skipped and repeated invocations. Compose transitions into a scan over an
+explicit input image, persistent state and output image. Add versioned models
+for R_TRIG, F_TRIG, SR, RS, counters and timers. Pass timestamps explicitly
+and state resolution, rollover and scan-gap assumptions in theorems.
+
+**Communication watchdog.** Reproduce the coverage report above. Keep the
+driver outside the verified subset. Prove that stale sequence numbers cannot
+postpone timeout and that recovery requires
+the configured number of fresh updates. Mutate freshness detection to accept
+duplicates. Show the difference between a bound in calls and elapsed time.
+A scan bound needs a call schedule. A time bound also needs clock and scan-gap
+assumptions.
+
+### 4. Collections and verified refactoring
+
+**Goal.** Let engineers prove array-processing routines correct and compare
+optimized implementations with simpler algorithms.
+
+**Work.** Emit fixed-size and nested arrays with declared ST lower bounds,
+checked indexing and functional updates. Translate statically bounded FOR
+loops into terminating Lean iteration over explicit accumulator state. Preserve
+inclusive bounds, step direction, counter width and final increment traps.
+Supply loop-invariant and array-update lemmas. Introduce the separate pinned
+Mathlib package for the matrix specification without adding it to core Lean.
+
+**Moving average.** Prove a circular buffer with an incremental sum produces
+the same output history as recomputing the last N samples, with zero-filled
+startup, N positive and explicit rounding. Prove index and accumulator bounds.
+Mutate wraparound and exhibit the first divergent history.
+
+**Matrix product.** Prove nested loops implement the row-by-column dot product
+for compatible rectangular dimensions. Use an ordered fold to isolate indexing
+from arithmetic. Connect it to Mathlib matrix multiplication under semiring
+laws, then prove a bounded DINT instance has no intermediate overflow.
+Swap two indices and show a failing nonsymmetric example.
+
+### 5. Numerical specifications
+
+**Goal.** Relate machine computations to mathematical results under explicit,
+checkable numeric assumptions.
+
+**Work.** Add reusable decoding functions and lemmas for representability,
+intermediate bounds, division preconditions and rounding. Instantiate abstract
+operations with exact or bounded arithmetic and require a theorem connecting
+each claimed concrete implementation to the abstract algorithm. Keep REAL
+and LREAL outside eligibility until rounding and exceptional values are modeled
+for each operation. Floating-point error bounds remain research work.
+
+**Matrix inversion.** Prove a 2 by 2 inverse satisfies both identity products
+over an exact field for nonzero determinant, with a separate singular branch.
+Demonstrate a concrete representable instance. Flip a cofactor sign. Require
+conditioning and error bounds before claiming approximate floating-point accuracy.
+
+**Derivative and integration.** Prove a backward difference matches its discrete
+formula for positive sample periods and is exact for affine signals under exact
+arithmetic. Check a rectangular integrator against its finite sum. Mutate the
+sample period. Truncation bounds under smoothness assumptions are optional research.
+
+### 6. Closed-loop control
+
+**Goal.** Connect generated controller transitions to sampled plant models
+and distinguish controller correctness from closed-loop stability.
+
+**Work.** Provide a Lean composition function that samples the plant, invokes
+the controller and advances the plant in an explicit order. Define gain,
+sampling, initial-state and saturation assumptions. Provide induction lemmas
+for bounded state and a contraction argument for scalar proportional control.
+State which arithmetic model the theorem covers and require an explicit
+connection to the generated transition for any implementation claim.
+
+**PID controller.** First prove the ST update equations, saturation, integrator
+bounds, reset and anti-windup behavior for arbitrary input histories. Remove
+the integral sample-time factor to demonstrate a mismatch.
+
+**Stability.** Compose a controller with an explicit sampled plant. Begin with
+proportional control of a scalar linear plant and prove contraction for a
+specified gain range. Show a gain outside the stable region with a divergent
+trace. PI/PID Lyapunov proofs and finite-precision convergence to a bounded
+neighborhood remain research goals outside the release gate.
+
+## Semantic boundaries
+
+- Centralize overflow, traps, division, casts and evaluation order in typed
+  helpers. A mathematical proof needs a bridge from the actual operations,
+  including intermediate widths. A success theorem must exclude traps.
+- Emit named enum constructors when initialization and all writes preserve the
+  declared domain. Preserve numeric encodings. For duplicate or undeclared
+  values, use an underlying scalar with named constants or reject the use.
+  Require evidence for subrange invariants before using Lean subtypes.
+- Preserve ST value semantics for structures and arrays. Reject pointers,
+  references, aliasing VAR_IN_OUT, mutable external globals, direct hardware
+  access, dynamic dispatch, uncontrolled loops, concurrent tasks and persistent
+  restart behavior until separately modeled. Full language coverage is optional.
+- Initially trust the ST frontend and Lean translation. Compare generated
+  models against runtime traces to catch discrepancies. Existing Aeneas work
+  on Rust kernels can inform later translator proofs. Neither those checks
+  nor a model theorem alone certify the LLVM executable, scheduler or plant.
+
+## Positioning and prior art
+
+The distinguishing design is a PLC compiler emitting runtime code and readable
+Lean definitions from one typed HIR, with selective proof checking in CI.
+Avoid a priority claim without stronger evidence. CERN's
+[PLCverif](https://plcverif-oss.gitlab.io/plcverif-docs/userdocs/) automatically
+translates PLC code and requirements for model checkers. The 2011
+[ST2Why paper, section IV](https://annals-csis.org/proceedings/2011/pliks/44.pdf)
+describes an ST-to-Why translator based on CPDev's ST compiler and verification
+via Coq. It does not establish whether the runtime and proof paths consumed a
+single resolved typed representation.
