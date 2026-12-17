@@ -417,14 +417,12 @@ impl<'a> Parser<'a> {
                 Event::End(_) => {
                     if path.len() == 4
                         && let Some((key, start)) = current.take()
-                    {
-                        if self
+                        && self
                             .templates
                             .insert(key, text[start..offset].into())
                             .is_some()
-                        {
-                            return Err(malformed(self.source, "duplicate PDO RefName"));
-                        }
+                    {
+                        return Err(malformed(self.source, "duplicate PDO RefName"));
                     }
                     path.pop();
                 }
