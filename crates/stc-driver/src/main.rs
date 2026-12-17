@@ -11,10 +11,10 @@
 // A reader such as head can finish before us. Keep command execution and
 // cleanup intact, and leave stderr and protocol writers alone.
 fn check_stdout(result: std::io::Result<()>) {
-    if let Err(error) = result {
-        if error.kind() != std::io::ErrorKind::BrokenPipe {
-            panic!("failed printing to stdout: {error}");
-        }
+    if let Err(error) = result
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        panic!("failed printing to stdout: {error}");
     }
 }
 
