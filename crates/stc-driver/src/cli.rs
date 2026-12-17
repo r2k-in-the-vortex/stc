@@ -56,6 +56,8 @@ pub(crate) enum Command {
     Dap,
     /// Emit or verify the canonical core-HIR dump (P0.6).
     HirDump,
+    Verify,
+    EmitLean,
     /// Inspect EtherCAT device descriptions (WL-7).
     Ethercat,
     Io,
@@ -418,6 +420,7 @@ pub(crate) struct Invocation {
     pub(crate) test: TestOptions,
     /// Debug-session options.
     pub(crate) debug: DebugOptions,
+    pub(crate) lean_roots: Vec<String>,
     /// `stc hir-dump` options.
     pub(crate) hir_dump: HirDumpOptions,
     /// `stc ethercat` options.
@@ -471,6 +474,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
         "rename" => Command::Rename,
         "lsp" => Command::Lsp,
         "dap" => Command::Dap,
+        "verify" => Command::Verify,
+        "emit-lean" => Command::EmitLean,
         "hir-dump" => Command::HirDump,
         "ethercat" => Command::Ethercat,
         "io" => Command::Io,
@@ -525,6 +530,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
     let mut clean_test = false;
     let mut test = TestOptions::default();
     let mut debug = DebugOptions::default();
+    let mut lean_roots = Vec::new();
     let mut hir_dump = HirDumpOptions::default();
     let mut ethercat = EthercatOptions::default();
     let mut io = IoOptions::default();
@@ -568,6 +574,12 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
             "--list" => test.list = true,
             "--exact" => test.exact = true,
             "--no-run" => test.no_run = true,
+            "--pou" if command == Command::EmitLean => {
+                lean_roots.push(next_value(args, &mut index, "--pou")?);
+            }
+            other if command == Command::EmitLean && other.starts_with("--pou=") => {
+                lean_roots.push(other["--pou=".len()..].to_owned());
+            }
             "--coverage" => {
                 if test.coverage == Some(false) {
                     return Err(
@@ -1193,6 +1205,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
         build,
         test,
         debug,
+        lean_roots,
         hir_dump,
         ethercat,
         io,
@@ -1942,6 +1955,7 @@ fn parse_lsp(args: &[String], mut index: usize) -> Result<Option<Invocation>, St
         build: Request::default(),
         test: TestOptions::default(),
         debug: DebugOptions::default(),
+        lean_roots: Vec::new(),
         hir_dump: HirDumpOptions::default(),
         ethercat: EthercatOptions::default(),
         io: IoOptions::default(),
@@ -2004,6 +2018,7 @@ fn parse_dap(args: &[String], mut index: usize) -> Result<Option<Invocation>, St
         build: Request::default(),
         test: TestOptions::default(),
         debug: DebugOptions::default(),
+        lean_roots: Vec::new(),
         hir_dump: HirDumpOptions::default(),
         ethercat: EthercatOptions::default(),
         io: IoOptions::default(),
@@ -2120,6 +2135,7 @@ fn parse_remote(args: &[String], mut index: usize) -> Result<Option<Invocation>,
         build: Request::default(),
         test: TestOptions::default(),
         debug: DebugOptions::default(),
+        lean_roots: Vec::new(),
         hir_dump: HirDumpOptions::default(),
         ethercat: EthercatOptions::default(),
         io: IoOptions::default(),
@@ -2442,6 +2458,7 @@ fn parse_serve(args: &[String], mut index: usize) -> Result<Option<Invocation>, 
         build,
         test: TestOptions::default(),
         debug,
+        lean_roots: Vec::new(),
         hir_dump: HirDumpOptions::default(),
         ethercat: EthercatOptions::default(),
         io: IoOptions::default(),
@@ -2759,7 +2776,11 @@ fn validate(
                 .into(),
         );
     }
-    let coverage_flags = test.coverage.is_some() || test.coverage_out.is_some();
+    if command == Command::Verify && test.coverage != Some(true) {
+        return Err("`stc verify` requires `--coverage`".into());
+    }
+    let coverage_flags =
+        (test.coverage.is_some() && command != Command::Verify) || test.coverage_out.is_some();
     if (test.list
         || test.exact
         || test.no_run
@@ -2874,6 +2895,8 @@ fn validate(
         && !matches!(
             command,
             Command::Parse
+                | Command::Verify
+                | Command::EmitLean
                 | Command::Check
                 | Command::Build
                 | Command::Metadata
@@ -2885,14 +2908,16 @@ fn validate(
     {
         return Err(
             "`--relaxed` is only valid with parse, check, build, metadata, test, rename, \
-             debug, or hir-dump"
+             debug, verify, emit-lean, or hir-dump"
                 .into(),
         );
     }
     if manifest.is_some() {
         if !matches!(
             command,
-            Command::Check
+            Command::Verify
+                | Command::EmitLean
+                | Command::Check
                 | Command::Build
                 | Command::Clean
                 | Command::Metadata
@@ -2907,14 +2932,25 @@ fn validate(
         ) {
             return Err("`--manifest-path` is not valid with this command".into());
         }
-        if !paths.is_empty() && matches!(command, Command::Check | Command::Build | Command::Fmt) {
+        if !paths.is_empty()
+            && matches!(
+                command,
+                Command::Verify
+                    | Command::EmitLean
+                    | Command::Check
+                    | Command::Build
+                    | Command::Fmt
+            )
+        {
             return Err("`--manifest-path` cannot be combined with input files".into());
         }
     }
     if locked
         && !matches!(
             command,
-            Command::Check
+            Command::Verify
+                | Command::EmitLean
+                | Command::Check
                 | Command::Build
                 | Command::Clean
                 | Command::Metadata
@@ -2931,7 +2967,10 @@ fn validate(
     }
     if locked
         && !paths.is_empty()
-        && matches!(command, Command::Check | Command::Build | Command::Fmt)
+        && matches!(
+            command,
+            Command::Verify | Command::EmitLean | Command::Check | Command::Build | Command::Fmt
+        )
     {
         return Err("`--locked` requires a project manifest".into());
     }
@@ -2942,7 +2981,12 @@ fn validate(
         Command::Rename => path_count == 2,
         Command::OnlineDiff => path_count == 1,
         // Test positional arguments are substring filters.
-        Command::Check | Command::Build | Command::Fmt | Command::Test => true,
+        Command::Verify
+        | Command::EmitLean
+        | Command::Check
+        | Command::Build
+        | Command::Fmt
+        | Command::Test => true,
         // Input files in emit mode; verify mode is checked above.
         Command::HirDump => true,
         // The `esi` family validates its own positionals.
@@ -2963,9 +3007,12 @@ fn validate(
             Command::New => "`stc new` accepts exactly one project path".into(),
             Command::Rename => "`stc rename` accepts `<old> <new>`".into(),
             Command::OnlineDiff => "`stc online diff` accepts one candidate manifest".into(),
-            Command::Check | Command::Build | Command::Fmt | Command::Test => {
-                "unexpected positional arguments".into()
-            }
+            Command::Verify
+            | Command::EmitLean
+            | Command::Check
+            | Command::Build
+            | Command::Fmt
+            | Command::Test => "unexpected positional arguments".into(),
             _ => format!(
                 "`stc {}` does not accept positional arguments",
                 command_name(command)
@@ -3174,6 +3221,8 @@ fn command_name(command: Command) -> &'static str {
         Command::Rename => "rename",
         Command::Lsp => "lsp",
         Command::Dap => "dap",
+        Command::Verify => "verify",
+        Command::EmitLean => "emit-lean",
         Command::HirDump => "hir-dump",
         Command::Ethercat => "ethercat",
         Command::Io => "io",

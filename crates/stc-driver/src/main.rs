@@ -44,6 +44,7 @@ mod fmt;
 mod frames;
 mod hir_dump;
 mod io_commands;
+mod lean;
 mod metadata;
 mod new;
 mod online;
@@ -128,9 +129,11 @@ fn run(args: &[String]) -> ExitCode {
     );
     let code = match invocation.command {
         Command::Parse => run_parse(&invocation, &mut reporter, log),
-        Command::Check | Command::Build => {
+        Command::Check | Command::Build | Command::Verify | Command::EmitLean => {
             if invocation.paths.is_empty() {
-                let mode = if invocation.command == Command::Check {
+                let mode = if matches!(invocation.command, Command::Verify | Command::EmitLean) {
+                    Mode::Lean(invocation.command, &invocation.lean_roots)
+                } else if invocation.command == Command::Check {
                     Mode::Check
                 } else {
                     Mode::Build
@@ -387,7 +390,11 @@ fn run_files(invocation: &Invocation, reporter: &mut Reporter, log: Log) -> u8 {
 
     // D-070: do not analyze recovered trees when syntax errors exist.
     let mut analysis = None;
-    if matches!(command, Command::Check | Command::Build) && !diagnostics.has_errors() {
+    if matches!(
+        command,
+        Command::Check | Command::Build | Command::Verify | Command::EmitLean
+    ) && !diagnostics.has_errors()
+    {
         let analyze_start = Instant::now();
         analysis = Some(stc_sema::analyze(&parsed_files, &mut diagnostics));
         log.info(format!("analyze {}", elapsed(analyze_start)));
@@ -429,6 +436,14 @@ fn run_files(invocation: &Invocation, reporter: &mut Reporter, log: Log) -> u8 {
     }
     if diagnostics.has_errors() || reporter.denied() {
         1
+    } else if matches!(command, Command::Verify | Command::EmitLean) {
+        lean::run(
+            command,
+            &invocation.lean_roots,
+            &analysis.expect("analyzed").hir,
+            &sources,
+            std::path::Path::new("."),
+        )
     } else {
         0
     }

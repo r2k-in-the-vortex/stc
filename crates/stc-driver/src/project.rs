@@ -21,7 +21,8 @@ use crate::report::{DiagnosticPaths, Log, Reporter, absolute_path, elapsed};
 
 /// The project command being run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
+pub(crate) enum Mode<'a> {
+    Lean(crate::cli::Command, &'a [String]),
     /// Analyze only.
     Check,
     /// Generate and write artifacts.
@@ -105,7 +106,7 @@ pub(crate) struct ProjectBuild {
 /// Runs a project command.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
-    mode: Mode,
+    mode: Mode<'_>,
     manifest: Option<&str>,
     locked: bool,
     diagnostic_paths: DiagnosticPaths,
@@ -185,7 +186,7 @@ pub(crate) fn run(
                 return code;
             }
         }
-        Mode::Check => unreachable!("check returns from prepare"),
+        Mode::Check | Mode::Lean(..) => unreachable!("check returns from prepare"),
     }
     u8::from(reporter.denied())
 }
@@ -272,7 +273,7 @@ fn execute_build(prepared: &mut Prepared, reporter: &mut Reporter, log: Log) -> 
 /// `check` reports here and returns its exit code through `Err`.
 #[allow(clippy::too_many_arguments)]
 fn prepare(
-    mode: Mode,
+    mode: Mode<'_>,
     manifest: Option<&str>,
     locked: bool,
     diagnostic_paths: DiagnosticPaths,
@@ -308,9 +309,21 @@ fn prepare(
         entries,
     } = analyze_sources(&graph, relaxed, diagnostic_paths, reporter, log)?;
 
-    if mode == Mode::Check {
+    if matches!(mode, Mode::Check | Mode::Lean(..)) {
         report_sink(&diagnostics, &sources, reporter, log);
         let code = diagnostic_exit(&diagnostics);
+        if let Mode::Lean(command, roots) = mode
+            && code == 0
+            && !reporter.denied()
+        {
+            return Err(crate::lean::run(
+                command,
+                roots,
+                &analysis.hir,
+                &sources,
+                &root.root_dir,
+            ));
+        }
         return Err(if code == 0 && reporter.denied() {
             1
         } else {

@@ -181,6 +181,7 @@ fn published_options_work_on_their_commands() {
                 .unwrap()
                 .trim_end_matches(',');
             let base = match page.path {
+                "verify" if flag != "--coverage" => "--coverage",
                 "parse" | "hir-dump" if flag != "--verify" => "main.st",
                 "rename" => "old new",
                 "new" => "project",

@@ -37,6 +37,8 @@ stc <command> [options]
 - [`metadata`](#stc-metadata) — Inspect project and build metadata
 - [`compliance`](#stc-compliance) — Show supported language features
 - [`rename`](#stc-rename) — Rename a declaration and its references
+- [`verify`](#stc-verify) — Report Lean eligibility for each POU
+- [`emit-lean`](#stc-emit-lean) — Generate Lean definitions from eligible Structured Text functions
 - [`hir-dump`](#stc-hir-dump) — Export or verify core HIR JSON
 - [`lsp`](#stc-lsp) — Serve the Language Server Protocol
 - [`dap`](#stc-dap) — Serve the Debug Adapter Protocol
@@ -945,6 +947,60 @@ Preview edits before rewriting source and project references. Persistent identit
 
 ```sh
 stc rename Motor Drive --dry-run
+```
+
+## `stc verify`
+
+Report Lean eligibility for each POU
+
+```text
+stc verify [<file>...] [options]
+```
+
+Valid mixed projects succeed even when some POUs are excluded.
+
+| Option | Description |
+| --- | --- |
+| **Project** | |
+| `--manifest-path <path>` | Select stc.toml or its directory. |
+| `--locked` | Require an up-to-date stc.lock. |
+| `--relaxed` | Enable relaxed language rules. |
+| **Verification** | |
+| `--coverage` | Required. Report eligibility and exclusion paths without running proofs. |
+| **Diagnostics** | |
+| `--color <mode>` | Use auto, always or never for terminal colors. |
+
+**Example**
+
+```sh
+stc verify --coverage main.st
+```
+
+## `stc emit-lean`
+
+Generate Lean definitions from eligible Structured Text functions
+
+```text
+stc emit-lean [<file>...] [options]
+```
+
+Writes modules and manifest.json under target/stc/lean. Without --pou all eligible functions are emitted. An empty selection, unknown name or excluded requested function fails. Keep proof files outside this generated tree.
+
+| Option | Description |
+| --- | --- |
+| **Project** | |
+| `--manifest-path <path>` | Select stc.toml or its directory. |
+| `--locked` | Require an up-to-date stc.lock. |
+| `--relaxed` | Enable relaxed language rules. |
+| **Verification** | |
+| `--pou <name>` | Select a qualified function or unique short name. Repeat to select several. |
+| **Diagnostics** | |
+| `--color <mode>` | Use auto, always or never for terminal colors. |
+
+**Example**
+
+```sh
+stc emit-lean main.st --pou Scale
 ```
 
 ## `stc hir-dump`
