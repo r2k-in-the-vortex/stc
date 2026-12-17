@@ -172,7 +172,7 @@ impl Lowerer<'_> {
                 values.push(value);
             }
             ExprKindHir::Binary { op, lhs, rhs } => {
-                if matches!(op, BinOp::And | BinOp::Or)
+                if op.short_circuit(true).is_some()
                     && self.scalar_at(self.hir.expr(lhs).ty, expr.span)? == ScalarKind::Bool
                 {
                     tasks.push(Task::ShortAfterLhs(id));
@@ -283,13 +283,16 @@ impl Lowerer<'_> {
         let short_block = f.next_block_label();
         let rhs_block = f.next_block_label();
         let merge = f.next_block_label();
-        if op == BinOp::And {
+        let decisive = op
+            .short_circuit(true)
+            .ok_or_else(|| CodegenError::internal("expected boolean guard"))?;
+        if !decisive {
             f.cond_branch(&lhs, &rhs_block, &short_block);
         } else {
             f.cond_branch(&lhs, &short_block, &rhs_block);
         }
         f.start_block(&short_block);
-        let short_value = Value::bool(op == BinOp::Or);
+        let short_value = Value::bool(decisive);
         f.branch(&merge);
         f.start_block(&rhs_block);
         tasks.push(Task::FinishShort {
@@ -1339,14 +1342,26 @@ impl Lowerer<'_> {
                     span,
                 )),
             },
-            ScalarKind::Int { signed, width } => match op {
-                BinOp::Add => self.checked_int(f, "add", signed, width, lhs, rhs, span),
-                BinOp::Sub => self.checked_int(f, "sub", signed, width, lhs, rhs, span),
-                BinOp::Mul => self.checked_int(f, "mul", signed, width, lhs, rhs, span),
-                BinOp::Div | BinOp::Mod => {
-                    self.int_div(f, op == BinOp::Mod, signed, width, lhs, rhs, span)
+            ScalarKind::Int { signed, width } => match op.checked_int() {
+                Some(stc_hir::CheckedInt::Add) => {
+                    self.checked_int(f, "add", signed, width, lhs, rhs, span)
                 }
-                BinOp::Power => {
+                Some(stc_hir::CheckedInt::Sub) => {
+                    self.checked_int(f, "sub", signed, width, lhs, rhs, span)
+                }
+                Some(stc_hir::CheckedInt::Mul) => {
+                    self.checked_int(f, "mul", signed, width, lhs, rhs, span)
+                }
+                Some(kind @ (stc_hir::CheckedInt::Div | stc_hir::CheckedInt::Mod)) => self.int_div(
+                    f,
+                    kind == stc_hir::CheckedInt::Mod,
+                    signed,
+                    width,
+                    lhs,
+                    rhs,
+                    span,
+                ),
+                None if op == BinOp::Power => {
                     self.ensure_pow_helper(width, signed)?;
                     let name = format!("stc_pow_{}{width}", if signed { 's' } else { 'u' });
                     let span_value = Value::int(32, i128::from(self.span_id(span)));

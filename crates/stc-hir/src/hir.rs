@@ -849,7 +849,45 @@ pub enum BinOp {
     Xor,
 }
 
+/// Checked integer operations shared by executable and proof lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckedInt {
+    /// Overflow-checked addition.
+    Add,
+    /// Overflow-checked subtraction.
+    Sub,
+    /// Overflow-checked multiplication.
+    Mul,
+    /// Truncating division with zero and signed-overflow guards.
+    Div,
+    /// Remainder with the same guards as division.
+    Mod,
+}
+
 impl BinOp {
+    /// Decisive left operand for Boolean short-circuiting (STC-GRAM-013).
+    #[must_use]
+    pub const fn short_circuit(self, boolean: bool) -> Option<bool> {
+        match (self, boolean) {
+            (Self::And, true) => Some(false),
+            (Self::Or, true) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Elaborate an integer binary operation after type resolution.
+    #[must_use]
+    pub const fn checked_int(self) -> Option<CheckedInt> {
+        match self {
+            Self::Add => Some(CheckedInt::Add),
+            Self::Sub => Some(CheckedInt::Sub),
+            Self::Mul => Some(CheckedInt::Mul),
+            Self::Div => Some(CheckedInt::Div),
+            Self::Mod => Some(CheckedInt::Mod),
+            _ => None,
+        }
+    }
+
     /// Returns the canonical source spelling.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
