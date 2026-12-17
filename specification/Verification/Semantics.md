@@ -1,13 +1,12 @@
 # stc Semantics — Phase 0 Core
 
 Profile: `stc-2013-oop-utf8-v1`
-Date: 2026-11-02
-Semantics version: `1.0` (frozen by P0.7; freeze commit
+Date: 2026-12-16
+Semantics version: `1.1` (original P0.7 freeze at `1.0`, commit
 `7aad70d41e1dc4b47606f13cd7818b638fd45927`)
 HIR dump format version: `0.1.0` (frozen with the core dump in P0.6)
 Status: Phase 0 is complete. P0.0–P0.7 are complete and owner-approved; P0.7 was approved on
-2026-11-02, this document is complete against the P0.7 checklist, the semantics version is frozen
-at `1.0`, and the [Phase 0 Report](Reports/Phase0-Report.md) records the proof and evidence summary, the
+2026-11-02. The [Phase 0 Report](Reports/Phase0-Report.md) records the original proof and evidence summary, the
 known gaps, and the handoff to later phases. The soundness
 results stated here are the P0.0–P0.5 theorems plus the P0.6 conformance evidence; they are not a
 refinement claim, and the V0 differential evidence and TCB boundaries are explicit in §7, §8, and
@@ -203,6 +202,11 @@ increment and bound test. A signed `FOR` uses the ascending bound test exactly w
 step is positive; an unsigned loop always ascends. This matches `lower_for` and resolves Q4.
 `RETURN` completes the current frame and delivers its result to the caller. The configuration-typing judgment `ConfigTyped` is defined in `Stc.Sem.Eval`;
 `progress`, `preservation`, initial-state typing, and `type_soundness` are proved.
+
+Under STC-GRAM-013/014, Boolean AND with a false left operand and Boolean OR
+with a true left operand return that value without evaluating the right operand.
+Bit strings remain eager. Function arguments evaluate left to right before
+formal binding, including when the source names parameters out of order.
 
 ### 4.2 Source small-step relation `Step`
 
@@ -602,13 +606,20 @@ Assumptions that must be stated with any published claim:
 
 ### 9.1 Semantics version
 
-`semantics_version` is frozen at `1.0` by P0.7. The freeze commit is
+The active `semantics_version` is `1.1`. P0.7 froze `1.0` at
 `7aad70d41e1dc4b47606f13cd7818b638fd45927`, recorded in
 [`lean/verification-status.toml`](../../lean/verification-status.toml) and in
 [Phase0-Report.md](Reports/Phase0-Report.md). The freeze commit itself carried a marked placeholder
 because a commit cannot name itself; the immediately following commit records the exact hash. A
 change to any core definition or theorem after the freeze requires a version bump, a registry
 update, a changelog entry here, and a review of the affected phase claims.
+
+The 1.1 review covers the source machine's binary continuation, its progress
+and preservation proofs, and the V0 differential corpus. The core dump uses
+existing positional calls to preserve named-argument evaluation. The IR
+semantics, exact scalar operations and Phase 2 Aeneas kernel claim are unchanged.
+The bridge metadata follows the registry without changing toolchain versions.
+Regenerate old dumps from ST because 1.0 can lose source evaluation order.
 
 ### 9.2 HIR dump format version
 
@@ -621,6 +632,7 @@ an unknown version or an unmodeled construct is rejected, never interpreted.
 
 | Date | Version | Phase | Change |
 | --- | --- | --- | --- |
+| 2026-12-16 | 1.1 | Core maintenance | Short-circuit Boolean AND/OR and preserve source-order evaluation of named arguments. Recheck typing proofs and differential cases. Wire formats remain at `0.1.0`. |
 | 2026-10-27 | 1.0-draft | P0.0 | Created the skeleton; froze the core scope and exclusions in the charter |
 | 2026-10-27 | 1.0-draft | P0.1 | Defined tokens, trivia, spans, the lossless CST contract, the surface AST, and `Derives`; proved `ast_span_wellformed` and the root source-span lemmas; added the [Core Syntax Coverage](Core-Coverage.md) table |
 | 2026-10-27 | 1.0-draft | P0.2 | Defined the typed HIR, the declarative typing judgment, `checkCore`, `HirWellFormed`, and the conversion relation; proved `core_check_sound`, `core_rejection_characterized`, `hir_wellformed`, and `conversion_legal_iff`; descoped `core_check_complete` with the `FOR` over-rejection recorded |

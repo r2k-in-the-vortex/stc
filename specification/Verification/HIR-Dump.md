@@ -1,13 +1,13 @@
 # Core HIR Dump — Format `0.1.0`
 
 Profile: `stc-2013-oop-utf8-v1`
-Date: 2026-11-02
+Date: 2026-12-16
 Dump format: `stc-core-hir` version `0.1.0` (frozen by P0.6)
-Semantics version: `1.0` (frozen by P0.7)
+Semantics version: `1.1`
 Status: P0.7. The format, emitter, validator, and CLI command are implemented and the format
-remains `0.1.0`, unchanged by the P0.7 semantics freeze; `semanticsVersion` is `1.0`. The Lean
+remains `0.1.0` with `semanticsVersion` updated to `1.1`. The Lean
 reader consumes the dump in `lake exe stc-sem`, and `lake exe semantics-conformance` consumes it
-for the frozen 74-case core corpus. The differential harness maps the dump's globals to their GOT
+for the 79-case core corpus. The differential harness maps the dump's globals to their GOT
 roots in the launcher snapshot. The case descriptor, reference result, and conformance report are
 specified in [Semantics-Cases.md](Semantics-Cases.md).
 Companion: [Semantics](Semantics.md) · [Core Semantics Cases](Semantics-Cases.md) ·
@@ -73,7 +73,7 @@ different dump bytes. Consumers compare observable semantics, never dump text ac
 | --- | --- | --- |
 | `format` | string | Exactly `stc-core-hir` |
 | `formatVersion` | string | Exactly `0.1.0` |
-| `semanticsVersion` | string | Exactly `1.0` |
+| `semanticsVersion` | string | Exactly `1.1` |
 | `profile` | string | Exactly `stc-2013-oop-utf8-v1` |
 | `package` | string | Canonical root package name, uppercase (normally `_ROOT`) |
 | `unit` | object | The core unit, §4 |
@@ -239,8 +239,14 @@ A call expression has `kind: "call"`, `callee`, `args`, `type`, and `span`.
 | `function` | `name`, `span` | A core function in `unit.functions` |
 | `std` | `name`, `span` | A core standard function |
 
-Function arguments are emitted in **formal-parameter order**, not source order. The checker
-records each argument's formal parameter; the emitter reorders by the target signature and
+Each call carries arguments in **formal-parameter order** for its immediate target.
+For out-of-order named bindings the emitter introduces a positional forwarding function
+(`__STC_ARGS_N`, skipping existing function names). Its parameters follow source order.
+The outer call evaluates each expression once, then the forwarder passes parameter reads
+in the original target's formal order. This preserves observable reads, writes and the
+first trap. The emitter reorders expressions directly only when all are literals. Forwarders are ordinary
+core functions in the sorted function list and consume additional interpreter fuel.
+The checker records each argument's formal parameter and
 requires exactly one input value for every parameter. A missing, duplicate, unknown, output, or
 in-out binding is tagged (`call.argument-formal`, `call.argument-duplicate`, `call.arity`,
 `call.output-binding`, `call.missing-value`) and the dump is rejected. Defaulted parameters are
@@ -276,7 +282,7 @@ contract.
 | Function result variable | `varKind: "result"` with the function's canonical name |
 | Omitted `FOR` step | Materialized literal `1`; `step` is never null |
 | Conversion call | `cast` expression with `castKind` |
-| Source-order call arguments | Reordered to formal order |
+| Source-order call arguments | Capture in source order before formal binding |
 | Synthetic standard-prelude definitions (zero-length span) | Not emitted and not tagged |
 | Test-only definitions | Tagged `unit.test-only` |
 | Definitions from non-root packages | Tagged `unit.external-package` once per package |
@@ -394,6 +400,7 @@ accepts no input files, and emit mode requires at least one input file.
 
 | Date | Format | Change |
 | --- | --- | --- |
+| 2026-12-16 | `0.1.0` | Semantics 1.1 preserves source evaluation order using existing positional call nodes. Regenerate 1.0 dumps from source. |
 | 2026-11-01 | `0.1.0` | P0.6 first milestone: defined and froze the core-HIR dump, implemented the emitter and validator in `stc-hir`, added `stc hir-dump`, and recorded the schema here. Replaces the `0.1-draft` placeholder in Semantics.md §9.2 |
 | 2026-11-01 | `0.1.0` | P0.6 second milestone: added the strict Lean reader and `lake exe stc-sem`, and split the case and result schemas into [Semantics-Cases.md](Semantics-Cases.md). The dump format is unchanged; the differential harness remains |
 | 2026-11-02 | `0.1.0` | P0.6 third milestone: `lake exe semantics-conformance` consumes the dump for the seeded core corpus, maps dump globals to their `_ROOT::NAME` GOT roots in the launcher snapshot, and compares them with the reference result. The dump format is unchanged; corpus expansion and the committed report remain |

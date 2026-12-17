@@ -27,7 +27,7 @@ pub const CORE_DUMP_FORMAT: &str = "stc-core-hir";
 /// Frozen dump format version.
 pub const CORE_DUMP_FORMAT_VERSION: &str = "0.1.0";
 /// Semantics version recorded in every dump.
-pub const CORE_DUMP_SEMANTICS_VERSION: &str = "1.0";
+pub const CORE_DUMP_SEMANTICS_VERSION: &str = "1.1";
 /// Conformance profile recorded in every dump.
 pub const CORE_DUMP_PROFILE: &str = "stc-2013-oop-utf8-v1";
 
@@ -397,6 +397,8 @@ struct Emitter<'a> {
     package: String,
     features: BTreeMap<(String, u32, u32, u32, String), FeatureSpan>,
     functions: BTreeMap<DefId, FunctionInfo>,
+    argument_adapters: Vec<Value>,
+    next_adapter: usize,
     function_order: Vec<DefId>,
     globals: Vec<GlobalInfo>,
     global_positions: BTreeMap<DefId, usize>,
@@ -411,6 +413,8 @@ impl<'a> Emitter<'a> {
             package: String::new(),
             features: BTreeMap::new(),
             functions: BTreeMap::new(),
+            argument_adapters: Vec::new(),
+            next_adapter: 0,
             function_order: Vec::new(),
             globals: Vec::new(),
             global_positions: BTreeMap::new(),
@@ -437,8 +441,12 @@ impl<'a> Emitter<'a> {
         };
         self.collect();
         let globals = self.lower_globals();
-        let functions = self.lower_functions();
+        let mut functions = self.lower_functions();
         let program = self.lower_program();
+        if !self.argument_adapters.is_empty() {
+            functions.append(&mut self.argument_adapters);
+            functions.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        }
         let unit_span = self.unit_span();
         let unit_span_json = self.span_json(unit_span);
         let features = self.features_json();
@@ -1724,7 +1732,7 @@ impl<'a> Emitter<'a> {
                     );
                     return self.unsupported("call.target-missing", expr.span);
                 };
-                let Some(ordered) = self.order_function_args(&info, args, expr.span) else {
+                let Some(mut bindings) = self.function_bindings(&info, args, expr.span) else {
                     let values: Vec<Value> = args
                         .iter()
                         .filter_map(|argument| argument.value)
@@ -1742,14 +1750,27 @@ impl<'a> Emitter<'a> {
                         "span": self.span_json(expr.span),
                     });
                 };
-                let values: Vec<Value> = ordered
+                // Literal-only calls can retain the compact canonical form. Even a
+                // variable read can observe a global write by a later argument.
+                let name = if bindings.is_sorted_by_key(|(position, _)| *position) {
+                    info.name
+                } else if bindings
+                    .iter()
+                    .all(|(_, id)| matches!(self.hir.expr(*id).kind, ExprKindHir::Literal(_)))
+                {
+                    bindings.sort_by_key(|(position, _)| *position);
+                    info.name
+                } else {
+                    self.argument_adapter(&info, &bindings, expr)
+                };
+                let values: Vec<Value> = bindings
                     .into_iter()
-                    .map(|value| self.lower_expr(value, ctx))
+                    .map(|(_, value)| self.lower_expr(value, ctx))
                     .collect();
                 (
                     json!({
                         "kind": "function",
-                        "name": info.name,
+                        "name": name,
                         "span": self.span_json(expr.span),
                     }),
                     values,
@@ -1867,15 +1888,63 @@ impl<'a> Emitter<'a> {
         })
     }
 
-    /// Returns call arguments in formal-parameter order when every argument
+    /// The core only has positional calls. Evaluate actuals in source order at
+    /// the outer call, then permute the captured values, never the expressions.
+    fn argument_adapter(
+        &mut self,
+        info: &FunctionInfo,
+        bindings: &[(usize, ExprId)],
+        expr: &ExprHir,
+    ) -> String {
+        let name = loop {
+            let candidate = format!("__STC_ARGS_{}", self.next_adapter);
+            self.next_adapter += 1;
+            if !self.functions.values().any(|f| f.name == candidate) {
+                break candidate;
+            }
+        };
+        let span = self.span_json(expr.span);
+        let mut params = Vec::with_capacity(bindings.len());
+        let mut args = vec![Value::Null; bindings.len()];
+        for (position, &(formal, _)) in bindings.iter().enumerate() {
+            let ty = self.type_json(self.hir.param(info.params[formal]).ty);
+            let param = format!("ARG{position}");
+            params.push(json!({"name": param, "type": ty, "span": span}));
+            args[formal] = json!({
+                "kind": "var", "varKind": "param", "position": position,
+                "name": param, "span": span,
+            });
+        }
+        let call = json!({
+            "kind": "call",
+            "callee": {"kind": "function", "name": info.name, "span": span},
+            "args": args, "type": self.type_json(expr.ty), "span": span,
+        });
+        let stmt = if info.result.is_some() {
+            json!({
+                "kind": "assign", "value": call, "span": span,
+                "place": {"kind": "var", "varKind": "result", "name": name, "span": span},
+            })
+        } else {
+            json!({"kind": "call", "call": call, "span": span})
+        };
+        let result = info.result.map_or(Value::Null, |ty| self.type_json(ty));
+        self.argument_adapters.push(json!({
+            "name": name, "result": result,
+            "params": params, "locals": [], "body": [stmt], "span": span,
+        }));
+        name
+    }
+
+    /// Returns (formal position, actual) pairs in source order when every argument
     /// is a plain input bound to a distinct formal, or `None` after tagging
     /// the reason the call binding is outside the modeled call shape.
-    fn order_function_args(
+    fn function_bindings(
         &mut self,
         info: &FunctionInfo,
         args: &[ArgHir],
         span: Span,
-    ) -> Option<Vec<ExprId>> {
+    ) -> Option<Vec<(usize, ExprId)>> {
         let mut positions = BTreeMap::new();
         for (position, param) in info.params.iter().enumerate() {
             positions.insert(*param, position);
@@ -1945,12 +2014,7 @@ impl<'a> Emitter<'a> {
             );
             ok = false;
         }
-        if ok {
-            ordered.sort_by_key(|(position, _)| *position);
-            Some(ordered.into_iter().map(|(_, value)| value).collect())
-        } else {
-            None
-        }
+        ok.then_some(ordered)
     }
 
     fn unsupported(&mut self, tag: &str, span: Span) -> Value {

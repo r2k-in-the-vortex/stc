@@ -2409,7 +2409,7 @@ theorem stepValue_unary_preserves {u : HirUnit} {c c' : State} {f : Frame}
         (FrameMatches.updateK (hc.headMatch f fr hf)) hfocus
         (FramesShape.updateHeadK (by simpa [hf] using hc.shape) k) hloop rfl
 
-/-- Evaluating the right operand preserves configuration typing. -/
+/-- Both short-circuiting and evaluating the right operand preserve typing. -/
 theorem stepValue_binaryL_preserves {u : HirUnit} {c c' : State} {f : Frame}
     {fr : List Frame} {k : List Cont} {op : BinaryOp} {rhs : Expr} {ty res : Ty}
     {span : Span} {v : Value}
@@ -2422,6 +2422,27 @@ theorem stepValue_binaryL_preserves {u : HirUnit} {c c' : State} {f : Frame}
     (hrest : StackTyped (frameCtx u f.kind) k (.value res) f.loopCtx)
     (hs : stepValue u c v = .step c') : ConfigTyped u c' := by
   simp only [stepValue, hf, hk] at hs
+  split at hs
+  · rename_i hshort
+    cases hs
+    have hbool : ty = .bool := by
+      rw [← hvy]
+      simp only [shortCircuits, Bool.and_eq_true, beq_iff_eq] at hshort
+      exact hshort.1
+    simp only [binaryResultTy_eq, hbool, ite_self] at hres
+    have hloop : f.loopCtx.depth > 0 → StackHasLoop k := by
+      intro hd
+      have h := hc.headLoop f fr hf hd
+      rw [hk] at h
+      exact StackHasLoop.tail_of_not_marker h
+        (by simp [Cont.isLoopMarker, ContKind.isLoopMarker])
+    have hfocus : FocusTyped u { f with k := k } (.value v) := by
+      refine FocusTyped.value_of ?_ hvwf
+      rw [hvy, hbool, ← hres]
+      exact hrest
+    exact ConfigTyped.updateHeadFrame hc hf
+      (FrameMatches.updateK (hc.headMatch f fr hf)) hfocus
+      (FramesShape.updateHeadK (by simpa [hf] using hc.shape) k) hloop rfl
   cases hs
   let k' : List Cont := Cont.mk (.binaryR op v) f.loopCtx f.loopCtx span :: k
   have hloop : f.loopCtx.depth > 0 → StackHasLoop k' := by
@@ -3161,7 +3182,9 @@ theorem stepValue_not_stuck {u : HirUnit} {c : State} {f : Frame} {rest : List F
       | unary hop hrest =>
           simp only [stepValue, hf, hk]
           split <;> simp
-      | binaryL hrhs hop hres hrest => simp [stepValue, hf, hk]
+      | binaryL hrhs hop hres hrest =>
+          simp only [stepValue, hf, hk]
+          split <;> simp
       | binaryR hlhs hty hop hres hrest =>
           simp only [stepValue, hf, hk]
           split <;> simp

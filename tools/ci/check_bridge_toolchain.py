@@ -80,8 +80,8 @@ def check_pins(root: Path, data: dict, errors: list[str]) -> None:
         errors.append(f"schema_version must be {SCHEMA_VERSION}")
     if data.get("profile") != PROFILE:
         errors.append(f"profile must be {PROFILE!r}")
-    if data.get("semantics_version") != "1.0":
-        errors.append("semantics_version must be '1.0'")
+    if data.get("semantics_version") != "1.1":
+        errors.append("semantics_version must be '1.1'")
 
     lean = require_table(data, "lean", ("toolchain", "recorded_in"), errors)
     if lean is not None:

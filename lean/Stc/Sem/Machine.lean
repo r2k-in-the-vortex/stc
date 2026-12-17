@@ -529,6 +529,10 @@ def stepStmt (u : HirUnit) (c : State) (s : Stmt) (rest : List Stmt)
               k := { kind := .repeatBody body cond, before := bodyLc, after := lc, span := span } :: seqCont :: f.k
               loopCtx := bodyLc } :: fr }
 
+/-- STC-GRAM-013. Bit-string operations still evaluate both operands. -/
+def shortCircuits (op : BinaryOp) (v : Value) : Bool :=
+  v.ty == .bool && ((op == .and && v.value == 0) || (op == .or && v.value == 1))
+
 /-- Apply the current continuation to a value. -/
 def stepValue (u : HirUnit) (c : State) (v : Value) : Outcome :=
   match c.frames with
@@ -547,6 +551,9 @@ def stepValue (u : HirUnit) (c : State) (v : Value) : Outcome :=
               | .error trap => .step { c with focus := .trapped trap cont.span }
               | .ok w => .step { c with focus := .value w, frames := { f with k := rest } :: fr }
           | .binaryL op rhs =>
+            if shortCircuits op v then
+              .step { c with focus := .value v, frames := { f with k := rest } :: fr }
+            else
               .step { c with
                 focus := .expr rhs
                 frames := { f with k := { kind := .binaryR op v, before := cont.before, after := cont.after, span := cont.span } :: rest } :: fr }

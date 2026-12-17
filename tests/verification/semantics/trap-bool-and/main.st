@@ -1,0 +1,9 @@
+VAR_GLOBAL
+  R : BOOL;
+END_VAR
+PROGRAM Main
+VAR
+  x : DINT;
+END_VAR
+  R := TRUE AND ((10 / x) > 1);
+END_PROGRAM

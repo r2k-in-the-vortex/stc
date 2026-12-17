@@ -1,13 +1,13 @@
 # Core Semantics Cases and Reference Results
 
 Profile: `stc-2013-oop-utf8-v1`
-Date: 2026-11-02
-Semantics version: `1.0` (frozen by P0.7)
+Date: 2026-12-16
+Semantics version: `1.1`
 Case format: `stc-core-case` version `0.1.0`
 Result format: `stc-sem-result` version `0.1.0`
 Status: P0.7. The formats are unchanged from P0.6 and remain `0.1.0`; the semantics version is
-frozen at `1.0`, and the 74 case descriptors and the byte-stable report record that version. The
-corpus under `tests/verification/semantics/` holds 74 cases; the frozen dump, the reference
+now `1.1`, and the 79 case descriptors and the byte-stable report record that version. The
+corpus under `tests/verification/semantics/` holds 79 cases; the frozen dump, the reference
 interpreter, and the compiled artifact agree on every case. The coverage inventory, justified
 exclusions, and triage log are in §7. The report is committed as
 `tests/verification/semantics/conformance-report.json`, and CI regenerates it and rejects a stale
@@ -61,7 +61,7 @@ The top-level object has exactly these members:
 | --- | --- | --- |
 | `format` | string | Exactly `stc-core-case` |
 | `formatVersion` | string | Exactly `0.1.0` |
-| `semanticsVersion` | string | Exactly `1.0` |
+| `semanticsVersion` | string | Exactly `1.1` |
 | `profile` | string | Exactly `stc-2013-oop-utf8-v1` |
 | `name` | string | Case name, `[A-Za-z0-9][A-Za-z0-9._-]*` |
 | `entry` | object | Entry point, §3.1 |
@@ -140,7 +140,7 @@ Example descriptor:
 {
   "format": "stc-core-case",
   "formatVersion": "0.1.0",
-  "semanticsVersion": "1.0",
+  "semanticsVersion": "1.1",
   "profile": "stc-2013-oop-utf8-v1",
   "name": "add-01",
   "entry": {"kind": "program", "name": "P"},
@@ -160,7 +160,7 @@ Example descriptor:
 | --- | --- | --- |
 | `format` | string | Exactly `stc-sem-result` |
 | `formatVersion` | string | Exactly `0.1.0` |
-| `semanticsVersion` | string | The semantics version of the run, `1.0` |
+| `semanticsVersion` | string | The semantics version of the run, `1.1` |
 | `dumpFormatVersion` | string | The consumed dump format, `0.1.0` |
 | `caseFormatVersion` | string | The consumed case format, `0.1.0` |
 | `profile` | string | `stc-2013-oop-utf8-v1` |
@@ -227,7 +227,7 @@ A trace is diagnostic evidence for triage; it is not compared against the Rust a
 Example trapped result:
 
 ```json
-{"format":"stc-sem-result","formatVersion":"0.1.0","semanticsVersion":"1.0",
+{"format":"stc-sem-result","formatVersion":"0.1.0","semanticsVersion":"1.1",
  "dumpFormatVersion":"0.1.0","caseFormatVersion":"0.1.0","profile":"stc-2013-oop-utf8-v1",
  "case":"div-zero-01","entry":{"kind":"program","name":"P"},"status":"trap",
  "value":null,"trap":"DIV_ZERO","trapSpan":{"file":"case.st","start":85,"end":95},
@@ -286,7 +286,7 @@ the core source file or files the dump is produced from. The harness derives the
 interpreter reads source text. Most cases have one `.st` source and one cycle; the cycle-boundary
 cases request two or three cycles and trap in a later cycle.
 
-The corpus holds 74 cases. The committed report (§8.2) is the per-case result record: it lists
+The corpus holds 79 cases. The committed report (§8.2) is the per-case result record: it lists
 every case, its feature tags, and the four compared observations for the descriptor, the reference
 interpreter, and the compiled artifact. This section records the coverage inventory that maps each
 claimed core item to those cases, the justified exclusions, and the disagreement triage log.
@@ -330,9 +330,10 @@ constructs the harness interprets.
 | Arithmetic `+`, `-`, `*` | `arith-sub-mul`, `arith-lint`, `arith-unsigned-widths`, `control-flow`, `trap-overflow-*` |
 | Arithmetic `/`, `MOD` | `division-truncating`, `arith-unsigned-div`, `trap-div-zero`, `trap-div-zero-mod`, `trap-overflow-mod-min` |
 | Arithmetic `**` | `pow-operator`, `trap-overflow-pow`, `trap-pow-negative` |
+| Short-circuit Boolean AND/OR | `bool-short-circuit`, `trap-bool-and`, `trap-bool-or` |
 | Bitwise `AND`, `OR`, `XOR` | `bool-bitwise`, `bitwise-bits`, `bitwise-wide` |
 | Comparisons `=`, `<>`, `<`, `<=`, `>`, `>=` | `bool-comparison`, `comparison-bits-char`, `comparison-operators`, `comparison-signed-values` |
-| Calls to core functions, positional and named arguments | `value-result`, `call-named-arguments`, `got-access`, `mutual-recursion`, `stmt-call-discard`, `trap-in-function` |
+| Calls to core functions, positional and named arguments | `value-result`, `call-named-arguments`, `call-named-capture`, `trap-call-named-order`, `got-access`, `mutual-recursion`, `stmt-call-discard`, `trap-in-function` |
 
 #### Exact standard functions
 
@@ -405,7 +406,7 @@ Character-to-integer conversion is not a claimed category: `ConversionLegal` in
 | One task, one sequential cycle | every single-cycle case |
 | Multiple cycles with persistent program state | `program-field-persistence`, `program-return-multi-cycle`, `trap-second-cycle`, `trap-third-cycle` |
 | Global constant initializers | `global-initializers` |
-| `FUNCTION` with `VAR_INPUT` and a result | `value-result`, `call-named-arguments`, `got-access`, `mutual-recursion`, `trap-in-function` |
+| `FUNCTION` with `VAR_INPUT` and a result | `value-result`, `call-named-arguments`, `call-named-capture`, `trap-call-named-order`, `got-access`, `mutual-recursion`, `trap-in-function` |
 | Recursion under the interpreter fuel bound | `mutual-recursion` |
 | `RETURN` ends a cycle without ending the run | `program-return`, `program-return-multi-cycle` |
 
@@ -453,7 +454,7 @@ no case and no claim in this report.
 Every disagreement or gap found while building the corpus is recorded here with its
 classification and resolution. A closed entry has a regression test or a corpus case; an excluded
 entry is covered by §7.2. No reference-versus-artifact disagreement remains in the committed
-corpus: all 74 cases pass against the descriptor, the reference interpreter, and the compiled
+corpus: all 79 cases pass against the descriptor, the reference interpreter, and the compiled
 artifact.
 
 | ID | Classification | Finding and reproduction | Resolution |
@@ -463,6 +464,8 @@ artifact.
 | T3 | Source-language rule | `Fact(n - 1)` inside `FUNCTION Fact` fails with `value of type DINT is not callable`; the function name denotes its result variable. | Not a defect. Mutual recursion is expressible, and `mutual-recursion` exercises recursion under the fuel bound. Excluded (E2). |
 | T4 | Case-authoring error | Two early hand-written expectations were wrong: `global-initializers` expected one value for two globals, and `program-return-multi-cycle` expected the first-cycle value instead of the third-cycle value. The reference and artifact agreed with each other in both cases; only the descriptor was wrong. | Corrected from the Lean semantics, not copied from one implementation. These were descriptor defects, not reference-versus-artifact disagreements, and no semantics or compiler behavior changed. |
 | T5 | Source-language rule | A global initializer that reads another global fails with `STC-E-CONST-001 name is not a constant`. | Not a defect. Recorded as E5; constant initializers are covered. |
+| T6 | Reference interpreter | A guarded division trapped for false AND and true OR. | Return the decisive Boolean immediately. Check both skipped and required RHS evaluation. |
+| T7 | HIR dump lowering | Reordering named arguments changed the first trap from DIV_ZERO to OVERFLOW and could move a global read across a write. | Capture arguments in source order before forwarding. See `trap-call-named-order` and `call-named-capture`. |
 
 ### 7.4 Gating
 
@@ -494,7 +497,7 @@ The report has these members:
 | --- | --- | --- |
 | `format` | string | Exactly `stc-sem-conformance-report` |
 | `formatVersion` | string | Exactly `0.1.0` |
-| `semanticsVersion` | string | The compared semantics version, `1.0` |
+| `semanticsVersion` | string | The compared semantics version, `1.1` |
 | `profile` | string | `stc-2013-oop-utf8-v1` |
 | `dumpFormat`, `dumpFormatVersion` | string | `stc-core-hir`, `0.1.0` |
 | `caseFormat`, `caseFormatVersion` | string | `stc-core-case`, `0.1.0` |
@@ -574,6 +577,7 @@ match the corpus.
 
 | Date | Version | Change |
 | --- | --- | --- |
+| 2026-12-16 | `0.1.0` | Semantics 1.1 adds five evaluation-order regressions and refreshes descriptors and report. |
 | 2026-11-02 | `0.1.0` | P0.7: froze `semanticsVersion` at `1.0` in every case descriptor and in the reference result and report headers. The case, result, report, and snapshot formats are unchanged at `0.1.0`, the comparison rule is unchanged, and the 74-case report was regenerated byte-for-byte from the frozen corpus |
 | 2026-11-02 | `0.1.0` | P0.6 fourth milestone: expanded the corpus to 74 cases covering every claimed core type, operator and exact standard function, statement form, conversion, trap, GOT access, and program shape, or a written exclusion; recorded the coverage inventory, exclusions E1-E7, and triage log T1-T5; fixed the source analyzer's `MIN`/`MAX`/`LIMIT` magnitude typing for bit strings and characters (T2); committed the byte-stable `stc-sem-conformance-report` `0.1.0` report at `tests/verification/semantics/conformance-report.json` and made the corpus gate reject a stale copy. The case, result, report, and snapshot formats and the comparison rule are unchanged |
 | 2026-11-02 | `0.1.0` | P0.6 third milestone: seeded the core corpus with `value-result`, `trap-div-zero`, `globals-order`, `control-flow`, and `got-access`; the differential harness runs all five in CI and the placeholder gate requires a non-empty passing corpus. Froze the `stc-sem-conformance-report` `0.1.0` schema, including per-case feature tags and the explicit V0 differential label. The case and result formats and the comparison rule are unchanged |

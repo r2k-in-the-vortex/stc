@@ -14,7 +14,7 @@
 
 schema_version = 1
 profile = "stc-2013-oop-utf8-v1"
-semantics_version = "1.0"
+semantics_version = "1.1"
 
 [lean]
 toolchain = "leanprover/lean4:v4.35.0"
