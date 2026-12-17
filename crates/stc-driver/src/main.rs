@@ -8,6 +8,30 @@
 
 #![forbid(unsafe_code)]
 
+// A reader such as head can finish before us. Keep command execution and
+// cleanup intact, and leave stderr and protocol writers alone.
+fn check_stdout(result: std::io::Result<()>) {
+    if let Err(error) = result {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            panic!("failed printing to stdout: {error}");
+        }
+    }
+}
+
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        crate::check_stdout(writeln!(std::io::stdout().lock(), $($arg)*))
+    }};
+}
+
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        crate::check_stdout(write!(std::io::stdout().lock(), $($arg)*))
+    }};
+}
+
 mod build;
 mod clean;
 mod cli;
@@ -19,6 +43,7 @@ mod ethercat;
 mod fmt;
 mod frames;
 mod hir_dump;
+mod io_commands;
 mod metadata;
 mod new;
 mod online;
@@ -90,7 +115,7 @@ fn run(args: &[String]) -> ExitCode {
             } else {
                 eprintln!("stc: {message}");
             }
-            eprintln!("try `stc --help` for usage");
+            eprintln!("{}", cli::usage_hint(args));
             return ExitCode::from(2);
         }
     };
@@ -227,6 +252,7 @@ fn run(args: &[String]) -> ExitCode {
         Command::Remote => crate::remote_launch::status_command(&invocation, &mut reporter),
         Command::HirDump => hir_dump::run(&invocation, &mut reporter, log),
         Command::Ethercat => ethercat::run(&invocation),
+        Command::Io => io_commands::run(&invocation, &mut reporter, log),
         Command::Rename => rename::run(
             &invocation.paths[0],
             &invocation.paths[1],

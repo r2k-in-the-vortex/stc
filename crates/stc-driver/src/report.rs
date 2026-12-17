@@ -90,7 +90,7 @@ impl ColorChoice {
 
     fn enabled(self) -> bool {
         match self {
-            Self::Auto => std::io::stderr().is_terminal(),
+            Self::Auto => std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
             Self::Always => true,
             Self::Never => false,
         }

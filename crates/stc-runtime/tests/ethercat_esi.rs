@@ -31,6 +31,180 @@ fn temp_library(name: &str) -> PathBuf {
 }
 
 #[test]
+fn virtual_and_physical_pdos_wide_arrays_and_subindex_one_padding() {
+    use stc_runtime::ethercat::{
+        api::EngineeringService,
+        authoring::{Edit, Product},
+        config::EngineeringConfiguration,
+        pdo::CoeValue,
+        projection::ProfileProjection,
+    };
+    let dir = temp_library("wide");
+    std::fs::write(dir.join("wide.xml"), r#"<EtherCATInfo Version="1.2"><Vendor><Id>2</Id><Name>Fixture</Name></Vendor><Descriptions><Devices>
+<Device><Type ProductCode="123" RevisionNo="1">Mixed</Type>
+<RxPdo Sm="2" Fixed="1" Mandatory="1"><Index>5634</Index><Name>Reserved</Name></RxPdo>
+<RxPdo Sm="0" Fixed="1" Virtual="true"><Index>5634</Index><Entry><Index>7433</Index><SubIndex>1</SubIndex><BitLen>8</BitLen><Name>Activate</Name></Entry></RxPdo>
+<TxPdo Sm="1" Fixed="1"><Index>6656</Index>
+<Entry><Index>0</Index><SubIndex>1</SubIndex><BitLen>1</BitLen></Entry>
+<Entry><Index>0</Index><SubIndex>1</SubIndex><BitLen>1</BitLen></Entry>
+<Entry><Index>24576</Index><SubIndex>1</SubIndex><BitLen>512</BitLen><Name>BinaryData</Name></Entry></TxPdo>
+</Device></Devices></Descriptions></EtherCATInfo>"#).unwrap();
+    let service = EngineeringService::open(&dir).unwrap();
+    let c = service
+        .edit_configuration(
+            &EngineeringConfiguration::new(0),
+            &Edit::Add(
+                "mixed".into(),
+                Product {
+                    vendor: 2,
+                    product: 123,
+                    revision: Some(1),
+                    pdos: vec![],
+                },
+            ),
+        )
+        .unwrap();
+    let parsed = EngineeringConfiguration::parse(&c.to_text()).unwrap();
+    let report = service.validate_configuration(&parsed, &Default::default(), 1_000_000);
+    assert!(report.is_valid(), "{:?}", report.diagnostics);
+    assert_eq!(report.warnings.len(), 1);
+    let warning = &report.warnings[0];
+    assert_eq!(warning.code, "STC-W-IO-ETH-011");
+    assert!(warning.message().contains("512 bits"));
+    assert!(!warning.message().contains("failed"));
+    assert!(report.to_json().render().contains("STC-W-IO-ETH-011"));
+    let mut boundary = parsed.clone();
+    boundary.devices[0].modes[0].pdos.pdos[2].entries[2].bit_len = 255;
+    assert!(boundary.igh_warnings().is_empty());
+    boundary.devices[0].modes[0].pdos.pdos[2].entries[2].bit_len = 256;
+    assert_eq!(boundary.igh_warnings().len(), 1);
+    let mode = &parsed.devices[0].modes[0];
+    assert_eq!(mode.pdos.pdos.len(), 3);
+    assert_eq!(mode.pdos.bit_len(), 522);
+    let live = stc_runtime::ethercat::pdo::LivePdoState::from_selection(0, &mode.pdos);
+    assert!(live.assignment_for(0).is_none());
+    assert!(live.mapping_for(5634).unwrap().is_empty());
+    assert_eq!(mode.channels.len(), 2);
+    assert_eq!(mode.channels[0].name, "Activate");
+    assert_eq!(mode.channels[1].width, 512);
+    let mut duplicate = mode.pdos.clone();
+    duplicate.pdos[1].virtual_pdo = false;
+    assert!(duplicate.validate_facts("mixed", 0).is_err());
+    let profile = ProfileProjection::from_configuration(&parsed).unwrap();
+    let sync = profile.devices[0]
+        .syncs
+        .iter()
+        .find(|s| s.index == 1)
+        .unwrap();
+    assert_eq!(sync.pdos[0].entries[2].bits, 512);
+    let value = CoeValue::Mapping {
+        index: 24576,
+        subindex: 1,
+        bit_len: 512,
+    };
+    assert_eq!(value.packed(), None);
+    assert!(value.to_json().render().contains("null"));
+}
+
+#[test]
+fn physical_order_mappings_and_zero_padding_round_trip() {
+    use stc_runtime::ethercat::{
+        api::EngineeringService,
+        authoring::{Edit, Product},
+        config::EngineeringConfiguration as Config,
+        projection::ProfileProjection,
+    };
+    let dir = temp_library("rail");
+    std::fs::write(dir.join("rail.xml"),r#"<EtherCATInfo Version="1.2"><Vendor><Id>2</Id><Name>Fixture</Name></Vendor><Descriptions><Devices>
+<Device Invisible="1"><Type>Power</Type></Device>
+<Device><Type ProductCode="123" RevisionNo="1">Input</Type>
+<Info><VendorSpecific><TwinCAT>
+<AlternativeSmMapping Default="1"><Name>Standard</Name><Sm No="1"><Pdo>6677</Pdo></Sm></AlternativeSmMapping>
+<AlternativeSmMapping><Name>Latch</Name><Sm No="1"><Pdo>6676</Pdo></Sm></AlternativeSmMapping>
+</TwinCAT></VendorSpecific></Info>
+<TxPdo Sm="1" Fixed="1" Virtual="true"><Index>6676</Index><Exclude>6677</Exclude><Entry><Index>24576</Index><SubIndex>1</SubIndex><BitLen>1</BitLen></Entry></TxPdo>
+<TxPdo Sm="1" Fixed="1" Virtual="true"><Index>6677</Index><Exclude>6676</Exclude><Entry><Index>24576</Index><SubIndex>2</SubIndex><BitLen>1</BitLen></Entry>
+<Entry><Index>0</Index><BitLen>7</BitLen></Entry><Entry><Index>0</Index><BitLen>0</BitLen></Entry><Entry><Index>0</Index><BitLen>0</BitLen></Entry></TxPdo>
+</Device></Devices></Descriptions></EtherCATInfo>"#).unwrap();
+    let service = EngineeringService::open(&dir).unwrap();
+    assert!(service.problems().is_empty(), "{:?}", service.problems());
+    let library = service.library().unwrap();
+    assert!(library.resolve(2, 0, Some(0)).is_err());
+    let desc = library.resolve(2, 123, Some(1)).unwrap().device;
+    assert_eq!(desc.tx_pdos[1].entries.len(), 4);
+    let add = |name: &str| {
+        Edit::Add(
+            name.into(),
+            Product {
+                vendor: 2,
+                product: 123,
+                revision: Some(1),
+                pdos: vec![],
+            },
+        )
+    };
+    let mut c = Config::new(0);
+    for edit in [
+        add("a"),
+        Edit::AddInvisible("power".into(), 2, "Power".into(), None),
+        add("b"),
+    ] {
+        c = service.edit_configuration(&c, &edit).unwrap();
+    }
+    let c = Config::parse(&c.to_text()).unwrap();
+    assert_eq!(c.slot_count(), 3);
+    assert_eq!(c.bus_position(1), None);
+    assert_eq!(c.bus_position(2), Some(1));
+    assert_eq!(c.topology().devices.len(), 2);
+    let profile = ProfileProjection::from_configuration(&c).unwrap();
+    assert_eq!(profile.devices.len(), 2);
+    assert_eq!(profile.devices[1].position, 1);
+    assert!(!profile.to_text().contains("power"));
+    let mode = c.devices[1].selected_mode().unwrap();
+    assert_eq!(mode.pdos.pdos[0].index, 6677);
+    assert_eq!(mode.pdos.pdos[0].entries.len(), 2);
+    assert_eq!(mode.channels.len(), 1);
+    assert!(
+        service
+            .edit_configuration(&c, &Edit::Select(1, "Latch".into()))
+            .is_err()
+    );
+    let selected = service
+        .edit_configuration(&c, &Edit::Select(2, "Latch".into()))
+        .unwrap();
+    assert_eq!(
+        selected.devices[1].selected_mode().unwrap().pdos.pdos[0].index,
+        6676
+    );
+    let moved = service.edit_configuration(&c, &Edit::Move(1, 0)).unwrap();
+    assert_eq!(
+        ProfileProjection::from_configuration(&moved)
+            .unwrap()
+            .to_text(),
+        profile.to_text()
+    );
+    let renamed = service
+        .edit_configuration(&moved, &Edit::Rename(0, "supply".into()))
+        .unwrap();
+    assert_eq!(renamed.invisible[0].name, "supply");
+    let swapped = service
+        .edit_configuration(&renamed, &Edit::Move(2, 0))
+        .unwrap();
+    assert_eq!(swapped.devices[0].name, "b");
+    assert_eq!(swapped.invisible[0].slot, 1);
+    let removed = service
+        .edit_configuration(&swapped, &Edit::Remove(1))
+        .unwrap();
+    assert_eq!(removed.bus_position(1), Some(1));
+    assert!(removed.invisible.is_empty());
+    assert!(
+        service
+            .edit_configuration(&c, &Edit::AddInvisible("x".into(), 2, "Input".into(), None))
+            .is_err()
+    );
+}
+
+#[test]
 fn library_lists_every_accepted_device_in_deterministic_order() {
     let library = EsiLibrary::load(&fixture(&["library"])).expect("library");
     let entries = library.entries();

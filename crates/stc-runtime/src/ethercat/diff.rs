@@ -454,10 +454,10 @@ fn parse_pdos(value: &Json, position: u16) -> Result<LivePdoState, EngineeringDi
                     u8::try_from(number(entry, "subindex", position)?).map_err(|_| {
                         observed_error(position, "a subindex in 0..=255", "a subindex out of range")
                     })?;
-                let bit_len = u8::try_from(number(entry, "bit_len", position)?).map_err(|_| {
+                let bit_len = u16::try_from(number(entry, "bit_len", position)?).map_err(|_| {
                     observed_error(
                         position,
-                        "a bit length in 0..=255",
+                        "a bit length in 0..=65535",
                         "a bit length out of range",
                     )
                 })?;

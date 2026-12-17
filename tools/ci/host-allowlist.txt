@@ -12,8 +12,9 @@ crates/stc-manifest/src/host.rs | host filesystem path semantics (D-201)
 
 # Driver: toolchain discovery, artifact naming, and process handling.
 crates/stc-driver/src/build.rs | artifact names, PIC, linker flags, archive tools
-crates/stc-driver/src/cli.rs | host-specific RT help and Linux-only RT option gating
+crates/stc-driver/src/cli.rs | shell continuations, host-specific RT help and Linux-only RT option gating
 crates/stc-driver/src/debug.rs | platform debug-endpoint spelling
+crates/stc-driver/src/ethercat.rs | connect live engineering commands to the Linux IgH shim
 crates/stc-driver/src/remote.rs | SSH runner, remote paths, and Unix private-file helpers
 crates/stc-driver/src/remote_launch.rs | remote session orchestration and Linux fake-transport tests
 crates/stc-driver/src/run.rs | Windows interrupt exit code
@@ -25,6 +26,7 @@ crates/stc-driver/src/watch.rs | Windows named-pipe and Unix socket endpoint spe
 crates/stc-runtime/src/backend_defaults.rs | selects the shim-backed EtherCAT backend on Linux and the phase-1 mock elsewhere
 crates/stc-runtime/src/catalog.rs | host triple for the default catalog
 crates/stc-runtime/src/control.rs | Unix socket permission assertion and Windows endpoint test
+crates/stc-runtime/src/ethercat/api.rs | Linux IgH master reservation, PDO inspection and SDO transport
 crates/stc-runtime/src/io_mqtt/config.rs | Unix private-file permission checks for MQTT TLS and credential material
 crates/stc-runtime/src/debug_server.rs | named-pipe and Unix-socket binding
 crates/stc-runtime/src/lib.rs | host triple in the exported runtime identity

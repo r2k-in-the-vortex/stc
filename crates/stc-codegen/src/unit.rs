@@ -159,7 +159,7 @@ pub(crate) fn generate(
         })
         .collect();
     let used_std = crate::types::used_standard_fbs(hir);
-    let mut image = config::image_layout(hir, &plan, &layouts)?;
+    let mut image = config::image_layout(hir, &plan)?;
     let mut retain = config::retain_layout(hir, &plan, &layouts, &types)?;
     // The retained layout hash is the state-file contract, so it covers the
     // profile/ABI/size header and each leaf's stable root identity (State §3.1).

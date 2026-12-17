@@ -579,7 +579,7 @@ pub fn project(
     let types = TypeSystem::new(hir, &options.target).map_err(map_codegen_errors)?;
     let used_std = crate::types::used_standard_fbs(hir);
     let layouts = config::program_layouts(hir, &plan, &types).map_err(map_codegen_errors)?;
-    let _image = config::image_layout(hir, &plan, &layouts).map_err(map_codegen_errors)?;
+    let _image = config::image_layout(hir, &plan).map_err(map_codegen_errors)?;
     let retain = config::retain_layout(hir, &plan, &layouts, &types).map_err(map_codegen_errors)?;
     let source_paths = match options.source_paths {
         Some(paths) => paths.to_vec(),

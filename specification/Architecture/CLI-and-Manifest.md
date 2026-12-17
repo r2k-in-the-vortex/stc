@@ -12,6 +12,10 @@ output goes to stdout.
 
 ### 1.1 Commands
 
+The [generated CLI reference](../../CLI.md) is the command inventory. Running
+`stc` without arguments prints the overview and exits successfully. For contextual
+help, use `stc help <command> ...` or append `-h` or `--help` at any command level.
+
 > **M6 status (2026-10-27):** all M6 commands are implemented on `stc.toml` projects. `new`,
 > `check`, `build`, `run`, `test`, `fmt`, `clean`, `metadata`, and `compliance` provide the
 > project workflow; `rename`, `online download`, `online diff`, and `run --watch` provide the
@@ -60,8 +64,8 @@ output goes to stdout.
 > **WL-5.1 status (2026-11-02):** Modbus TCP is selected by `kind = "modbus-tcp"` (and the
 > optional `kind = "modbus-tcp-status"`), not by a global backend value; the profile schema is
 > §2.2.1. Only `--io` and `--io-file` are parsed for I/O; the formerly documented `--io-config`
-> and `--io-ethercat-lib` flags do not exist. The EtherCAT shim path comes from the
-> `STC_ETHERCAT_LIBRARY` environment variable. The control `Status` JSON does not include I/O
+> and `--io-ethercat-lib` flags do not exist. Linux discovers the per-user EtherCAT shim
+> installed by `stc ethercat driver install`. The control `Status` JSON does not include I/O
 > reports; the verbose launcher output (`stc run -v`) is the implemented operator surface.
 
 | Command | Purpose |
@@ -82,8 +86,56 @@ output goes to stdout.
 | `stc debug` | Build and launch a local or remote authenticated debug session, or attach with `--attach` (§1.7) |
 | `stc serve` | Host-side persistent remote-debug runtime: `start`, `status`, `deploy`, `release`, `stop` |
 | `stc remote` | Development-host query: `status` reports source drift and online-change compatibility |
+| `stc io` | Browse project channels, organize groups and manage explicit bindings offline |
 | `stc lsp` | Serve the Language Server Protocol for the local project over stdio (§1.8) |
 | `stc dap` | Serve the Debug Adapter Protocol for the local project over stdio; distinct from `stc debug` (§1.8) |
+
+The [I/O commands](../../CLI.md#stc-io) use the manifest's device kinds and
+channel declarations (D-212). The editor also lists selected-mode exposures
+from `[io].engineering` or, when absent, `ethercat/engineering.json`. This
+fallback applies only to the CLI editor. Builds require explicit declarations.
+Discovery uses the saved configuration, without loading ESI files or a live
+bus (D-263, D-273). Undeclared channels carry `declared: false` in JSON.
+Binding an exposed EtherCAT channel imports missing devices and channel
+descriptors for the selected projection and adds only the requested binding.
+The editor records the engineering and machine profile paths, using
+`profiles/machine.toml` if no profile is selected. It may add missing device
+tables and refresh unchanged generated EtherCAT sections while preserving
+unrelated text, routes and other backends. Each generated device section is
+delimited by TOML comments and carries a SHA-256 digest of its body with LF
+line endings. A refresh requires a matching digest and a complete device table.
+Unmarked legacy profiles permit additive channel expansion only if the entire
+old projection can be reproduced exactly with the previous channel subset.
+A conflicting declaration or modified mapping stops the import. Explicit
+`ethercat config project --out` uses the same merge policy.
+`io bind` resolves the four source and sink combinations in
+[I/O Routing and Backends](IO-Routing-and-Backends.md) §3. Each call adds
+one connection, allowing fan-out and rejecting fan-in. The first physical/PLC
+connection for a source uses a manifest binding. Other connections use
+machine-profile routes. `io unbind` removes a unique connection by endpoint
+or by pair, including a single sink from a multi-sink route. Source pragmas
+remain source-owned. Unbinding leaves declarations
+in place. Other device kinds keep their manifest descriptors and profile
+mappings. Explicit bindings resolve a channel by name or zero-based
+declaration index. The physical view reads connection details from the profile
+and device configuration. Channel widths are bit counts. The logical view
+uses an optional `io-groups.json` file beside the selected manifest. This file
+maps slash-separated group paths to arrays of direct `device.channel` members.
+Every parent has an entry, including empty groups. Each channel can belong
+to at most one group. A group's count includes descendants. Patterns expand
+when membership is edited. The compiler and runtime do not consume the file.
+Group edits preserve channel identities, project bindings and runtime defaults.
+
+`stc io variables` resolves declared input and output variables from the
+current project using the compiler's configuration and process-image layout.
+It uses read-only project loading and requires no prior build. Each row
+reports the binding path, address, canonical scalar type, width in bits and
+PLC direction. The command shares filters, group paths and counts with
+`stc io list`. The CLI combines active source hints, manifest overrides
+and machine-profile routes. Each connected physical endpoint contributes
+device and group membership. Aggregate counts use unique endpoint identities.
+JSON `bindings` lists all peers. An empty
+`stc io bindings` prints discovery guidance in human mode and `[]` in JSON.
 
 Future commands (not v1): `stc doc`.
 
@@ -151,7 +203,7 @@ implements `--coverage`, `--no-coverage`, and `--coverage-out` for `stc test`, p
 The implemented I/O overrides are exactly `--io` and `--io-file`. There is no `--io-config`
 runtime profile override: the profile selected by `[io].config` is embedded at build time and is
 authoritative. There is no `--io-ethercat-lib` flag either; the shim loader reads
-`STC_ETHERCAT_LIBRARY` (falling back to the platform library name). These gaps are recorded here
+`STC_ETHERCAT_LIBRARY` first, then the per-user installation and the platform library name. These gaps are recorded here
 and in [I/O Routing and Backends](IO-Routing-and-Backends.md) §2.4; WL-5.1 does not add a flag.
 
 ### 1.3 Exit codes

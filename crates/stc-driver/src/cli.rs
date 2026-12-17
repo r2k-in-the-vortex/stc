@@ -5,6 +5,12 @@
 //! and the rename/watch controls (`--dry-run`, `--watch-timeout`).
 
 use stc_manifest::{DebugProtocol, LintLevel};
+use stc_runtime::ethercat::{
+    authoring::{Edit, Exposure, Product},
+    config::ChannelExposure,
+    esi::model::PdoDirection,
+    pdo::EntryKey,
+};
 
 use crate::build::{BuildMode, Emit, Request};
 use crate::report::{ColorChoice, DiagnosticPaths, Format, LintOverrides};
@@ -52,6 +58,7 @@ pub(crate) enum Command {
     HirDump,
     /// Inspect EtherCAT device descriptions (WL-7).
     Ethercat,
+    Io,
 }
 
 /// `stc hir-dump` options.
@@ -66,12 +73,15 @@ pub(crate) struct HirDumpOptions {
 /// `stc ethercat` options (WL-7 phases 1-4).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EthercatOptions {
+    pub(crate) pdos: Vec<u16>,
     /// `--esi-dir <dir>`: ESI library root.
     pub(crate) esi_dir: Option<String>,
     /// `--vendor <id>`: identity filter for `esi inspect`.
     pub(crate) vendor: Option<u32>,
     /// `--product <id>`: identity filter for `esi inspect`.
     pub(crate) product: Option<u32>,
+    /// Exact ESI type for a physical-only module.
+    pub(crate) invisible: Option<String>,
     /// `--revision <id>`: optional revision pin for `esi inspect`.
     pub(crate) revision: Option<u32>,
     /// `--topology <path>`: desired topology draft.
@@ -117,6 +127,10 @@ pub(crate) struct EthercatOptions {
 /// The `stc ethercat` action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EthercatAction {
+    DriverStatus,
+    DriverInstall(Option<String>),
+    ConfigInit,
+    ConfigEdit(Edit),
     /// List every description in the library.
     List,
     /// Search the library.
@@ -408,6 +422,7 @@ pub(crate) struct Invocation {
     pub(crate) hir_dump: HirDumpOptions,
     /// `stc ethercat` options.
     pub(crate) ethercat: EthercatOptions,
+    pub(crate) io: IoOptions,
 }
 
 /// Parses argv.
@@ -419,13 +434,21 @@ pub(crate) struct Invocation {
 /// Returns a usage message for unknown commands/options, missing values, and
 /// options used with the wrong command.
 pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
-    if args.is_empty() {
-        return Err("missing command".into());
+    if args.is_empty()
+        || (args[0] == "online"
+            && args
+                .get(1)
+                .is_some_and(|a| matches!(a.as_str(), "-h" | "--help")))
+        || ((args[0] == "--color" || args[0].starts_with("--color="))
+            && args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")))
+    {
+        help::show(args)?;
+        return Ok(None);
     }
     let mut index = 0;
     let command = match args[index].as_str() {
-        "--help" | "-h" => {
-            print_help();
+        "help" | "--help" | "-h" => {
+            help::show(args)?;
             return Ok(None);
         }
         "--version" | "-V" => {
@@ -450,6 +473,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
         "dap" => Command::Dap,
         "hir-dump" => Command::HirDump,
         "ethercat" => Command::Ethercat,
+        "io" => Command::Io,
         "online" => {
             let subcommand = args
                 .get(1)
@@ -503,6 +527,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
     let mut debug = DebugOptions::default();
     let mut hir_dump = HirDumpOptions::default();
     let mut ethercat = EthercatOptions::default();
+    let mut io = IoOptions::default();
     let mut paths = Vec::new();
     let mut build = Request::default();
 
@@ -510,7 +535,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
         let argument = args[index].as_str();
         match argument {
             "--help" | "-h" => {
-                print_help();
+                help::show(args)?;
                 return Ok(None);
             }
             "--version" | "-V" => {
@@ -898,6 +923,39 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
             other if other.starts_with("--rt-metrics=") => {
                 build.run.rt_metrics = Some(parse_rt_metrics(&other["--rt-metrics=".len()..])?);
             }
+            "--tree" if command == Command::Io => io.tree = true,
+            "--flat" if command == Command::Io => io.flat = true,
+            "--physical" if command == Command::Io => io.physical = true,
+            "--ungrouped" if command == Command::Io => io.ungrouped = true,
+            "--bound" if command == Command::Io => io.bound = true,
+            "--unbound" if command == Command::Io => io.unbound = true,
+            "--depth" if command == Command::Io => {
+                io.depth = Some(
+                    next_value(args, &mut index, "--depth")?
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|v| *v > 0)
+                        .ok_or("expected positive --depth")?,
+                )
+            }
+            "--backend" if command == Command::Io => {
+                io.backend = Some(next_value(args, &mut index, "--backend")?)
+            }
+            "--device" if command == Command::Io => {
+                io.device = Some(next_value(args, &mut index, "--device")?)
+            }
+            "--search" if command == Command::Io => {
+                io.search = Some(next_value(args, &mut index, "--search")?)
+            }
+            "--direction" if command == Command::Io => {
+                io.direction = Some(next_value(args, &mut index, "--direction")?)
+            }
+            "--pdos" if command == Command::Ethercat => {
+                ethercat.pdos = parse_pdos(&next_value(args, &mut index, "--pdos")?)?;
+            }
+            other if command == Command::Ethercat && other.starts_with("--pdos=") => {
+                ethercat.pdos = parse_pdos(&other["--pdos=".len()..])?;
+            }
             "--esi-dir" if command == Command::Ethercat => {
                 ethercat.esi_dir = Some(next_value(args, &mut index, "--esi-dir")?);
             }
@@ -911,6 +969,12 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
             }
             other if command == Command::Ethercat && other.starts_with("--vendor=") => {
                 ethercat.vendor = Some(parse_esi_identity(&other["--vendor=".len()..])?);
+            }
+            "--invisible" if command == Command::Ethercat => {
+                ethercat.invisible = Some(next_value(args, &mut index, "--invisible")?.to_string());
+            }
+            other if command == Command::Ethercat && other.starts_with("--invisible=") => {
+                ethercat.invisible = Some(other["--invisible=".len()..].to_owned());
             }
             "--product" if command == Command::Ethercat => {
                 ethercat.product = Some(parse_esi_identity(&next_value(
@@ -1101,6 +1165,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
     }
 
     let ethercat = finish_ethercat(command, ethercat, &paths)?;
+    if command == Command::Io {
+        io.action = Some(finish_io(&paths, &io)?);
+    }
 
     Ok(Some(Invocation {
         command,
@@ -1128,7 +1195,81 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
         debug,
         hir_dump,
         ethercat,
+        io,
     }))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IoOptions {
+    pub action: Option<IoAction>,
+    pub tree: bool,
+    pub flat: bool,
+    pub physical: bool,
+    pub ungrouped: bool,
+    pub bound: bool,
+    pub unbound: bool,
+    pub depth: Option<usize>,
+    pub backend: Option<String>,
+    pub device: Option<String>,
+    pub search: Option<String>,
+    pub direction: Option<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IoAction {
+    List,
+    Variables,
+    Bindings,
+    Bind,
+    Unbind,
+    Validate,
+    Create,
+    Add,
+    Remove,
+    Move,
+    Delete,
+}
+
+fn finish_io(paths: &[String], io: &IoOptions) -> Result<IoAction, String> {
+    let words = paths.iter().map(String::as_str).collect::<Vec<_>>();
+    let action = match words.as_slice() {
+        ["list"] | ["list", _] => IoAction::List,
+        ["variables"] | ["variables", _] => IoAction::Variables,
+        ["bindings"] | ["bindings", _] => IoAction::Bindings,
+        ["bind", _, _] => IoAction::Bind,
+        ["unbind", _] | ["unbind", _, _] => IoAction::Unbind,
+        ["validate"] => IoAction::Validate,
+        ["group", "create", _] => IoAction::Create,
+        ["group", "delete", _] => IoAction::Delete,
+        ["group", "move", _, _] => IoAction::Move,
+        ["group", "add", _, _, ..] => IoAction::Add,
+        ["group", "remove", _, _, ..] => IoAction::Remove,
+        _ => return Err("invalid I/O command or arguments, see `stc io --help`".into()),
+    };
+    if action == IoAction::Bindings
+        && (io.flat || io.physical || io.tree || io.depth.is_some() || io.bound || io.unbound)
+    {
+        return Err("bindings displays one row per connection; use --device, --backend, --search, --direction or --ungrouped".into());
+    }
+    if !matches!(
+        action,
+        IoAction::List | IoAction::Variables | IoAction::Bindings
+    ) && io != &IoOptions::default()
+    {
+        return Err("list options require `stc io list` or `stc io variables`".into());
+    }
+    if io.flat && (io.tree || io.depth.is_some() || io.physical)
+        || io.bound && io.unbound
+        || io.physical && words.len() > 1
+    {
+        return Err("incompatible I/O list options or group path".into());
+    }
+    if !matches!(
+        io.direction.as_deref(),
+        None | Some("input" | "output" | "inout")
+    ) {
+        return Err("expected input, output or inout".into());
+    }
+    Ok(action)
 }
 
 /// Validates the `stc ethercat` action and its options.
@@ -1144,7 +1285,122 @@ fn finish_ethercat(
         [family, action, rest @ ..] => (family.as_str(), action.as_str(), rest),
         _ => return Err(ethercat_usage()),
     };
+    if family == "config" && action == "init" {
+        ethercat
+            .config
+            .get_or_insert_with(|| "ethercat/engineering.json".into());
+        if ethercat.topology.is_some() {
+            require_esi_dir(&ethercat)?;
+            if ethercat.master.is_some() {
+                return Err("a captured topology already specifies the master".into());
+            }
+        }
+    }
+    let product = || -> Result<Product, String> {
+        require_esi_dir(&ethercat)?;
+        Ok(Product {
+            vendor: ethercat.vendor.ok_or("supply --vendor <id>")?,
+            product: ethercat.product.ok_or("supply --product <id>")?,
+            revision: ethercat.revision,
+            pdos: ethercat.pdos.clone(),
+        })
+    };
     ethercat.action = Some(match (family, action, rest) {
+        ("driver", "status", []) => EthercatAction::DriverStatus,
+        ("driver", "install", []) => EthercatAction::DriverInstall(None),
+        ("driver", "install", [path]) => EthercatAction::DriverInstall(Some(path.clone())),
+        ("config", "init", []) => EthercatAction::ConfigInit,
+        ("config", "add", [name]) => {
+            if let Some(ty) = &ethercat.invisible {
+                require_esi_dir(&ethercat)?;
+                if ty.is_empty() || ethercat.product.is_some() || !ethercat.pdos.is_empty() {
+                    return Err("use --invisible <type> without --product or --pdos".into());
+                }
+                EthercatAction::ConfigEdit(Edit::AddInvisible(
+                    name.clone(),
+                    ethercat.vendor.ok_or("supply --vendor <id>")?,
+                    ty.clone(),
+                    ethercat.revision,
+                ))
+            } else {
+                EthercatAction::ConfigEdit(Edit::Add(name.clone(), product()?))
+            }
+        }
+        ("config", "replace", [pos]) => {
+            EthercatAction::ConfigEdit(Edit::Replace(parse_position(pos)?, product()?))
+        }
+        ("config", "edit", [pos, name]) => {
+            EthercatAction::ConfigEdit(Edit::Rename(parse_position(pos)?, name.clone()))
+        }
+        ("config", "pin", [pos, serial, alias]) => EthercatAction::ConfigEdit(Edit::Pin(
+            parse_position(pos)?,
+            if serial == "none" {
+                None
+            } else {
+                Some(parse_esi_identity(serial)?)
+            },
+            if alias == "none" {
+                None
+            } else {
+                Some(parse_object_index(alias)?)
+            },
+        )),
+        ("config", "remove", [pos]) => {
+            EthercatAction::ConfigEdit(Edit::Remove(parse_position(pos)?))
+        }
+        ("config", "move", [from, to]) => {
+            EthercatAction::ConfigEdit(Edit::Move(parse_position(from)?, parse_position(to)?))
+        }
+        ("config", "clone-mode", [pos, name]) => {
+            EthercatAction::ConfigEdit(Edit::CloneMode(parse_position(pos)?, name.clone()))
+        }
+        ("config", "select", [pos, name]) => {
+            EthercatAction::ConfigEdit(Edit::Select(parse_position(pos)?, name.clone()))
+        }
+        ("config", "pdos", [pos, indices]) => {
+            require_esi_dir(&ethercat)?;
+            EthercatAction::ConfigEdit(Edit::Pdos(
+                parse_position(pos)?,
+                if indices == "all" {
+                    vec![]
+                } else {
+                    parse_pdos(indices)?
+                },
+            ))
+        }
+        ("config", "expose", [pos, style, tail @ ..]) => {
+            let exposure = match (style.as_str(), tail) {
+                ("entries", []) => Exposure::Entries,
+                ("bits", []) => Exposure::Bits(None),
+                ("bits", [limit]) => Exposure::Bits(Some(positive(limit)?)),
+                ("none", []) => Exposure::None,
+                _ => return Err("choose entries, bits [count], or none".into()),
+            };
+            EthercatAction::ConfigEdit(Edit::Expose(parse_position(pos)?, exposure))
+        }
+        ("config", "channel", [pos, name, direction, pdo, index, sub, bit, width]) => {
+            let direction = match direction.as_str() {
+                "input" => PdoDirection::Tx,
+                "output" => PdoDirection::Rx,
+                _ => return Err("direction must be input or output".into()),
+            };
+            EthercatAction::ConfigEdit(Edit::Channel(
+                parse_position(pos)?,
+                ChannelExposure {
+                    name: name.clone(),
+                    direction,
+                    pdo: parse_object_index(pdo)?,
+                    entry: EntryKey::new(parse_object_index(index)?, parse_subindex(sub)?),
+                    bit: bit
+                        .parse()
+                        .map_err(|_| "expected a non-negative start bit")?,
+                    width: positive(width)?,
+                },
+            ))
+        }
+        ("config", "hide", [pos, name]) => {
+            EthercatAction::ConfigEdit(Edit::Hide(parse_position(pos)?, name.clone()))
+        }
         ("esi", "list", []) => {
             require_esi_dir(&ethercat)?;
             EthercatAction::List
@@ -1321,6 +1577,27 @@ fn finish_ethercat(
 
 fn validate_ethercat_options(ethercat: &EthercatOptions) -> Result<(), String> {
     let action = ethercat.action.as_ref().expect("action is set");
+    if matches!(action, EthercatAction::ConfigEdit(_)) {
+        require_config(ethercat)?;
+    }
+    if ethercat.invisible.is_some()
+        && !matches!(action, EthercatAction::ConfigEdit(Edit::AddInvisible(..)))
+    {
+        return Err("--invisible requires config add".into());
+    }
+    let product = matches!(
+        action,
+        EthercatAction::ConfigEdit(Edit::Add(..) | Edit::Replace(..) | Edit::AddInvisible(..))
+    );
+    if !product && !ethercat.pdos.is_empty() {
+        return Err("--pdos needs config add or config replace".into());
+    }
+    if !product
+        && !matches!(action, EthercatAction::InspectIdentity)
+        && (ethercat.vendor.is_some() || ethercat.product.is_some() || ethercat.revision.is_some())
+    {
+        return Err("identity options require esi inspect, config add or config replace".into());
+    }
     let esi = matches!(
         action,
         EthercatAction::List
@@ -1330,7 +1607,8 @@ fn validate_ethercat_options(ethercat: &EthercatOptions) -> Result<(), String> {
     );
     let topology = matches!(
         action,
-        EthercatAction::TopologyShow
+        EthercatAction::ConfigInit
+            | EthercatAction::TopologyShow
             | EthercatAction::TopologyDiff
             | EthercatAction::TopologyCapture { .. }
             | EthercatAction::SlaveInspect { .. }
@@ -1362,8 +1640,13 @@ fn validate_ethercat_options(ethercat: &EthercatOptions) -> Result<(), String> {
             "`--pin-serial` and `--pin-alias` are only valid with `topology capture`".into(),
         );
     }
-    if ethercat.master.is_some() && !matches!(action, EthercatAction::SetupEnter) {
-        return Err("`--master` is only valid with `setup enter`".into());
+    if ethercat.master.is_some()
+        && !matches!(
+            action,
+            EthercatAction::SetupEnter | EthercatAction::ConfigInit
+        )
+    {
+        return Err("`--master` is only valid with `setup enter` or empty `config init`".into());
     }
     if ethercat.session.is_some() && esi {
         return Err("`--session` is not valid with `stc ethercat esi`".into());
@@ -1371,7 +1654,9 @@ fn validate_ethercat_options(ethercat: &EthercatOptions) -> Result<(), String> {
     if ethercat.config.is_some()
         && !matches!(
             action,
-            EthercatAction::ConfigShow
+            EthercatAction::ConfigInit
+                | EthercatAction::ConfigEdit(_)
+                | EthercatAction::ConfigShow
                 | EthercatAction::ConfigValidate
                 | EthercatAction::ConfigDiff
                 | EthercatAction::ConfigCapture { .. }
@@ -1469,6 +1754,17 @@ fn validate_ethercat_options(ethercat: &EthercatOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_pdos(text: &str) -> Result<Vec<u16>, String> {
+    text.split(',').map(parse_object_index).collect()
+}
+
+fn positive(text: &str) -> Result<u32, String> {
+    text.parse::<u32>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| format!("expected a positive number, got {text}"))
+}
+
 fn require_config(ethercat: &EthercatOptions) -> Result<(), String> {
     if ethercat.config.is_none() {
         return Err("`stc ethercat config` needs `--config <file>`".into());
@@ -1530,12 +1826,8 @@ fn require_topology(ethercat: &EthercatOptions) -> Result<(), String> {
 }
 
 fn ethercat_usage() -> String {
-    "`stc ethercat` needs `esi list|search|inspect`, `topology show|scan|diff|capture`, \
-     `slave inspect|pdos <position>`, `sdo list|inspect|read|write|save-startup`, \
-     `config show|validate|diff|capture|save|project`, or `setup enter|leave|status`"
-        .into()
+    "missing or invalid EtherCAT command or arguments".into()
 }
-
 fn parse_esi_identity(text: &str) -> Result<u32, String> {
     stc_runtime::ethercat::esi::catalog::parse_identity(text)
         .ok_or_else(|| format!("`{text}` is not a numeric identity; use `#x00000002` or `2`"))
@@ -1605,7 +1897,7 @@ fn parse_lsp(args: &[String], mut index: usize) -> Result<Option<Invocation>, St
         let argument = args[index].as_str();
         match argument {
             "--help" | "-h" => {
-                print_help();
+                help::show(args)?;
                 return Ok(None);
             }
             "--version" | "-V" => {
@@ -1652,6 +1944,7 @@ fn parse_lsp(args: &[String], mut index: usize) -> Result<Option<Invocation>, St
         debug: DebugOptions::default(),
         hir_dump: HirDumpOptions::default(),
         ethercat: EthercatOptions::default(),
+        io: IoOptions::default(),
     }))
 }
 
@@ -1666,7 +1959,7 @@ fn parse_dap(args: &[String], mut index: usize) -> Result<Option<Invocation>, St
         let argument = args[index].as_str();
         match argument {
             "--help" | "-h" => {
-                print_help();
+                help::show(args)?;
                 return Ok(None);
             }
             "--version" | "-V" => {
@@ -1713,6 +2006,7 @@ fn parse_dap(args: &[String], mut index: usize) -> Result<Option<Invocation>, St
         debug: DebugOptions::default(),
         hir_dump: HirDumpOptions::default(),
         ethercat: EthercatOptions::default(),
+        io: IoOptions::default(),
     }))
 }
 
@@ -1738,7 +2032,7 @@ fn parse_remote(args: &[String], mut index: usize) -> Result<Option<Invocation>,
         let argument = args[index].as_str();
         match argument {
             "--help" | "-h" => {
-                print_help();
+                help::show(args)?;
                 return Ok(None);
             }
             "--version" | "-V" => {
@@ -1828,6 +2122,7 @@ fn parse_remote(args: &[String], mut index: usize) -> Result<Option<Invocation>,
         debug: DebugOptions::default(),
         hir_dump: HirDumpOptions::default(),
         ethercat: EthercatOptions::default(),
+        io: IoOptions::default(),
     }))
 }
 /// Parses the `stc serve` command and its actions.
@@ -1878,7 +2173,7 @@ fn parse_serve(args: &[String], mut index: usize) -> Result<Option<Invocation>, 
         let argument = args[index].as_str();
         match argument {
             "--help" | "-h" => {
-                print_help();
+                help::show(args)?;
                 return Ok(None);
             }
             "--version" | "-V" => {
@@ -2149,6 +2444,7 @@ fn parse_serve(args: &[String], mut index: usize) -> Result<Option<Invocation>, 
         debug,
         hir_dump: HirDumpOptions::default(),
         ethercat: EthercatOptions::default(),
+        io: IoOptions::default(),
     }))
 }
 
@@ -2606,6 +2902,7 @@ fn validate(
                 | Command::OnlineDownload
                 | Command::OnlineDiff
                 | Command::Rename
+                | Command::Io
                 | Command::Debug
         ) {
             return Err("`--manifest-path` is not valid with this command".into());
@@ -2649,7 +2946,7 @@ fn validate(
         // Input files in emit mode; verify mode is checked above.
         Command::HirDump => true,
         // The `esi` family validates its own positionals.
-        Command::Ethercat => true,
+        Command::Io | Command::Ethercat => true,
         Command::Run
         | Command::Clean
         | Command::Metadata
@@ -2879,22 +3176,21 @@ fn command_name(command: Command) -> &'static str {
         Command::Dap => "dap",
         Command::HirDump => "hir-dump",
         Command::Ethercat => "ethercat",
+        Command::Io => "io",
     }
 }
 
+// Wrapped examples target PowerShell on Windows and POSIX shells elsewhere.
+const CONTINUATION: char = if cfg!(windows) { '`' } else { '\\' };
+
 #[cfg(target_os = "linux")]
-const RT_HELP: &str = "`--rt` sets the cycle thread to `SCHED_FIFO` (default priority 90) \
-                       and uses absolute monotonic sleeps; `--rt-cpu` pins it to one CPU.";
+const RT_HELP: &str = catalog::RT_NOTES[0].1;
 #[cfg(windows)]
-const RT_HELP: &str = "`--rt` raises the cycle thread to `THREAD_PRIORITY_TIME_CRITICAL` and \
-                       registers it with MMCSS when available; `--rt-cpu`/`--rt-priority` are \
-                       Linux-only.";
+const RT_HELP: &str = catalog::RT_NOTES[1].1;
 #[cfg(target_os = "macos")]
-const RT_HELP: &str = "`--rt` applies a Mach `THREAD_TIME_CONSTRAINT_POLICY`, falling back to an \
-                       interactive QoS class; `--rt-cpu`/`--rt-priority` are Linux-only.";
+const RT_HELP: &str = catalog::RT_NOTES[2].1;
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 const RT_HELP: &str = "`--rt` is only supported on Linux, Windows, and macOS.";
-
 /// Accepts a Linux-only RT option on Linux.
 #[cfg(target_os = "linux")]
 fn require_linux_rt_option(_option: &str) -> Result<(), String> {
@@ -2907,184 +3203,11 @@ fn require_linux_rt_option(option: &str) -> Result<(), String> {
     Err(format!("`{option}` is only supported on Linux"))
 }
 
-fn print_help() {
-    println!(
-        "stc {} — IEC 61131-3 Structured Text compiler\n\
-         \n\
-         Usage:\n\
-         \x20 stc parse <file> [--ast] [--relaxed] [--message-format human|json|short]\n\
-         \x20 stc new <path>\n\
-         \x20 stc check [<file>...] [--manifest-path <stc.toml|dir>] [--locked]\n\
-         \x20           [--relaxed] [--message-format human|json|short]\n\
-         \x20           [--diagnostic-paths package|absolute] [-v|-vv] [-q]\n\
-         \x20 stc build [<file>...] [--manifest-path <stc.toml|dir>] [--locked]\n\
-         \x20           [--debug|--release]\n\
-         \x20           [--name <name>] [--emit ir,obj,module,exe,lib,metadata]\n\
-         \x20           [--out-dir <dir>] [--target <triple>] [--clang <path>]\n\
-         \x20           [--runtime <path>] [--got-manifest <path>] [--cold]\n\
-         \x20           [--rename old=new]... [--allow-untracked-removal]\n\
-         \x20           [--relaxed] [--message-format human|json|short]\n\
-         \x20           [--diagnostic-paths package|absolute] [-v|-vv] [-q]\n\
-         \x20 stc clean [--manifest-path <stc.toml|dir>] [--out-dir <dir>] [--locked]\n\
-         \x20           [--debug|--release|--test]\n\
-         \x20 stc metadata [--manifest-path <stc.toml|dir>] [--locked]\n\
-         \x20           [--debug|--release] [--message-format human|json] [-v|-vv]\n\
-         \x20 stc compliance [--message-format human|json]\n\
-         \x20 stc ethercat esi list --esi-dir <dir> [--message-format human|json]\n\
-         \x20 stc ethercat esi search <query> --esi-dir <dir> [--message-format human|json]\n\
-         \x20 stc ethercat esi inspect <file|--vendor <id> --product <id>>\n\
-         \x20              [--revision <id>] [--esi-dir <dir>] [--message-format human|json]\n\
-         \x20 stc ethercat topology show --topology <file> [--message-format human|json]\n\
-         \x20 stc ethercat topology scan [--message-format human|json]\n\
-         \x20 stc ethercat topology diff --topology <file> [--observed <file>]\n\
-         \x20              [--session <path>] [--message-format human|json]\n\
-         \x20 stc ethercat topology capture <out> [--topology <file>] [--observed <file>]\n\
-         \x20              [--pin-serial] [--pin-alias] [--message-format human|json]\n\
-         \x20 stc ethercat slave inspect <position> [--topology <file>] [--observed <file>]\n\
-         \x20              [--session <path>] [--message-format human|json]\n\
-         \x20 stc ethercat sdo write <position> <index> [subindex] <value> --config <file>\n\
-         \x20 stc ethercat sdo save-startup <position> <index> [subindex] <value>\n\
-         \x20              --config <file> [--type <name>] [--state preop|safeop]\n\
-         \x20              [--verify none|best-effort|required] [--timeout-ms <1-600000>]\n\
-         \x20 stc ethercat config show|validate|save --config <file>\n\
-         \x20              [--profile <file>] [--bound-channel <device:channel>]...\n\
-         \x20              [--cycle-ns <ns>] [--message-format human|json]\n\
-         \x20 stc ethercat config diff --config <file> --observed-config <file>\n\
-         \x20 stc ethercat config capture <out> --config <file> --observed-config <file>\n\
-         \x20              --object <position:index:subindex>...\n\
-         \x20 stc ethercat config project --config <file> [--out <file>]\n\
-         \x20 stc ethercat setup enter|leave|status [--session <path>] [--master <index>]\n\
-         \x20 stc run [--manifest-path <stc.toml|dir>] [--locked] [--cycles <n>]\n\
-         \x20         [--debug|--release]\n\
-         \x20         [--cycle-time <duration>] [--io null|memory|file|ethercat]\n\
-         \x20         [--io-file <path>] [--state-file <path>] [--reset-retain]\n\
-         \x20         [--no-retain] [--mock-clock <duration>] [--target <triple>]\n\
-         \x20         [--rt] [--rt-priority <1-99>] [--rt-cpu <0-63>]\n\
-         \x20         [--rt-metrics <path>]\n\
-         \x20         [--clang <path>] [--runtime <path>]\n\
-         \x20         [--diagnostic-paths package|absolute] [-v|-vv] [-q]\n\
-         \x20 stc run --debug-server [--debug-endpoint <path>] [--allow-write]\n\
-         \x20         [--allow-force] [--session-timeout <duration>]\n\
-         \x20         [--debug-protocol pipe|socket]\n\
-         \x20 stc run --watch [--store <dir>] [--watch-timeout <duration>]\n\
-         \x20         [--target <triple>] [--clang <path>] [--runtime <path>] [-v|-vv]\n\
-         \x20 stc debug [--attach [<endpoint-file>]] [--endpoint <path>]\n\
-         \x20         [--batch <file>|-] [--break <file>:<line>[:<column>]]...\n\
-         \x20         [--watch <target>]... [--allow-write] [--allow-force]\n\
-         \x20         [--session-timeout <duration>] [--debug-protocol pipe|socket]\n\
-         \x20         [--remote <user@host>] [--remote-dir <dir>] [--remote-stc <path>]\n\
-         \x20         [--remote-deploy ask|online|cold|never] [--remote-session <path>]\n\
-         \x20         [--debug|--release] [--manifest-path <stc.toml|dir>] [--locked]\n\
-         \x20         [--cycles <n>] [--cycle-time <duration>] [--io null|memory|file|ethercat]\n\
-         \x20         [--io-file <path>] [--state-file <path>] [--reset-retain]\n\
-         \x20         [--no-retain] [--mock-clock <duration>]\n\
-         \x20         [--message-format human|json] [-v|-vv] [-q]\n\
-         \x20 stc test [<filter>...] [--exact] [--manifest-path <stc.toml|dir>] [--locked]\n\
-         \x20          [--list] [--no-run] [--timeout <duration>]\n\
-         \x20          [--coverage|--no-coverage] [--coverage-out <dir>]\n\
-         \x20          [--io null|memory|file|ethercat] [--io-file <path>]\n\
-         \x20          [--target <triple>] [--clang <path>] [--runtime <path>]\n\
-         \x20          [--out-dir <dir>] [--relaxed]\n\
-         \x20          [--message-format human|json|short]\n\
-         \x20          [--diagnostic-paths package|absolute]\n\
-         \x20          [-v|-vv] [-q] [-- --nocapture]\n\
-         \x20 stc fmt [<path>...] [--check] [--manifest-path <stc.toml|dir>]\n\
-         \x20         [--locked] [--message-format human|json|short] [-v|-vv] [-q]\n\
-         \x20 stc online download [--out <path>] [--binary <path>] [--store <dir>]\n\
-         \x20         [--host <endpoint>] [--nonce <token>] [--manifest-path <stc.toml|dir>]\n\
-         \x20         [--locked] [--debug|--release] [--message-format human|json] [-v|-vv]\n\
-         \x20 stc online diff <candidate> [--baseline <path>] [--store <dir>]\n\
-         \x20         [--host <endpoint>] [--nonce <token>] [--manifest-path <stc.toml|dir>]\n\
-         \x20         [--locked] [--debug|--release]\n\
-         \x20         [--message-format human|json|short] [-v|-vv]\n\
-         \x20 stc rename <old> <new> [--dry-run] [--manifest-path <stc.toml|dir>] [--locked]\n\
-         \x20 stc lsp [--manifest-path <stc.toml|dir>]\n\
-         \x20 stc dap [--manifest-path <stc.toml|dir>]\n\
-         \x20 stc remote status --remote <user@host> [--remote-dir <dir>]\n\
-         \x20         [--remote-stc <path>] [--remote-session <path>]\n\
-         \x20         [--manifest-path <stc.toml|dir>] [--message-format human|json]\n\
-         \x20 stc serve [start|status|deploy|release|stop] [--work-dir <dir>] [--session <path>]\n\
-         \x20         [--control-endpoint <path>] [--manifest-path <stc.toml|dir>] [--locked]\n\
-         \x20         [--debug|--release] [--out-dir <dir>] [--cycles <n>] [--cycle-time <duration>]\n\
-         \x20         [--io null|memory|file|ethercat] [--io-file <path>] [--state-file <path>]\n\
-         \x20         [--debug-endpoint <path>] [--allow-write] [--allow-force]\n\
-         \x20         [--session-timeout <duration>] [--start-paused]\n\
-         \x20         [--module <path>] [--deploy-manifest <path>]\n\
-         \x20         [--message-format human|json] [-v|-vv] [-q]\n\
-         \x20 stc hir-dump <file>... [--output <path>] [--relaxed]\n\
-         \x20              [--message-format human|json]\n\
-         \x20 stc hir-dump --verify <dump.json> [--message-format human|json]\n\
-         \x20 stc --version\n\
-         \x20 stc --help\n\
-         \n\
-         Common options: --message-format human|json|short, --color auto|always|never,\n\
-         -q, -v, -vv, -D <lint>, -W <lint>, -A <lint>, --deny warnings.\n\
-         Lint levels: `warnings` or a documented STC-* diagnostic code.\n\
-         \n\
-         `parse` lexes and parses one file. `check` lexes, parses, resolves, and\n\
-         type-checks one or more files as one in-memory package. `build` also\n\
-         emits a loadable ABI 2 module and, when requested, its manifest, a thin\n\
-         executable launcher, or the embedding host library through clang.\n\
-         Without input files (or with `--manifest-path`), `check`, `build`,\n\
-         `clean`, and `metadata` load `stc.toml`, compile the package graph in\n\
-         dependency order, and report package-qualified diagnostics\n\
-         (`<package>/<relative>`). `--diagnostic-paths absolute` names the\n\
-         source file by its absolute path instead, for editor problem matchers;\n\
-         it is valid with `check`, `build`, `run`, and `test`. The\n\
-         file-based form is the explicit manifest-free bridge. Project builds\n\
-         default to `--emit module`, the debug build form, and\n\
-         `target/stc/debug`. `--release` selects optimized, stripped,\n\
-         hook-free artifacts in `target/stc/release`; `--debug` forces the\n\
-         debug form. `stc clean` removes the debug, release, and test\n\
-         artifact trees and an explicit `[build].out-dir`; `--debug`,\n\
-         `--release`, or `--test` narrows it to one tree, and `--out-dir`\n\
-         selects exactly the given directory. It preserves `stc.lock`,\n\
-         retained-state files, and the runtime module/manifest store.\n\
-         The CLI flags override `[build].debug`, which overrides\n\
-         `[debug].default`. `stc test` always builds the hook-free debug form\n\
-         and rejects `--release`, `--debug-server`, `--debug-protocol`, and the\n\
-         server-grant options. `stc debug` builds and launches a local\n\
-         authenticated debug session (or attaches with `--attach`), prints the\n\
-         endpoint path on stderr, and never prints the session token. `stc run\n\
-         --debug-server` starts the same local service beside the run loop.\n\
-         `stc run --watch` runs until interrupted, the watch timeout, or\n\
-         standard-input EOF. Ctrl-C stops the host through the control channel\n\
-         and exits 130; an EOF stop (Ctrl-D/Ctrl-Z or a closed stdin) stops it\n\
-         gracefully and exits 0.\n\
-         {RT_HELP}\n\
-         Debug sessions are availability and operability features, not safety\n\
-         functions: a stopped or forced controller may hold outputs\n\
-         indefinitely. stc may control machinery, but it is not a safety PLC\n\
-         and safety must be provided by a separate system and machine design\n\
-         as required by law and regulation.\n\
-         The manifest-free bridge keeps `--emit ir` and a sanitized file stem. `fmt` formats the\n\
-         given files, or the root package's sources and test sources when no\n\
-         paths are given, with the fixed lossless-CST style; `--check` writes\n\
-         nothing and exits 1 when a file would change. `online download`\n\
-         exports the committed runtime manifest store as a canonical download\n\
-         envelope; `online diff` compares a candidate manifest with the active\n\
-         baseline (or `--baseline`) and exits 0 compatible, 1 incompatible,\n\
-         2 usage/parse. `rename` rewrites a sema-resolved declaration and every\n\
-         source, manifest, profile, and `VAR_ACCESS`/`VAR_CONFIG` reference, then\n\
-         records canonical identity entries in `stc.renames.toml`. Parameters,\n\
-         locals, configurations, and case-only renames write no history.\n\
-         `--dry-run` prints every edit and writes nothing. `lsp` serves the\n\
-         Language Server Protocol for the VS Code extension over standard input and\n\
-         output; stderr carries logs. `--manifest-path` selects the project;\n\
-         otherwise the server discovers `stc.toml` from the initialize workspace\n\
-         roots or the current directory, and fails initialization with a readable\n\
-         error when none exists. The server exits after the shutdown/exit handshake\n\
-         or when standard input closes. `dap` serves the Debug Adapter Protocol\n\
-         over standard input and output; launch and attach settings arrive as DAP\n\
-         messages, and `--manifest-path` is a fallback project path. `hir-dump`\n\
-         emits the versioned canonical core-HIR JSON dump (HIR-Dump.md), or\n\
-         validates one with `--verify`; exit 0 accepted, 1 rejected or compile\n\
-         error, 2 malformed dump, usage, or I/O error.\n\
-         Exit codes: 0 success, 1 compile error, 2 usage/manifest/toolchain error,\n\
-         3 internal error, 4 runtime trap, 130 interrupted.",
-        env!("CARGO_PKG_VERSION")
-    );
-}
+mod catalog;
+mod help;
+#[cfg(test)]
+mod help_tests;
+pub(crate) use help::hint as usage_hint;
 
 #[cfg(test)]
 mod tests {
@@ -3114,7 +3237,6 @@ mod tests {
     #[test]
     fn command_and_option_combinations_are_validated() {
         let cases: &[(&[&str], &str)] = &[
-            (&[], "missing command"),
             (&["bogus"], "unknown command"),
             (&["online"], "needs"),
             (&["online", "bogus"], "unknown online"),

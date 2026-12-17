@@ -523,6 +523,10 @@ jobs:
         run: cargo run --locked -p xtask -- traceability --check
       - name: Check that host-specific code stays in the platform layer
         run: cargo run --locked -p xtask -- host-audit --check
+      - name: Check generated CLI reference and parser coverage
+        run: |
+          cargo run --locked -p xtask -- cli-reference --check
+          cargo test --locked -p stc-driver --bin stc help_tests
 
   # Fast Lean CI. This is the only proof job in the required matrix and it
   # must stay free of Aeneas and Mathlib (owner decision 2026-11-03). It runs

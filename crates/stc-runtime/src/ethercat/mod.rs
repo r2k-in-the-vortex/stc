@@ -25,6 +25,7 @@
 
 pub mod abi;
 pub mod api;
+pub mod authoring;
 pub mod config;
 pub mod diagnostics;
 pub mod diff;

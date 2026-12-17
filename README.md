@@ -148,6 +148,10 @@ code never owns persistent storage.
 
 ## Quick start
 
+Run `stc` for an overview or add `--help` to any command, such as
+`stc ethercat sdo read --help`. The [CLI reference](CLI.md) lists all
+commands, options and examples. Regenerate it with `cargo xtask cli-reference`.
+
 ### 1. Install the compiler
 
 Download the [v2.0.0 release](https://github.com/r2k-in-the-vortex/stc/releases/tag/v2.0.0)

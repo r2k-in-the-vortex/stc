@@ -1202,11 +1202,13 @@ impl<'a> ProfileParser<'a> {
                     }
                     let subindex = u8::try_from(subindex).unwrap_or(u8::MAX);
                     match entry.get("bits").and_then(Item::as_integer) {
-                        Some(bits) if (1..=64).contains(&bits) => {}
+                        // Preserve engineering widths. The selected backend checks
+                        // representability when the profile is embedded in a build.
+                        Some(bits) if (1..=65535).contains(&bits) => {}
                         _ => self.error(
                             "STC-E-PROJECT-009",
                             format!(
-                                "profile device `{device}` PDO entry `bits` must be an integer in 1..=64"
+                                "profile device `{device}` PDO entry `bits` must be an integer in 1..=65535"
                             ),
                             entry
                                 .get("bits")

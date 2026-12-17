@@ -61,21 +61,48 @@ pub struct EsiDocument {
     pub vendor: EsiVendor,
     /// Device descriptions declared by the document, in declaration order.
     pub devices: Vec<DeviceDescription>,
+    /// Original zero-based ordinals and diagnostics for invalid device declarations.
+    pub rejected: Vec<(usize, crate::ethercat::diagnostics::EngineeringDiagnostic)>,
     /// Constructs the accepted subset does not model, reported for review.
     pub unsupported: Vec<String>,
 }
 
 impl EsiDocument {
-    /// Returns the device description at `index`.
+    /// Returns a device by its original XML ordinal. Rejected ordinals remain vacant.
     #[must_use]
     pub fn device(&self, index: usize) -> Option<&DeviceDescription> {
-        self.devices.get(index)
+        let skipped = self
+            .rejected
+            .partition_point(|(ordinal, _)| *ordinal < index);
+        if self
+            .rejected
+            .get(skipped)
+            .is_some_and(|(ordinal, _)| *ordinal == index)
+        {
+            return None;
+        }
+        self.devices.get(index - skipped)
     }
 }
 
 /// Capabilities and identity facts of one device description.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmMapping {
+    /// TwinCAT mapping name.
+    pub name: String,
+    /// Vendor-designated default.
+    pub default: bool,
+    /// Ordered PDO indices per sync manager.
+    pub managers: Vec<(u8, Vec<u16>)>,
+}
+
+/// Capabilities and identity facts of a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceDescription {
+    /// Physical module without an EtherCAT slave controller.
+    pub invisible: bool,
+    /// Explicit vendor assignment alternatives.
+    pub mappings: Vec<SmMapping>,
     /// Numeric vendor id (from the document's `<Vendor><Id>`).
     pub vendor_id: u32,
     /// Product code from `<Type ProductCode="...">`.
@@ -174,6 +201,12 @@ impl DeviceDescription {
                 );
             }
         }
+        if self.invisible {
+            out.push_str("invisible\n");
+        }
+        for mapping in &self.mappings {
+            let _ = writeln!(out, "sm_mapping={mapping:?}");
+        }
         match &self.dc {
             None => out.push_str("dc=none\n"),
             Some(dc) => {
@@ -191,6 +224,9 @@ impl DeviceDescription {
                         mode.sync1_cycle,
                         mode.sync1_shift
                     );
+                    if let Some(factor) = mode.sync1_factor {
+                        let _ = writeln!(out, "sync1_factor={factor}");
+                    }
                 }
             }
         }
@@ -246,13 +282,15 @@ pub struct SyncManager {
 /// One declared process-data object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pdo {
+    /// Virtual mapping declared by the device.
+    pub virtual_pdo: bool,
     /// Direction implied by the declaring element.
     pub direction: PdoDirection,
     /// PDO index (`0x1600`-style).
     pub index: u16,
     /// Sync manager the ESI assigns this PDO to, when declared.
     pub sm: Option<u8>,
-    /// `Fixed="1"` prohibits reassignment, omission, reorder and move.
+    /// `Fixed="1"` locks the entry mapping when the PDO is selected.
     pub fixed: bool,
     /// `Mandatory="1"` requires the PDO to remain assigned.
     pub mandatory: bool,
@@ -274,7 +312,7 @@ pub struct PdoEntry {
     /// Object subindex.
     pub subindex: u8,
     /// Declared bit length.
-    pub bit_len: u8,
+    pub bit_len: u16,
     /// Optional entry name.
     pub name: Option<String>,
     /// Optional ESI data-type reference.
@@ -302,11 +340,13 @@ pub struct DcOpMode {
     /// `CycleTimeSync0` value, or `0` when the ESI declares none.
     pub sync0_cycle: u32,
     /// `CycleTimeSync0` factor, when declared.
-    pub sync0_factor: Option<u32>,
+    pub sync0_factor: Option<i32>,
     /// `ShiftTimeSync0` value in nanoseconds.
     pub sync0_shift: i32,
     /// `CycleTimeSync1` value, when declared.
     pub sync1_cycle: Option<u32>,
+    /// Positive factors use SYNC0, negative factors use the bus cycle.
+    pub sync1_factor: Option<i32>,
     /// `ShiftTimeSync1` value in nanoseconds, when declared.
     pub sync1_shift: Option<i32>,
 }
@@ -501,12 +541,19 @@ pub fn device_capabilities_json(device: &DeviceDescription) -> Json {
                                         "sync0_factor".into(),
                                         Json::optional(
                                             mode.sync0_factor
-                                                .map(|value| Json::unsigned(u64::from(value))),
+                                                .map(|value| Json::signed(i64::from(value))),
                                         ),
                                     ),
                                     (
                                         "sync0_shift".into(),
                                         Json::signed(i64::from(mode.sync0_shift)),
+                                    ),
+                                    (
+                                        "sync1_factor".into(),
+                                        Json::optional(
+                                            mode.sync1_factor
+                                                .map(|value| Json::signed(i64::from(value))),
+                                        ),
                                     ),
                                     (
                                         "sync1_cycle".into(),
@@ -629,6 +676,8 @@ mod tests {
 
     fn device() -> DeviceDescription {
         let mut device = DeviceDescription {
+            invisible: false,
+            mappings: vec![],
             vendor_id: 2,
             product_code: 0x0000_0002,
             revision: 1,
@@ -644,6 +693,7 @@ mod tests {
             }],
             rx_pdos: Vec::new(),
             tx_pdos: vec![Pdo {
+                virtual_pdo: false,
                 direction: PdoDirection::Tx,
                 index: 0x1a00,
                 sm: Some(3),
@@ -715,6 +765,7 @@ mod tests {
                 assign_activate: 0x0300,
                 sync0_cycle: 1000,
                 sync0_factor: Some(1),
+                sync1_factor: None,
                 sync0_shift: 0,
                 sync1_cycle: None,
                 sync1_shift: None,
@@ -741,6 +792,7 @@ mod tests {
                 assign_activate: 0x0300,
                 sync0_cycle: 500_000,
                 sync0_factor: None,
+                sync1_factor: None,
                 sync0_shift: -10,
                 sync1_cycle: Some(1_000_000),
                 sync1_shift: Some(5),
@@ -769,6 +821,7 @@ mod tests {
                 assign_activate: 0x0300,
                 sync0_cycle: 1000,
                 sync0_factor: Some(2),
+                sync1_factor: None,
                 sync0_shift: 0,
                 sync1_cycle: None,
                 sync1_shift: None,
@@ -796,6 +849,7 @@ mod tests {
                 name: "Vendor".into(),
             },
             devices: vec![device()],
+            rejected: Vec::new(),
             unsupported: vec!["attribute `Foo`".into()],
         };
         assert_eq!(document.device(0).map(|value| value.revision), Some(1));

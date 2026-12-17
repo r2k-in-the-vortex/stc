@@ -211,31 +211,439 @@ or addresses. Double builds are byte-identical, including PE timestamps.
 
 ## 5. Commands
 
-| Command | Purpose |
-| --- | --- |
-| `stc new <dir>` | Scaffold a project |
-| `stc check [files...]` | Lex, parse, and analyse; no artifacts |
-| `stc build [files...]` | Emit selected artifacts |
-| `stc run` | Build `exe,module,metadata` and run the tasks |
-| `stc debug` | Build and launch a local authenticated debug session |
-| `stc run --debug-server` | Run with a debug service beside the cycle loop |
-| `stc test` | Build and run `{stc:test}` POUs in separate processes; `--coverage` reports ST statement coverage |
-| `stc fmt [--check]` | Format with the fixed style |
-| `stc clean [--debug\|--release\|--test]` | Remove generated trees; preserves the runtime store and state |
-| `stc metadata [--message-format json]` | Print the build/artifact summary |
-| `stc compliance [--message-format json]` | Print the profile, extensions, capabilities, and non-safety stance |
-| `stc online download` | Export the active manifest from the runtime store |
-| `stc online diff <candidate>` | Compare a candidate with a baseline/store/live host |
-| `stc rename <old> <new>` | Tracked rename of a source declaration and every resolved reference |
-| `stc run --watch` | Rebuild and deploy online while watching sources |
-| `stc parse <file> [--ast]` | Dump the CST (and typed AST) |
-| `stc lsp` | Serve the Language Server Protocol over stdio |
-| `stc dap` | Serve the Debug Adapter Protocol over stdio |
+Run `stc` for a grouped overview. Add `--help` at any level, or put `help`
+before the command. Neither form needs a project, a runtime or a connected device.
 
-Global options include `--message-format human|short|json`,
-`--color auto|always|never`, `-q`, `-v`/`-vv`, `--manifest-path`,
-`--locked`, `--relaxed`, and lint controls (`-D`, `-W`, `-A`, `--deny
-warnings`). Run `stc --help` for the complete list and exit codes.
+```sh
+stc build --help
+stc ethercat --help
+stc help ethercat sdo read
+```
+
+The [generated command reference](CLI.md) lists commands, arguments,
+options and examples. Each command lists the flags it supports.
+### Browse project I/O
+
+Run `stc io list` in a project, or select a manifest with
+`--manifest-path path/to/stc.toml`. The inventory reads channels from
+`[[io.devices]]`, explicit bindings from `[[io.bindings]]` and connection
+information from device configuration and the referenced machine profile.
+It works offline. EtherCAT also supplies the channels exposed by each selected
+mode in `[io].engineering`, defaulting to `ethercat/engineering.json`. Listing
+and grouping these channels leaves both the manifest and machine profile
+unchanged. Unselected entries, padding and other modes stay out of discovery.
+Rows marked `(engineering)` have no manifest declaration yet. In JSON these
+rows have `"declared": false`.
+
+With no groups, the default view lists every channel. Each row shows its
+stable `device.channel` name, direction, width in bits and connected endpoints.
+A dash means no effective connection. The project view combines manifest
+bindings, active source pragmas and machine-profile routes. It does not query
+a running PLC or include runtime-only overrides.
+
+Try the bundled examples from the repository root.
+
+```bash
+stc io list --physical --manifest-path tests/modbus/mixed/stc.toml
+stc io list --physical --tree --manifest-path examples/mqtt/stc.toml
+```
+
+The physical view shows device kinds, connections where available and
+device totals. Add `--tree` to include channel rows. Use the device kind
+as written in the manifest for `--backend`, such as `ethercat`, `mqtt` or
+`modbus-tcp`. Filters combine and counts reflect the matching channels.
+
+The channel, variable and binding views sort names naturally, so `IN2`
+precedes `IN10`. Each group or physical path component follows the same
+rule. Human and JSON output agree. Display sorting leaves declaration
+order and numeric channel indices unchanged.
+
+#### Organize a machine
+
+These commands assume a device named `diewu`. Quote wildcard patterns so
+the shell passes them through. A star matches any sequence and a question
+mark matches one character. Patterns match full channel identifiers once,
+when the command runs.
+
+```bash
+stc io group create Infeed/Sensors
+stc io group create Infeed/Actuators
+stc io group add Infeed/Sensors 'diewu.IN*'
+stc io group add Infeed/Actuators 'diewu.OUT*'
+stc io list
+stc io list Infeed
+stc io list Infeed/Sensors --unbound
+stc io list --depth 2
+stc io list --tree
+stc io list --flat --direction input --search IN0
+stc io list --ungrouped
+```
+
+The default view collapses immediate subgroups and shows direct members.
+Depth counts levels from the requested group. `--flat` includes all
+descendants without headings. For scripts, use `--message-format json`
+to obtain rows and totals.
+
+Groups can mix devices and backends. Adding a channel to another group
+moves its membership. Removing it makes it ungrouped. Moving a group
+carries its descendants with it. Deleting a subtree ungroups its channels.
+
+```bash
+stc io group move Infeed/Sensors Infeed/Detection
+stc io group remove Infeed/Detection diewu.IN0
+stc io group delete Infeed/Detection
+```
+
+Commit the optional `io-groups.json` alongside `stc.toml`. Its keys are
+slash-separated group paths and its values are arrays of channel IDs.
+Group changes leave hardware configuration, bindings and PLC execution unchanged.
+
+#### Find PLC variables
+
+Use `stc io variables` to see the PLC side of the connection. It analyzes
+current project sources and the selected configuration without building,
+updating the lockfile or connecting to hardware. It lists global and
+program-instance `AT` declarations in the input and output images (`%I` and
+`%Q`). Ordinary variables, memory markers (`%M`) and bare address expressions
+are excluded. Use the exact name printed in the VARIABLE column for binding.
+
+```bash
+stc io variables
+stc io variables --unbound --direction input
+stc io variables --search %QX
+stc io variables --bound --backend ethercat --device diewu
+stc io variables --physical --tree
+stc io variables --flat --message-format json
+```
+
+All `io list` filters and views are available. A variable appears in each
+connected logical group and physical location. Each summary counts it once.
+Use `--flat` for one row per variable. Connections between PLC variables alone
+appear under PLC in the physical view. Search matches variable names,
+addresses, types and connected endpoint names. The JSON `bindings` array
+lists all peers, including destinations in other groups.
+
+#### Connect I/O and PLC variables
+
+Use `stc io list --flat` and `stc io variables --flat` to find endpoints.
+Physical inputs and PLC outputs supply values. Physical outputs and PLC
+inputs receive them. Widths must match. One source may drive multiple
+destinations, including channels on different backends. Each destination
+has one source. A PLC output reaches a PLC input at the next scan.
+
+These examples assume the named channels and direct BOOL variables exist.
+Repeat the source to add destinations.
+
+```bash
+stc io bind diewu.IN12 In1
+stc io bind diewu.IN12 In2
+stc io bind Out0 diewu.OUT10
+stc io bind Out0 diewu.OUT15
+stc io bind Out0 In3
+stc io bind diewu.IN6 diewu.OUT6
+stc io bindings
+stc io validate
+stc build
+```
+
+Either argument order works when direction determines the source. For
+two bidirectional channels put the source first. Use `plc:` or `channel:`
+to disambiguate colliding names. An unknown name, incompatible direction,
+width mismatch or occupied destination stops the edit.
+
+`stc io bindings` shows one source → destination row per connection with
+its origin. JSON includes `source`, `sink`, `source_kind`, `sink_kind` and
+`origin`. A single physical/PLC pair also has `channel` and `variable`.
+An empty graph prints guidance in human mode and `[]` in JSON.
+
+```bash
+stc io bindings --search Out0
+stc io bindings --backend ethercat --direction output
+stc io variables --bound --device diewu
+stc io list --flat --unbound
+```
+
+The first physical/PLC connection for a source uses `[[io.bindings]]` in
+`stc.toml`. Additional destinations, physical pass-through and PLC-to-PLC
+connections use `[[routes]]` in the selected machine profile. Review both
+files together. The CLI creates a default profile when required. It will
+ask you to select a pre-existing unselected profile before adding routes.
+
+#### Remove a connection
+
+Supply both endpoints to remove only that pair. One endpoint is enough if
+it identifies a single connection. The other destinations and declarations
+stay in place. For the preceding example, these commands keep `Out0`
+connected to `diewu.OUT10` and `diewu.IN12` connected to `In1`.
+
+```bash
+stc io unbind Out0 diewu.OUT15
+stc io unbind In3
+stc io unbind In2 diewu.IN12
+```
+
+A project binding overrides a source pragma. Removing the binding can
+reveal the pragma again. Edit the source to remove a pragma itself.
+
+For EtherCAT, the first bind can start directly from a saved engineering
+configuration. For example, after exposing `IN0` on a device named `diewu`,
+use `stc io list --flat` to review the available names, then bind as above.
+The command adds missing logical device and channel declarations for the
+whole selected projection, including unbound channels. Only the requested
+variable is bound. This keeps the project buildable because each mapping
+in the machine profile requires a matching project declaration. Existing
+channel order and numeric binding indices stay stable.
+
+The command records the engineering and profile paths in `[io]`. With no
+profile selected it uses `profiles/machine.toml`. It creates the default
+profile when needed or appends missing device tables to the active profile.
+Review and commit these files together. A later `io unbind` removes only
+the binding.
+
+#### Refresh a machine profile
+
+After changing an EtherCAT mode or adding channels, bind the new channel
+directly. Both `io bind` and `ethercat config project --out` refresh stale
+generated EtherCAT tables. Each generated device has a checksum in TOML
+comments. Keep those comments in version control. Other device tables,
+routes and text outside refreshed sections are preserved.
+
+If the generated section has been manually edited and conflicts with
+engineering, the operation stops. Write a separate candidate and review
+the differences before merging. For example, with an unused candidate path,
+
+```bash
+stc ethercat config project --config ethercat/engineering.json --out profiles/candidate.toml
+diff -u profiles/machine.toml profiles/candidate.toml
+```
+
+The candidate contains the EtherCAT projection only. Preserve other backend
+tables and routes when reviewing a mixed profile. For older profiles without
+checksums, automatic expansion requires an exact match to the old generated
+file after omitting only newly added channels. Explicitly projecting an
+identical generated file also adds tracking comments. Existing project
+declarations that disagree with engineering still require reconciliation.
+
+For MQTT and Modbus TCP, the manifest continues to provide channel direction
+and width. Binding one of those channels does not import EtherCAT devices.
+
+Binding commands update the manifest. Validation checks project channel
+references and groups. Run `stc check` to check the PLC source and types.
+Unbound PLC inputs receive their initializer or type default each cycle.
+Unbound PLC outputs have no external destination.
+
+### Create an EtherCAT configuration
+
+STC accepts `EtherCATInfo Version="1.2"`. For offline CoE browsing, it reads
+inline dictionary objects and resolves named record members by their declared
+`SubIdx`. A record's subindex zero is its own entry when declared. Access
+comes from `Flags/Access`. Older STC fixtures using `Info/Access` are also
+read when flags are absent. A dash in the access column means unknown rights.
+External SoE drive dictionaries are outside this CoE reader's scope.
+
+PDO gaps at `0x0000:0` and positive-width `0x0000:1` entries retain their
+declared positions and widths in the process image. For example, the
+EL2602-0010 has two one-bit gaps before its status input.
+They can repeat with different widths and cannot be bound as I/O channels.
+Explicit zero-bit gaps remain in the source description and contribute
+no entries or offsets to the runtime mapping.
+
+STC preserves wide entries such as a 512-bit `BinaryData` array through
+ESI import, channel discovery and machine profile generation. The CoE view
+shows `packed: null` when the width exceeds the 8-bit mapping field.
+IgH stores the length of each PDO entry in an unsigned 8-bit field. The
+largest length it can describe is **255 bits per entry**. This limit applies
+to individual entries, including padding, even if no variable uses them.
+It does not limit the total size of a PDO.
+
+For a selected entry above 255 bits, configuration edits, `show`, `validate`
+and `project` report `STC-W-IO-ETH-011`. Offline profiles retain the full width.
+JSON validation reports include a separate `warnings` array. An EtherCAT
+build rejects the incompatible profile with `STC-E-PROJECT-014`. Select a
+compatible mapping and regenerate the profile before building. STC keeps the original descriptor
+intact. Splitting a channel cannot bypass the IgH limit.
+
+### Wide EtherCAT channels
+
+A scalar channel carries 1, 8, 16, 32 or 64 bits. A 64-bit entry such as
+an encoder position can connect directly to an `LWORD` at `%IL0` or `%QL0`.
+The transfer preserves all 64 bits without numeric conversion.
+
+New default channel mappings cover each data entry from its lowest bit,
+using the largest scalar that fits. A 128-bit entry named `Frame` becomes
+`Frame_bit0` and `Frame_bit64`, each 64 bits wide. A 73-bit entry produces
+64-, 8- and 1-bit channels at offsets 0, 64 and 72. A single scalar
+keeps its original name. Use `stc io list` to see the proposed names.
+
+Existing mappings are preserved. For an older whole-entry mapping wider
+than 64 bits, replace it with non-overlapping slices before binding.
+Start multi-bit slices at a byte boundary within the entry. The 255-bit
+limit applies per IgH entry, regardless of the total PDO size. Startup
+SDO downloads still use 8, 16 or 32 bits.
+
+A physical PDO and a virtual PDO may share an index. STC keeps them
+separate in the engineering document, including their sync managers.
+Only physical PDOs contribute to CoE assignment and mapping checks.
+Use the default assignment or a named mode when a numeric PDO index
+alone is ambiguous.
+
+When available, a unique, resolvable TwinCAT `AlternativeSmMapping` marked
+as default supplies the initial assignment. Otherwise STC follows the ESI
+`Sm` attributes. Check the default mode description for fallback details.
+STC imports compatible named alternatives as modes. An explicit manager
+is required to select a PDO. `Fixed` protects the contents and order of a selected
+mapping. `Mandatory` keeps the PDO assigned to its default manager. Changes
+still require the corresponding `PdoAssign` or `PdoConfig` capability.
+STC preserves an ESI exclusion that names its own PDO, as on the EP5001-0002.
+It only enforces exclusions between distinct PDO indices.
+Local `Pdos/Pdo` definitions can be referenced by `Ref` and instantiated
+with `Chn` and `ChnFac`. Negative SYNC0 cycle factors divide the bus period
+by their absolute value. The result must be an exact number of nanoseconds.
+SYNC1 multiplies the SYNC0 period for positive factors and the bus period
+for negative factors. Its period must be a multiple of SYNC0.
+
+The reader allows 2,000,000 elements and 400,000 attributes per document,
+with a 128 MiB file limit. A device with invalid metadata is reported
+separately so its valid siblings remain available. XML syntax, document
+version and resource-limit failures still reject the document.
+
+#### Audit a vendor ESI directory
+
+From the repository root, run the offline audit with an external directory.
+It needs no master, hardware, project or installed driver.
+
+```bash
+cargo run --quiet --release -p stc-runtime --example esi_audit -- ~/esi > esi-results.csv
+```
+
+The audit visits XML files recursively, skips symbolic links and opens each
+file independently. Each device row records its zero-based source ordinal,
+identity, first failing stage or pass, and diagnostic. The test reads the
+offline dictionary, adds the exact revision to a fresh configuration, reloads
+its serialized form, validates at 1 ms without bindings and renders the
+profile. Dictionary, module and diagnostic XML files are marked as companions.
+This tests STC compatibility. It does not certify schema conformance, resolve
+cross-file identity conflicts or verify live communications.
+
+Append `--strict` after the directory for a nonzero exit on file or device
+failures. Both modes fail when no device declarations are audited.
+
+From a project directory, put matching ESI XML files in `esi/`. For live
+discovery on Linux, install the STC adapter once per user. This requires
+`cc`, IgH 1.6 headers and libethercat. The installer records the IgH library
+directory in the adapter. Both the CLI and runtime look in
+`~/.local/lib/stc/` automatically. `STC_ETHERCAT_LIBRARY` is an optional
+override for testing a different adapter.
+
+```bash
+stc ethercat driver install
+stc ethercat driver status
+mkdir -p ethercat profiles
+cfg=ethercat/engineering.json
+stc ethercat topology capture ethercat/topology.json
+stc ethercat config init --topology ethercat/topology.json --esi-dir esi
+stc ethercat config show --config "$cfg"
+```
+
+For offline work, skip the driver and capture steps. Start with an empty
+draft instead of importing a topology. This example uses a DIEWU device.
+Use the matching identifiers from your ESI file.
+
+```bash
+mkdir -p ethercat profiles
+cfg=ethercat/engineering.json
+stc ethercat config init --config "$cfg"
+stc ethercat config add diewu --vendor 0xb95 --product 0x10200 --revision 1 --esi-dir esi --config "$cfg"
+```
+
+Physical slots and bus positions both start at zero. Use `config edit` to rename a module, `replace` to
+change its product, and `move` or `remove` to reorder the bus. These edits
+only change the saved file. See `stc ethercat config --help` for mode,
+PDO and individual channel commands.
+
+#### Physical slots and invisible modules
+
+With the EK11xx, EL9xxx and EL1xxx descriptions in `esi/`, create a separate rail:
+
+```bash
+rail=ethercat/rail.json
+stc ethercat config init --config "$rail"
+stc ethercat config add coupler --vendor 2 --product 0x044c2c52 --revision 0x00120000 --esi-dir esi --config "$rail"
+stc ethercat config add supply --vendor 2 --invisible EL9100 --esi-dir esi --config "$rail"
+stc ethercat config add latch --vendor 2 --product 0x04e63052 --revision 0 --esi-dir esi --config "$rail"
+stc ethercat config show --config "$rail"
+stc ethercat config select 2 LatchPos64 --config "$rail"
+stc ethercat config validate --config "$rail" --esi-dir esi
+```
+
+The EL9100 occupies slot 1. The EL1254 occupies slot 2 and has bus position 1.
+Use slot 2 for configuration edits and position 1 for bus or SDO commands.
+Use `config select 2 default` with the same configuration file to restore
+the default mapping. For EL1254 the default selects latch PDO `0x1a15`.
+
+Only ESI types marked invisible can be added with `--invisible`. Pass
+`--revision` if needed to distinguish descriptions. Use `config move`,
+`config edit` and `config remove` to maintain these modules. They have no
+process data, bus identity checks, SDOs or driver registrations. The
+engineering JSON records them in the optional `invisible` list. Scanning
+the bus alone cannot recover their physical positions.
+
+For a digital I/O slave at position 0, expose up to four bits per direction
+as IN0 through IN3 and OUT0 through OUT3, then generate a profile.
+
+```bash
+stc ethercat config expose 0 bits 4 --config "$cfg"
+stc ethercat config validate --config "$cfg" --esi-dir esi
+stc ethercat config project --config "$cfg" --out profiles/machine.toml
+stc ethercat config validate --config "$cfg" --esi-dir esi --profile profiles/machine.toml
+```
+
+Review the assignments before use. Projection leaves the project's
+`stc.toml` and Structured Text bindings unchanged.
+
+#### Startup SDOs and IgH limits
+
+New imports store the dictionary's object addresses, names, types and access
+rights in the engineering document. For an older draft, run the following
+command with the library containing its accepted revisions. STC checks the
+identity and digest before saving. Builds do not load vendor XML.
+
+```bash
+cfg=ethercat/engineering.json
+stc ethercat config save --config "$cfg" --esi-dir esi
+```
+
+This offline example assumes an AMI8000-0000 revision 0x00120000 at bus
+position 0 and physical slot 0. Use a disposable project. The value is a
+test input and has not been commissioned for a machine.
+
+```bash
+stc ethercat config clone-mode 0 trial --config "$cfg"
+stc ethercat sdo inspect 0 0x8000 20 --config "$cfg"
+stc ethercat sdo save-startup 0 0x8000 20 100 --width 16 --config "$cfg"
+stc ethercat config validate --config "$cfg"
+stc ethercat config project --config "$cfg" --out profiles/machine.toml
+stc ethercat config validate --config "$cfg" --profile profiles/machine.toml
+```
+
+`save-startup` appends a write to the selected mode. It checks the object
+even with an explicit `--type`. The wire width is mandatory. A BOOL occupies
+one wire byte. Integer bounds apply before encoding. The selected startup
+plan must match the machine profile and have imported metadata to build.
+
+The action and verification policy are separate. A `write` downloads a
+value. A `verify` action only reads and compares. The policy `none` skips
+read-back for writes, `best-effort` reports an unavailable read as unverified,
+and `required` fails closed. A mismatch always fails. A verification-only
+operation cannot use `none`.
+
+IgH 1.6.13 queues startup downloads in PREOP with a fixed 1,000 ms response
+timeout. This is a response timeout, not a total startup deadline. Its queue
+cannot order uploads after downloads. SAFEOP, custom timeouts and required
+ordered read-back produce `STC-W-IO-ETH-012` during offline engineering and
+block an IgH build. Best-effort verification remains unverified on this
+backend. A commissioning read before activation cannot verify a queued write.
+Inspect `slave<N>.startup` and, on failure, `slave<N>.startup_error`.
 
 ### 5.1 Rename
 

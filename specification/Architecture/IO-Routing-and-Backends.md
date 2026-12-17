@@ -206,7 +206,12 @@ rejected.
 rejected for EtherCAT.
 - **Slice width.** The effective width is the profile's `width` when present and the declared
 channel width otherwise; a `width` that narrows a channel to a different slice than `stc.toml`
-declares is rejected. EtherCAT slices are 1, 8, 16 or 32 bits wide.
+declares is rejected. EtherCAT slices are 1, 8, 16, 32 or 64 bits wide (D-292).
+Each slice addresses the domain buffer directly, so an entry can exceed one
+scalar. Multi-bit offsets are byte-aligned relative to the entry. Default
+exposure takes the largest fitting scalar first and covers trailing bits
+individually. IgH requires the original entry length to fit in 8 bits even
+when the application uses only one slice.
 - **Entry fit and alignment.** The slice must lie inside its entry and a slice wider than one bit
 must start on a byte boundary.
 - **Overlap.** Two channels mapped into the same entry must not share a bit range.
@@ -972,6 +977,13 @@ not process-image values.
   registers; safety must come from a separate system and machine design.
 
 ### 6.1 WL-7 amendment — degraded per-device startup and mismatch policy
+
+The startup action determines transfer direction. Verification-only entries
+can issue an upload and comparison only. Verification policy controls how
+unavailable read-back is handled. D-290 and D-291 describe the persisted
+metadata and the IgH 1.6.13 queue restrictions. Preflight each device's
+complete plan before its first write. Stop at the first transfer error or
+comparison mismatch. Do not promise rollback of already queued writes.
 
 Accepted 2026-11-21; implementation pending (D-277/D-278). For the EtherCAT backend this subsection
 supersedes the `Opening`/`WaitingForOp` split, the run-fatal startup sentence, and the global-stale

@@ -444,6 +444,7 @@ mod tests {
 
         let selection = PdoSelection {
             pdos: vec![SelectedPdo {
+                virtual_pdo: false,
                 direction: super::super::esi::model::PdoDirection::Rx,
                 index: 0x1600,
                 sm: 2,

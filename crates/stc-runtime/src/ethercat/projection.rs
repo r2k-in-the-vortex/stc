@@ -49,7 +49,7 @@ pub struct ProjectedEntry {
     /// Object subindex.
     pub subindex: u8,
     /// Entry width in bits.
-    pub bits: u8,
+    pub bits: u16,
 }
 
 /// One exposed channel of the projected device.
@@ -155,6 +155,12 @@ impl ProfileProjection {
 
 fn project_device(device: &DeviceModeSet) -> Result<ProjectedDevice, EngineeringDiagnostic> {
     let mode = device.selected_mode()?;
+    super::config::validate_startup(&mode.startup, device.position, &device.name)?;
+    if let Some(objects) = device.esi.as_ref().and_then(|e| e.objects.as_deref()) {
+        for op in &mode.startup {
+            op.check_object(objects, &device.name, device.position)?;
+        }
+    }
     let mut groups: BTreeMap<(u8, PdoDirection), Vec<ProjectedPdo>> = BTreeMap::new();
     for pdo in &mode.pdos.pdos {
         groups

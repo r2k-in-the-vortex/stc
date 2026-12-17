@@ -399,6 +399,19 @@ pub enum SdoType {
 }
 
 impl SdoType {
+    /// Startup scalar family. The wire width remains explicit.
+    pub fn startup_name(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 => "signed",
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 => "unsigned",
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+            Self::String => "string",
+            Self::Octets => "bytes",
+        }
+    }
+
     /// Maps an ESI/CoE data-type name.
     ///
     /// Returns `None` for record types (such as `IDENTITY`) and for names the

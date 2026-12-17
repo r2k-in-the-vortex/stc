@@ -112,6 +112,60 @@ fn text(output: &Output) -> String {
 }
 
 #[test]
+fn bit_exposure_continues_across_wide_scalar_boundaries() {
+    let directory = workdir("wide-bits");
+    let wide = CONFIG.replacen(r#""bit_len": 16"#, r#""bit_len": 128"#, 1);
+    let path = write(&directory, "config.json", &wide);
+    let output = run(&[
+        "ethercat",
+        "config",
+        "expose",
+        "0",
+        "bits",
+        "--config",
+        path.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+    let saved = std::fs::read_to_string(path).unwrap();
+    assert!(saved.contains("OUT127"));
+    assert!(
+        saved
+            .split_whitespace()
+            .collect::<String>()
+            .contains(r#""bit":127"#)
+    );
+}
+
+#[test]
+fn wide_entries_warn_without_invalidating_offline_configuration() {
+    let directory = workdir("wide");
+    let wide = CONFIG.replacen(r#""bit_len": 16"#, r#""bit_len": 512"#, 1);
+    let path = write(&directory, "config.json", &wide);
+    let path = path.to_str().unwrap();
+    for action in ["show", "validate", "project"] {
+        let out = run(&["ethercat", "config", action, "--config", path]);
+        assert!(out.status.success(), "{}", text(&out));
+        let warning = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(warning.matches("STC-W-IO-ETH-011").count(), 1, "{warning}");
+        assert!(warning.contains("512 bits") && warning.contains("255 bits"));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("warning["));
+    }
+    let out = run(&[
+        "ethercat",
+        "config",
+        "validate",
+        "--config",
+        path,
+        "--message-format",
+        "json",
+    ]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(out.stderr.is_empty());
+    let json = String::from_utf8(out.stdout).unwrap();
+    assert!(json.contains("\"warnings\"") && json.contains("STC-W-IO-ETH-011"));
+}
+
+#[test]
 fn config_show_reports_the_selected_mode_and_stored_alternates() {
     let directory = workdir("show");
     let config = write(&directory, "config.json", CONFIG);
@@ -307,7 +361,11 @@ fn an_unreadable_or_malformed_config_is_a_structured_error() {
 
 #[test]
 fn live_pdo_read_back_fails_closed_without_the_abi_2_capability() {
-    let output = run(&["ethercat", "slave", "pdos", "0"]);
+    let output = stc()
+        .env("STC_ETHERCAT_LIBRARY", "/dev/null/missing.so")
+        .args(["ethercat", "slave", "pdos", "0"])
+        .output()
+        .unwrap();
     assert!(!output.status.success());
     let printed = text(&output);
     assert!(printed.contains("STC-E-IO-ETH-043"), "{printed}");

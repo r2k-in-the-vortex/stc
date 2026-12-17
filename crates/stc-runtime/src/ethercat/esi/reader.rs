@@ -25,7 +25,7 @@ pub const DEFAULT_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum accepted element nesting depth.
 pub const DEFAULT_MAX_DEPTH: usize = 64;
 /// Maximum accepted element count per document.
-pub const DEFAULT_MAX_ELEMENTS: usize = 200_000;
+pub const DEFAULT_MAX_ELEMENTS: usize = 2_000_000;
 /// Maximum accepted attribute count per document.
 pub const DEFAULT_MAX_ATTRIBUTES: usize = 400_000;
 /// Maximum accepted text length between two tags.
@@ -141,6 +141,20 @@ pub fn parse_file_with(
     source: &Path,
     limits: &Limits,
 ) -> Result<EsiDocument, EngineeringDiagnostic> {
+    strict(parse_catalog_file(source, limits)?)
+}
+fn strict(doc: EsiDocument) -> Result<EsiDocument, EngineeringDiagnostic> {
+    if doc.devices.is_empty()
+        && let Some((_, error)) = doc.rejected.first()
+    {
+        return Err(error.clone());
+    }
+    Ok(doc)
+}
+pub(super) fn parse_catalog_file(
+    source: &Path,
+    limits: &Limits,
+) -> Result<EsiDocument, EngineeringDiagnostic> {
     let metadata = std::fs::metadata(source).map_err(|error| unreadable(source, error))?;
     if !metadata.is_file() {
         return Err(unreadable(source, "not a regular file"));
@@ -153,7 +167,7 @@ pub fn parse_file_with(
         ));
     }
     let bytes = std::fs::read(source).map_err(|error| unreadable(source, error))?;
-    parse_bytes_with(source, &bytes, limits)
+    read_document(source, &bytes, limits)
 }
 
 /// Parses ESI bytes with the documented default limits.
@@ -171,6 +185,13 @@ pub fn parse_bytes(source: &Path, bytes: &[u8]) -> Result<EsiDocument, Engineeri
 ///
 /// Returns an `STC-E-ESI-*` diagnostic as [`parse_file`] does.
 pub fn parse_bytes_with(
+    source: &Path,
+    bytes: &[u8],
+    limits: &Limits,
+) -> Result<EsiDocument, EngineeringDiagnostic> {
+    strict(read_document(source, bytes, limits)?)
+}
+fn read_document(
     source: &Path,
     bytes: &[u8],
     limits: &Limits,
@@ -267,6 +288,8 @@ fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> 
 
 #[derive(Default)]
 struct DeviceBuilder {
+    invisible: bool,
+    mappings: Vec<super::model::SmMapping>,
     product_code: Option<u32>,
     revision: Option<u32>,
     type_name: String,
@@ -291,14 +314,27 @@ struct Parser<'a> {
     vendor_id: Option<u32>,
     vendor_name: Option<String>,
     devices: Vec<DeviceBuilder>,
+    rejected: Vec<(usize, EngineeringDiagnostic)>,
+    skipping: bool,
+    templates: std::collections::BTreeMap<String, std::sync::Arc<str>>,
+    replayed: usize,
     device: Option<DeviceBuilder>,
     pdo: Option<Pdo>,
     entry: Option<PdoEntry>,
+    mapping_sm: Option<u8>,
+    entry_index_seen: bool,
+    entry_length_seen: bool,
     op_mode: Option<DcOpMode>,
     co_attributes: Option<MailboxCapabilities>,
     object: Option<ObjectEntry>,
     subitem: Option<ObjectEntry>,
     subitems: Vec<ObjectEntry>,
+    record_types: std::collections::BTreeMap<String, Vec<ObjectEntry>>,
+    record_name: String,
+    record_fields: Vec<ObjectEntry>,
+    field: ObjectEntry,
+    field_index: Option<u8>,
+    expanded_bytes: usize,
     saw_root: bool,
 }
 
@@ -315,19 +351,188 @@ impl<'a> Parser<'a> {
             vendor_id: None,
             vendor_name: None,
             devices: Vec::new(),
+            rejected: Vec::new(),
+            skipping: false,
+            templates: Default::default(),
+            replayed: 0,
             device: None,
             pdo: None,
             entry: None,
+            mapping_sm: None,
+            entry_index_seen: false,
+            entry_length_seen: false,
             op_mode: None,
             co_attributes: None,
             object: None,
             subitem: None,
             subitems: Vec::new(),
+            record_types: Default::default(),
+            record_name: String::new(),
+            record_fields: Vec::new(),
+            field: ObjectEntry {
+                index: 0,
+                subindex: 0,
+                name: None,
+                data_type: None,
+                access: None,
+            },
+            field_index: None,
+            expanded_bytes: 0,
             saw_root: false,
         }
     }
 
+    // References are local to Descriptions/Pdos and may precede the definitions.
+    // Keep only the inner XML. Replaying it uses the ordinary entry validation
+    // and consumes the same document-wide resource budgets.
+    fn collect_templates(&mut self, text: &str) -> Result<(), EngineeringDiagnostic> {
+        let mut reader = Reader::from_str(text);
+        let mut path = Vec::<String>::new();
+        let mut current = None;
+        loop {
+            let offset = reader.buffer_position() as usize;
+            match reader.read_event().map_err(|e| malformed(self.source, e))? {
+                Event::Start(e) => {
+                    path.push(e.name().as_ref().to_owned());
+                    if path.len() > self.limits.max_depth {
+                        return Err(limit_exceeded(
+                            self.source,
+                            "template depth",
+                            self.limits.max_depth,
+                        ));
+                    }
+                    if path == ["EtherCATInfo", "Descriptions", "Pdos", "Pdo"] {
+                        for a in e.attributes() {
+                            let a = a.map_err(|e| malformed(self.source, e))?;
+                            if a.key.as_ref() == "RefName" {
+                                let key = a
+                                    .normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                                    .map_err(|e| malformed(self.source, e))?
+                                    .into_owned();
+                                current = Some((key, reader.buffer_position() as usize));
+                            }
+                        }
+                    }
+                }
+                Event::End(_) => {
+                    if path.len() == 4
+                        && let Some((key, start)) = current.take()
+                    {
+                        if self
+                            .templates
+                            .insert(key, text[start..offset].into())
+                            .is_some()
+                        {
+                            return Err(malformed(self.source, "duplicate PDO RefName"));
+                        }
+                    }
+                    path.pop();
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_template(
+        &mut self,
+        reference: &str,
+        channel: u32,
+    ) -> Result<(), EngineeringDiagnostic> {
+        let body = self
+            .templates
+            .get(reference)
+            .cloned()
+            .ok_or_else(|| malformed(self.source, format!("unknown PDO Ref {reference}")))?;
+        self.replayed = self.replayed.saturating_add(body.len());
+        if self.replayed > self.limits.max_bytes {
+            return Err(limit_exceeded(
+                self.source,
+                "PDO expansion",
+                self.limits.max_bytes,
+            ));
+        }
+        let depth = self.path.len();
+        let result = self.replay(&body, channel);
+        self.path.truncate(depth);
+        self.text.clear();
+        result
+    }
+
+    fn replay(&mut self, body: &str, channel: u32) -> Result<(), EngineeringDiagnostic> {
+        let mut reader = Reader::from_str(body);
+        let mut offset = None;
+        loop {
+            let event = reader.read_event().map_err(|e| malformed(self.source, e))?;
+            let empty = matches!(event, Event::Empty(_));
+            match event {
+                Event::Start(e) | Event::Empty(e) => {
+                    if !matches!(
+                        e.name().as_ref(),
+                        "Index"
+                            | "SubIndex"
+                            | "Exclude"
+                            | "ExcludedSm"
+                            | "Entry"
+                            | "Name"
+                            | "BitLen"
+                            | "DataType"
+                    ) {
+                        return Err(malformed(self.source, "unsupported PDO template child"));
+                    }
+                    for attr in e.attributes() {
+                        let attr = attr.map_err(|e| malformed(self.source, e))?;
+                        if attr.key.as_ref() == "ChnFac" {
+                            let raw = attr
+                                .normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                                .map_err(|e| malformed(self.source, e))?;
+                            offset = Some(
+                                parse_number(&raw)
+                                    .and_then(|v| v.checked_mul(channel))
+                                    .ok_or_else(|| malformed(self.source, "invalid ChnFac"))?,
+                            );
+                        }
+                    }
+                    self.start(&e)?;
+                    if empty {
+                        self.end()?;
+                        offset = None;
+                    }
+                }
+                Event::Text(v) => self.push_text(v.as_ref())?,
+                Event::CData(v) => self.push_text(v.as_ref())?,
+                Event::GeneralRef(v) => self.push_reference(&v)?,
+                Event::End(e) => {
+                    if let Some(delta) = offset.take() {
+                        if e.name().as_ref() == "Name" {
+                            if let Some((prefix, n)) = self.text.trim().rsplit_once('#')
+                                && let Some(value) =
+                                    parse_number(n).and_then(|v| v.checked_add(delta))
+                            {
+                                self.text = format!("{prefix}#{value}");
+                            }
+                        } else {
+                            self.text = parse_number(self.text.trim())
+                                .and_then(|v| v.checked_add(delta))
+                                .ok_or_else(|| {
+                                    malformed(self.source, "invalid PDO channel offset")
+                                })?
+                                .to_string();
+                        }
+                    }
+                    self.end()?;
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
     fn run(mut self, text: &str) -> Result<EsiDocument, EngineeringDiagnostic> {
+        if text.contains("<Pdos") {
+            self.collect_templates(text)?;
+        }
         let mut reader = Reader::from_str(text);
         loop {
             match reader.read_event() {
@@ -393,7 +598,16 @@ impl<'a> Parser<'a> {
         }
         self.text.clear();
         let attributes = self.attributes(element)?;
-
+        if self.skipping {
+            return Ok(());
+        }
+        let result = self.start_value(attributes);
+        self.recover(result)
+    }
+    fn start_value(
+        &mut self,
+        attributes: Vec<(String, String)>,
+    ) -> Result<(), EngineeringDiagnostic> {
         if self.at(&["EtherCATInfo"]) {
             let version = take(&attributes, "Version");
             match version.as_deref() {
@@ -409,7 +623,56 @@ impl<'a> Parser<'a> {
                 }
             }
         } else if self.at(&["EtherCATInfo", "Descriptions", "Devices", "Device"]) {
-            self.device = Some(DeviceBuilder::default());
+            let invisible = self
+                .optional_flag(&attributes, "Invisible")?
+                .unwrap_or(false);
+            self.device = Some(DeviceBuilder {
+                invisible,
+                ..Default::default()
+            });
+        } else if self.at(&[
+            "EtherCATInfo",
+            "Descriptions",
+            "Devices",
+            "Device",
+            "Info",
+            "VendorSpecific",
+            "TwinCAT",
+            "AlternativeSmMapping",
+        ]) {
+            let default = match take(&attributes, "Default").as_deref() {
+                None | Some("") => false,
+                Some(v) => parse_flag(v).ok_or_else(|| {
+                    malformed(self.source, "invalid AlternativeSmMapping Default")
+                })?,
+            };
+            self.device_mut().mappings.push(super::model::SmMapping {
+                name: String::new(),
+                default,
+                managers: vec![],
+            });
+        } else if self.at(&[
+            "EtherCATInfo",
+            "Descriptions",
+            "Devices",
+            "Device",
+            "Info",
+            "VendorSpecific",
+            "TwinCAT",
+            "AlternativeSmMapping",
+            "Sm",
+        ]) {
+            self.mapping_sm = self
+                .optional_number(&attributes, "No")?
+                .map(|n| {
+                    u8::try_from(n).map_err(|_| malformed(self.source, "invalid alternative Sm No"))
+                })
+                .transpose()?;
+            if let Some(no) = self.mapping_sm
+                && let Some(mapping) = self.device_mut().mappings.last_mut()
+            {
+                mapping.managers.push((no, vec![]));
+            }
         } else if self.at(&["EtherCATInfo", "Descriptions", "Devices", "Device", "Type"]) {
             self.note_unknown_attributes(&attributes, &["ProductCode", "RevisionNo"]);
             self.device_mut().product_code = self.required_number(&attributes, "ProductCode")?;
@@ -441,7 +704,16 @@ impl<'a> Parser<'a> {
         {
             self.note_unknown_attributes(
                 &attributes,
-                &["Sm", "Fixed", "Mandatory", "Exclude", "ExcludedSm"],
+                &[
+                    "Virtual",
+                    "Sm",
+                    "Fixed",
+                    "Mandatory",
+                    "Exclude",
+                    "ExcludedSm",
+                    "Ref",
+                    "Chn",
+                ],
             );
             let direction =
                 if self.at(&["EtherCATInfo", "Descriptions", "Devices", "Device", "RxPdo"]) {
@@ -450,11 +722,16 @@ impl<'a> Parser<'a> {
                     PdoDirection::Tx
                 };
             let mut pdo = Pdo {
+                virtual_pdo: self.optional_flag(&attributes, "Virtual")?.unwrap_or(false),
                 direction,
                 index: 0,
                 sm: self
                     .optional_number(&attributes, "Sm")?
-                    .and_then(|value| u8::try_from(value).ok()),
+                    .map(|value| {
+                        u8::try_from(value)
+                            .map_err(|_| malformed(self.source, "PDO sync manager out of range"))
+                    })
+                    .transpose()?,
                 fixed: self.optional_flag(&attributes, "Fixed")?.unwrap_or(false),
                 mandatory: self
                     .optional_flag(&attributes, "Mandatory")?
@@ -481,6 +758,10 @@ impl<'a> Parser<'a> {
                 })?);
             }
             self.pdo = Some(pdo);
+            if let Some(reference) = take(&attributes, "Ref") {
+                let channel = self.optional_number(&attributes, "Chn")?.unwrap_or(0);
+                self.apply_template(&reference, channel)?;
+            }
         } else if self.at(&[
             "EtherCATInfo",
             "Descriptions",
@@ -497,6 +778,8 @@ impl<'a> Parser<'a> {
             "Entry",
         ]) {
             self.note_unknown_attributes(&attributes, &[]);
+            self.entry_index_seen = false;
+            self.entry_length_seen = false;
             self.entry = Some(PdoEntry {
                 index: 0,
                 subindex: 0,
@@ -524,6 +807,7 @@ impl<'a> Parser<'a> {
                 assign_activate: 0,
                 sync0_cycle: 0,
                 sync0_factor: None,
+                sync1_factor: None,
                 sync0_shift: 0,
                 sync1_cycle: None,
                 sync1_shift: None,
@@ -536,13 +820,27 @@ impl<'a> Parser<'a> {
             "Dc",
             "OpMode",
             "CycleTimeSync0",
-        ]) && name == "CycleTimeSync0"
-        {
+        ]) || self.at(&[
+            "EtherCATInfo",
+            "Descriptions",
+            "Devices",
+            "Device",
+            "Dc",
+            "OpMode",
+            "CycleTimeSync1",
+        ]) {
             self.note_unknown_attributes(&attributes, &["Factor"]);
-            if let Some(factor) = self.optional_number(&attributes, "Factor")?
+            if let Some(raw) = take(&attributes, "Factor")
                 && let Some(mode) = self.op_mode.as_mut()
             {
-                mode.sync0_factor = Some(factor);
+                let factor = parse_signed(&raw).ok_or_else(|| {
+                    malformed(self.source, format!("invalid DC cycle factor {raw}"))
+                })?;
+                if self.path.last().is_some_and(|s| s == "CycleTimeSync1") {
+                    mode.sync1_factor = Some(factor);
+                } else {
+                    mode.sync0_factor = Some(factor);
+                }
             }
         } else if self.at(&[
             "EtherCATInfo",
@@ -608,6 +906,90 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    // ESI records declare their members on the named type. Ignore anonymous
+    // layout gaps and never infer an address from a member's ordinal.
+    fn record_element(&mut self, name: &str, text: &str) -> Result<(), EngineeringDiagnostic> {
+        let tail = &self.path[6..];
+        let path = tail.iter().map(String::as_str).collect::<Vec<_>>();
+        match (path.as_slice(), name) {
+            (["DataTypes", "DataType"], "Name") => self.record_name = text.to_owned(),
+            (["DataTypes", "DataType", "SubItem"], "SubIdx" | "SubIndex") => {
+                self.field_index = Some(
+                    u8::try_from(self.required_number_text(text, "record subindex")?)
+                        .map_err(|_| malformed(self.source, "record subindex out of range"))?,
+                );
+            }
+            (["DataTypes", "DataType", "SubItem"], "Name") => {
+                self.field.name = Some(text.to_owned())
+            }
+            (["DataTypes", "DataType", "SubItem"], "Type") => {
+                self.field.data_type = Some(text.to_owned())
+            }
+            (["DataTypes", "DataType", "SubItem", "Flags"], "Access") => {
+                self.field.access = Some(text.to_owned())
+            }
+            (["DataTypes", "DataType"], "SubItem") => {
+                if let Some(idx) = self.field_index.take() {
+                    self.field.subindex = idx;
+                    self.record_fields.push(self.field.clone());
+                }
+                self.field.name = None;
+                self.field.access = None;
+                self.field.data_type = None;
+            }
+            (["DataTypes"], "DataType") => {
+                let key = std::mem::take(&mut self.record_name);
+                let fields = std::mem::take(&mut self.record_fields);
+                if !key.is_empty() && !fields.is_empty() {
+                    self.record_types.insert(key, fields);
+                }
+            }
+            (["Objects", "Object", "Flags"], "Access") => {
+                if let Some(o) = self.object.as_mut() {
+                    o.access = Some(text.to_owned());
+                }
+            }
+            (["Objects", "Object", "SubItem", "Flags"], "Access") => {
+                if let Some(o) = self.subitem.as_mut() {
+                    o.access = Some(text.to_owned());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn recover(
+        &mut self,
+        result: Result<(), EngineeringDiagnostic>,
+    ) -> Result<(), EngineeringDiagnostic> {
+        let Err(error) = result else { return Ok(()) };
+        if error.code != codes::ESI_MALFORMED {
+            return Err(error);
+        }
+        let Some(device) = self.device.take() else {
+            return Err(error);
+        };
+        let ordinal = self.devices.len() + self.rejected.len();
+        let label = format!("{} (declaration {ordinal})", device.type_name);
+        self.rejected.push((ordinal, error.with_device(label)));
+        self.skipping = self.path.len() >= 4;
+        self.pdo = None;
+        self.entry = None;
+        self.op_mode = None;
+        self.co_attributes = None;
+        self.object = None;
+        self.subitem = None;
+        self.subitems.clear();
+        self.record_types.clear();
+        self.record_fields.clear();
+        self.record_name.clear();
+        self.field_index = None;
+        self.field.name = None;
+        self.field.access = None;
+        self.field.data_type = None;
+        Ok(())
+    }
     fn end(&mut self) -> Result<(), EngineeringDiagnostic> {
         let name = self
             .path
@@ -615,6 +997,84 @@ impl<'a> Parser<'a> {
             .ok_or_else(|| malformed(self.source, "unexpected closing tag"))?;
         let text = self.text.trim().to_owned();
         self.text.clear();
+        if self.skipping {
+            self.skipping = self.path.len() >= 4;
+            return Ok(());
+        }
+        let result = self.end_value(name, text);
+        self.recover(result)
+    }
+    fn end_value(&mut self, name: String, text: String) -> Result<(), EngineeringDiagnostic> {
+        if self.at(&[
+            "EtherCATInfo",
+            "Descriptions",
+            "Devices",
+            "Device",
+            "Info",
+            "VendorSpecific",
+            "TwinCAT",
+            "AlternativeSmMapping",
+        ]) && name == "Name"
+        {
+            if let Some(mapping) = self.device_mut().mappings.last_mut()
+                && mapping.name.is_empty()
+            {
+                mapping.name = text;
+            }
+            return Ok(());
+        }
+        if self.at(&[
+            "EtherCATInfo",
+            "Descriptions",
+            "Devices",
+            "Device",
+            "Info",
+            "VendorSpecific",
+            "TwinCAT",
+            "AlternativeSmMapping",
+            "Sm",
+        ]) && name == "Pdo"
+        {
+            if text.is_empty() {
+                return Ok(());
+            }
+            if self.mapping_sm.is_none() {
+                return Err(malformed(self.source, "alternative PDO without Sm No"));
+            }
+            let index = self.required_u16_text(&text, "mapping PDO")?;
+            if let Some((_, pdos)) = self
+                .device_mut()
+                .mappings
+                .last_mut()
+                .and_then(|m| m.managers.last_mut())
+            {
+                pdos.push(index);
+            }
+            return Ok(());
+        }
+        if self.path.len() >= 6
+            && self.path[..6].iter().map(String::as_str).eq([
+                "EtherCATInfo",
+                "Descriptions",
+                "Devices",
+                "Device",
+                "Profile",
+                "Dictionary",
+            ])
+        {
+            self.record_element(&name, &text)?;
+        }
+        if name == "Dictionary"
+            && self.at(&[
+                "EtherCATInfo",
+                "Descriptions",
+                "Devices",
+                "Device",
+                "Profile",
+            ])
+        {
+            self.record_types.clear();
+        }
 
         if self.at(&["EtherCATInfo", "Vendor"]) && name == "Id" {
             self.vendor_id = Some(parse_number(&text).ok_or_else(|| {
@@ -623,6 +1083,14 @@ impl<'a> Parser<'a> {
         } else if self.at(&["EtherCATInfo", "Vendor"]) && name == "Name" {
             self.vendor_name = Some(text);
         } else if self.at(&["EtherCATInfo", "Descriptions", "Devices"]) && name == "Device" {
+            if let Some(dev) = &self.device {
+                if !dev.invisible && dev.product_code.is_none() {
+                    return Err(malformed(self.source, "missing <Type ProductCode>"));
+                }
+                if !dev.invisible && dev.revision.is_none() {
+                    return Err(malformed(self.source, "missing <Type RevisionNo>"));
+                }
+            }
             let device = self
                 .device
                 .take()
@@ -692,11 +1160,16 @@ impl<'a> Parser<'a> {
                 .entry
                 .take()
                 .ok_or_else(|| malformed(self.source, "entry without a start tag"))?;
-            if entry.bit_len == 0 {
+            if entry.bit_len == 0
+                && (!self.entry_index_seen
+                    || !self.entry_length_seen
+                    || entry.index != 0
+                    || entry.subindex != 0)
+            {
                 return Err(malformed(
                     self.source,
                     format!(
-                        "PDO entry `0x{:04x}:{}` has no `<BitLen>`",
+                        "PDO entry `0x{:04x}:{}` has zero or missing `<BitLen>`",
                         entry.index, entry.subindex
                     ),
                 ));
@@ -737,7 +1210,7 @@ impl<'a> Parser<'a> {
             };
             let bit_len = if name == "BitLen" {
                 Some(
-                    u8::try_from(self.required_number_text(&text, "bit length")?)
+                    u16::try_from(self.required_number_text(&text, "bit length")?)
                         .map_err(|_| malformed(self.source, "entry bit length out of range"))?,
                 )
             } else {
@@ -748,12 +1221,14 @@ impl<'a> Parser<'a> {
                 .as_mut()
                 .ok_or_else(|| malformed(self.source, "entry field outside an entry"))?;
             if let Some(value) = index {
+                self.entry_index_seen = true;
                 entry.index = value;
             }
             if let Some(value) = subindex {
                 entry.subindex = value;
             }
             if let Some(value) = bit_len {
+                self.entry_length_seen = true;
                 entry.bit_len = value;
             }
             if name == "Name" {
@@ -889,7 +1364,34 @@ impl<'a> Parser<'a> {
             // subindex would be addressed as object 0x0000 (WL-7 phase 4).
             let object_index = self.object.as_ref().map_or(0, |object| object.index);
             if let Some(object) = self.object.take() {
-                self.device_mut().dictionary.push(object);
+                if let Some(fields) = object
+                    .data_type
+                    .as_ref()
+                    .and_then(|key| self.record_types.get(key))
+                {
+                    for field in fields {
+                        // A reused type can amplify small XML into a large dictionary.
+                        let size = std::mem::size_of::<ObjectEntry>()
+                            + [&field.name, &field.data_type, &field.access]
+                                .into_iter()
+                                .flatten()
+                                .map(String::len)
+                                .sum::<usize>();
+                        self.expanded_bytes = self.expanded_bytes.saturating_add(size);
+                        if self.expanded_bytes > self.limits.max_bytes {
+                            return Err(malformed(
+                                self.source,
+                                "expanded dictionary exceeds byte limit",
+                            ));
+                        }
+                        if !self.subitems.iter().any(|s| s.subindex == field.subindex) {
+                            self.subitems.push(field.clone());
+                        }
+                    }
+                }
+                if !self.subitems.iter().any(|s| s.subindex == 0) {
+                    self.device_mut().dictionary.push(object);
+                }
             }
             for mut subitem in std::mem::take(&mut self.subitems) {
                 subitem.index = object_index;
@@ -1012,7 +1514,8 @@ impl<'a> Parser<'a> {
                 self.object.as_mut()
             };
             if let Some(object) = target {
-                object.access = Some(text);
+                // Compatibility with older STC fixtures. Flags/Access wins.
+                object.access.get_or_insert(text);
             }
         }
         Ok(())
@@ -1057,7 +1560,11 @@ impl<'a> Parser<'a> {
             .vendor_name
             .ok_or_else(|| malformed(self.source, "missing `<Vendor><Name>`"))?;
         let mut devices = Vec::with_capacity(self.devices.len());
-        for (index, builder) in self.devices.into_iter().enumerate() {
+        for (index, mut builder) in self.devices.into_iter().enumerate() {
+            if builder.invisible {
+                builder.product_code.get_or_insert(0);
+                builder.revision.get_or_insert(0);
+            }
             let product_code = builder.product_code.ok_or_else(|| {
                 malformed(
                     self.source,
@@ -1076,6 +1583,8 @@ impl<'a> Parser<'a> {
                 builder.name
             };
             let mut device = DeviceDescription {
+                invisible: builder.invisible,
+                mappings: builder.mappings,
                 vendor_id,
                 product_code,
                 revision,
@@ -1101,6 +1610,7 @@ impl<'a> Parser<'a> {
             },
             devices,
             unsupported: self.unsupported,
+            rejected: self.rejected,
         })
     }
 
@@ -1301,6 +1811,68 @@ mod tests {
         parse_bytes(Path::new("test.esi.xml"), text.as_bytes())
     }
 
+    #[test]
+    fn flags_and_named_record_members_resolve_by_subindex() {
+        let xml=MINIMAL.replace("<Objects>",r##"<DataTypes><DataType><Name>DT8000</Name>
+          <SubItem><SubIdx>0</SubIdx><Name>Count</Name><Type>USINT</Type><Flags><Access>ro</Access></Flags></SubItem>
+          <SubItem><BitSize>8</BitSize></SubItem>
+          <SubItem><SubIdx>#x11</SubIdx><Name>Gain</Name><Type>UINT</Type><Flags><Access>rw</Access></Flags></SubItem>
+          </DataType></DataTypes><Objects>
+          <Object><Index>#x8000</Index><Type>DT8000</Type></Object>
+          <Object><Index>#x8010</Index><Type>DT8000</Type></Object>
+          <Object><Index>#x1000</Index><Flags><Access>ro</Access></Flags><Info><Access>rw</Access></Info></Object>"##);
+        let doc = parse(&xml).expect("structured dictionary");
+        let dict = &doc.devices[0].dictionary;
+        assert_eq!(dict.len(), 7);
+        for index in [0x8000, 0x8010] {
+            let field = |sub| {
+                dict.iter()
+                    .find(|o| o.index == index && o.subindex == sub)
+                    .unwrap()
+            };
+            assert_eq!(field(0).data_type.as_deref(), Some("USINT"));
+            assert_eq!(field(17).name.as_deref(), Some("Gain"));
+            assert_eq!(field(17).access.as_deref(), Some("rw"));
+        }
+        assert_eq!(dict[4].access.as_deref(), Some("ro"));
+        assert_eq!(dict[6].access.as_deref(), Some("ro"));
+    }
+
+    #[test]
+    fn device_rejection_preserves_siblings_and_reports_ordinal() {
+        let xml=MINIMAL.replace("<Devices>",r#"<Devices><Device><Type>Missing</Type></Device><Device><Type ProductCode="3" RevisionNo="4">Bad</Type><RxPdo><Entry><BitLen>512</BitLen></Entry></RxPdo></Device>"#);
+        let doc = parse(&xml).expect("usable sibling");
+        assert_eq!(doc.devices.len(), 1);
+        assert_eq!(doc.rejected.len(), 2);
+        assert_eq!(doc.rejected[1].0, 1);
+        assert!(doc.device(0).is_none());
+        assert!(doc.device(1).is_none());
+        assert_eq!(doc.device(2), doc.devices.first());
+        assert!(doc.devices[0].rx_pdos.is_empty());
+        assert!(parse(&xml.replace("</Entry>", "</Wrong>")).is_err());
+    }
+    #[test]
+    fn forward_reference_applies_channel_offsets() {
+        let xml=MINIMAL.replace("</Device>",r#"<RxPdo Ref="Bits" Chn="2" Fixed="1" Sm="2"/></Device>"#)
+.replace("</Devices>",r##"</Devices><Pdos><Pdo RefName="Bits"><Index ChnFac="1">#x1600</Index><Entry><Index>#x7000</Index><SubIndex ChnFac="2">1</SubIndex><BitLen>1</BitLen></Entry></Pdo></Pdos>"##)
+.replace("Factor=\"1\"","Factor=\"-2\"");
+        let doc = parse(&xml).expect("reference");
+        let dev = &doc.devices[0];
+        let p = &dev.rx_pdos[0];
+        assert!(p.fixed);
+        assert_eq!(p.index, 0x1602);
+        assert_eq!(p.entries[0].subindex, 5);
+        assert_eq!(dev.dc.as_ref().unwrap().op_modes[0].sync0_factor, Some(-2));
+        assert!(parse(&xml.replace("RefName=\"Bits\"", "RefName=\"Other\"")).is_err());
+    }
+    #[test]
+    fn signed_sync1_is_distinct_from_sync0() {
+        let xml = MINIMAL.replace("<CycleTimeSync1>2000000", "<CycleTimeSync1 Factor=\"-3\">0");
+        let d = parse(&xml).expect("sync1");
+        let op = &d.devices[0].dc.as_ref().unwrap().op_modes[0];
+        assert_eq!(op.sync1_factor, Some(-3));
+        assert_eq!(op.sync0_factor, Some(1));
+    }
     #[test]
     fn reads_the_supported_subset() {
         let document = parse(MINIMAL).expect("valid");
