@@ -631,6 +631,10 @@ jobs:
         env:
           STC_CLANG: /usr/bin/clang
         run: python3 tools/ci/check_semantics_placeholder.py
+      - name: Check generated Lean, scaler proofs and compiled witnesses
+        env:
+          STC_CLANG: /usr/bin/clang
+        run: python3 tools/ci/check_lean_emission.py
       - name: Run the reference-interpreter reader, case, result, and CLI tests
         working-directory: lean
         shell: bash
