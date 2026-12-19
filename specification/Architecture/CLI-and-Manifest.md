@@ -139,6 +139,29 @@ JSON `bindings` lists all peers. An empty
 
 Future commands (not v1): `stc doc`.
 
+#### Selective Lean emission (D-294, D-295)
+
+`stc verify --coverage` analyzes a project or explicit ST files and lists source
+POUs with eligibility or an exclusion reason and source byte range. A valid
+mixed project succeeds. Eligibility describes translation support only.
+
+`stc emit-lean` generates the supported subset or the roots selected by repeated
+`--pou` options. Use a qualified name or an unambiguous short name. Invalid
+projects, unknown or excluded requested roots, empty emission and write errors
+fail. Neither command invokes Lean. Phase 1a accepts leaf functions with BOOL
+and DINT inputs, locals, assignments, IF, comparisons, Boolean guards and
+checked integer addition, subtraction, negation, multiplication and division.
+Calls, global access, indirect access, other scalar types, loops and stateful
+POUs are excluded. The report traces excluded function calls to their cause.
+
+Successful emission replaces the disposable `target/stc/lean/Generated/` tree
+under the project root or the working directory for explicit files.
+`target/stc/lean/manifest.json` records the format version, compiler and
+semantics versions, HIR dump digest, source digests, qualified names, spans,
+module paths and output digests. Stop on failure before importing any files.
+Proofs belong in a separate Lake project. See the
+[scaler walkthrough](../../examples/verification/scaling/README.md).
+
 ### 1.2 Common options
 
 | Option | Meaning |

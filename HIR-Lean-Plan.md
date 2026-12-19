@@ -9,7 +9,7 @@ normally. Each phase ends with a runnable industrial example and a checked proof
 This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
 with the branch and delivery exceptions below. The owner answered Q1–Q8 on
 2026-12-16 and approved this plan and Phase 1a scope the same day.
-Implementation starts after the baseline passes CI. The semantics 1.1
+Baseline CI passed. Phase 1a is implemented and awaiting acceptance. The semantics 1.1
 fixes and exploratory Lean files are baseline work, not a shipped backend.
 
 ## Phase 0 — close owner questions and lock scope
@@ -31,8 +31,8 @@ optional extensions, and identify which evidence supports each claim.
 | Q8 | Isolate pinned Mathlib in a showcase package. Use exact or bounded instances with explicit rounding. Require scalar proportional stability in phase 6. Keep floating-point error bounds, PI/PID stability and finite-precision convergence as research extensions. | D-296 |
 
 **Exit and evidence.** The answers are recorded in [Decisions.md](specification/Decisions.md)
-as D-293 through D-296. Before starting, record the planning commit and green CI, and establish
-a clean baseline on this branch. Keep prerequisite fixes separately reviewable.
+as D-293 through D-296. The ledger records the approved planning commit
+and CI. The branch was clean at handoff. Prerequisite fixes are separate commits.
 No new wishlist ID, v3 scope change or branch recreation is required.
 
 ## Central design principle — resolve ST semantics once
@@ -220,8 +220,8 @@ unrelated failure. Record the failure even if a rerun passes.
 
 | Phase | Status | Acceptance date | Commit | CI | Evidence and owner reference |
 | --- | --- | --- | --- | --- | --- |
-| 0 | Owner approved, baseline CI pending | — | — | — | Owner approval 2026-12-16, D-293–296 |
-| 1a | Scope approved 2026-12-16, awaiting baseline CI | — | — | — | — |
+| 0 | Accepted | 2026-12-16 | `fdb429e` | [49957575672](https://github.com/r2k-in-the-vortex/stc/actions/runs/49957575672) | Owner approval 2026-12-16, D-293–296 |
+| 1a | Scope approved 2026-12-16, awaiting CI and owner review | — | — | — | [Walkthrough](examples/verification/scaling/README.md) |
 | 1b | Scalar extension | — | — | — | — |
 | 2 | State-machine extension | — | — | — | — |
 | 3 | Scan extension | — | — | — | — |
@@ -240,6 +240,23 @@ release records and durable specifications for the increment. Report green PR
 CI and leave merging to the owner. Record the merge SHA and verify parent CI.
 Keep this plan and branch while work continues. Retire them at final closeout
 under workflow sections 9–10, without blocking WL-7 or the v3 release.
+
+### Phase 1a evidence for owner review
+
+- The [scaler](examples/verification/scaling/main.st) clamps every DINT to
+  0–4095 and maps it to 0–10000 with truncation. The
+  [specification](examples/verification/scaling/Specification.lean) proves
+  success, endpoints, bounds, monotonicity and less than one count of error.
+  The [agreement proof](examples/verification/scaling/Agreement.lean)
+  independently checks the generated definition against the core interpreter.
+- Locally, `python tools/ci/check_lean_emission.py` audited six theorems
+  and passed 34 comparisons with compiled ST. The multiply-first mutation
+  trapped with OVERFLOW on 2147483647 where the specification requires 10000.
+- The walkthrough selected SCALE and rejected MONITOR through READDRIVER.
+  Re-emission produced the same module hash and preserved the proof sources.
+  The six CLI integration tests covered 413 of 432 lines of the emitter.
+- Owner review is required for the engineering specification and walkthrough
+  before opening a PR. These checks do not certify LLVM lowering or the binary.
 
 ### 1a. First usable Lean emission
 
