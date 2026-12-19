@@ -221,8 +221,12 @@ fn render(page: &Page, width: usize, color: bool) -> String {
         command.clone()
     };
     out.styled(&title, "1");
-    out.text.push('\n');
-    out.wrap(page.summary, 0, 0);
+    if root {
+        out.wrap(page.summary, 0, title.chars().count());
+    } else {
+        out.text.push('\n');
+        out.wrap(page.summary, 0, 0);
+    }
     out.heading("Usage:");
     for usage in page.usage() {
         out.wrap(&usage, 2, 0);
@@ -288,7 +292,9 @@ fn render(page: &Page, width: usize, color: bool) -> String {
             0,
         );
     }
-    out.text.push('\n');
+    if !root {
+        out.text.push('\n');
+    }
     out.styled(REFERENCE, "2");
     out.text.push('\n');
     out.text
