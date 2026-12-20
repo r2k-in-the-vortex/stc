@@ -22,7 +22,7 @@ use crate::report::{DiagnosticPaths, Log, Reporter, absolute_path, elapsed};
 /// The project command being run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode<'a> {
-    Lean(crate::cli::Command, &'a [String]),
+    Lean(crate::cli::Command, &'a [String], bool),
     /// Analyze only.
     Check,
     /// Generate and write artifacts.
@@ -312,13 +312,14 @@ fn prepare(
     if matches!(mode, Mode::Check | Mode::Lean(..)) {
         report_sink(&diagnostics, &sources, reporter, log);
         let code = diagnostic_exit(&diagnostics);
-        if let Mode::Lean(command, roots) = mode
+        if let Mode::Lean(command, roots, with_hir) = mode
             && code == 0
             && !reporter.denied()
         {
             return Err(crate::lean::run(
                 command,
                 roots,
+                with_hir,
                 &analysis.hir,
                 &sources,
                 &root.root_dir,

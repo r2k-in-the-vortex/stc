@@ -420,6 +420,7 @@ pub(crate) struct Invocation {
     pub(crate) test: TestOptions,
     /// Debug-session options.
     pub(crate) debug: DebugOptions,
+    pub(crate) lean_with_hir: bool,
     pub(crate) lean_roots: Vec<String>,
     /// `stc hir-dump` options.
     pub(crate) hir_dump: HirDumpOptions,
@@ -530,6 +531,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
     let mut clean_test = false;
     let mut test = TestOptions::default();
     let mut debug = DebugOptions::default();
+    let mut lean_with_hir = false;
     let mut lean_roots = Vec::new();
     let mut hir_dump = HirDumpOptions::default();
     let mut ethercat = EthercatOptions::default();
@@ -574,6 +576,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
             "--list" => test.list = true,
             "--exact" => test.exact = true,
             "--no-run" => test.no_run = true,
+            "--with-hir" if command == Command::EmitLean => lean_with_hir = true,
             "--pou" if command == Command::EmitLean => {
                 lean_roots.push(next_value(args, &mut index, "--pou")?);
             }
@@ -1205,6 +1208,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Invocation>, String> {
         build,
         test,
         debug,
+        lean_with_hir,
         lean_roots,
         hir_dump,
         ethercat,
@@ -1955,6 +1959,7 @@ fn parse_lsp(args: &[String], mut index: usize) -> Result<Option<Invocation>, St
         build: Request::default(),
         test: TestOptions::default(),
         debug: DebugOptions::default(),
+        lean_with_hir: false,
         lean_roots: Vec::new(),
         hir_dump: HirDumpOptions::default(),
         ethercat: EthercatOptions::default(),
@@ -2018,6 +2023,7 @@ fn parse_dap(args: &[String], mut index: usize) -> Result<Option<Invocation>, St
         build: Request::default(),
         test: TestOptions::default(),
         debug: DebugOptions::default(),
+        lean_with_hir: false,
         lean_roots: Vec::new(),
         hir_dump: HirDumpOptions::default(),
         ethercat: EthercatOptions::default(),
@@ -2135,6 +2141,7 @@ fn parse_remote(args: &[String], mut index: usize) -> Result<Option<Invocation>,
         build: Request::default(),
         test: TestOptions::default(),
         debug: DebugOptions::default(),
+        lean_with_hir: false,
         lean_roots: Vec::new(),
         hir_dump: HirDumpOptions::default(),
         ethercat: EthercatOptions::default(),
@@ -2458,6 +2465,7 @@ fn parse_serve(args: &[String], mut index: usize) -> Result<Option<Invocation>, 
         build,
         test: TestOptions::default(),
         debug,
+        lean_with_hir: false,
         lean_roots: Vec::new(),
         hir_dump: HirDumpOptions::default(),
         ethercat: EthercatOptions::default(),

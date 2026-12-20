@@ -47,11 +47,12 @@ fn module(name: &str) -> String {
 pub(crate) fn run(
     command: Command,
     roots: &[String],
+    with_hir: bool,
     hir: &HirCrate,
     sources: &SourceMap,
     root: &Path,
 ) -> u8 {
-    match execute(command, roots, hir, sources, root) {
+    match execute(command, roots, with_hir, hir, sources, root) {
         Ok(()) => 0,
         Err(message) => {
             eprintln!("stc: {message}");
@@ -63,6 +64,7 @@ pub(crate) fn run(
 fn execute(
     command: Command,
     roots: &[String],
+    with_hir: bool,
     hir: &HirCrate,
     sources: &SourceMap,
     root: &Path,
@@ -85,7 +87,7 @@ fn execute(
         }
         let id = DefId::new(index as u32);
         let qualified = name(hir, id);
-        let output = generate(hir, id, &qualified);
+        let output = generate(hir, id, &qualified, with_hir);
         if functions
             .insert(qualified.clone(), (def.span, output))
             .is_some()
@@ -161,6 +163,7 @@ fn execute(
     let manifest = json!({
         "format": "stc-lean",
         "formatVersion": 1,
+        "withHir": with_hir,
         "compiler": env!("CARGO_PKG_VERSION"),
         "semanticsVersion": CORE_DUMP_SEMANTICS_VERSION,
         "hirSha256": digest(&dump_hir(hir)),
@@ -236,7 +239,7 @@ fn exclusion_path(h: &HirCrate, start: &str, mut error: Exclusion, sources: &Sou
             break;
         }
         chain.push(target.clone());
-        match generate(h, id, &target) {
+        match generate(h, id, &target, false) {
             Ok(_) => break,
             Err(next) => error = next,
         }
@@ -287,7 +290,19 @@ fn scalar(h: &HirCrate, id: TyId, span: Span) -> Check<Scalar> {
     }
 }
 
-fn generate(h: &HirCrate, id: DefId, qualified: &str) -> Check<String> {
+// Lean quotation preserves ST identifiers even when they are Lean keywords.
+// A trailing prime cannot occur in an ST identifier. Avoid shadowing names
+// used by emitted expressions, types and the optional interpreter wrapper.
+fn binder(name: &str) -> String {
+    let suffix = match name {
+        "Stc" | "Int" | "Bool" | "decide" | "pure" | "true" | "false" | "hir" | "Except"
+        | "Option" => "'",
+        _ => "",
+    };
+    format!("«{name}{suffix}»")
+}
+
+fn generate(h: &HirCrate, id: DefId, qualified: &str, with_hir: bool) -> Check<String> {
     let def = &h.defs[id.index()];
     let DefKind::Function {
         result: Some(result),
@@ -301,21 +316,28 @@ fn generate(h: &HirCrate, id: DefId, qualified: &str) -> Check<String> {
         );
     };
     let body = &h.bodies[body.index()];
-    let ctx = Context { h, body, params };
+    let output = binder(h.interner.text(def.name.expect("named function")));
+    let ctx = Context {
+        h,
+        body,
+        params,
+        output: &output,
+    };
     let result = scalar(h, *result, def.span)?;
     let namespace = module(qualified);
     let mut direct = format!("import Stc.Application\n\nnamespace {namespace}\n\ndef run");
     let mut core_params = Vec::new();
     let mut bindings = String::new();
-    for (i, p) in params.iter().enumerate() {
+    for p in params {
         let p = h.param(*p);
         if p.direction != ArgDirection::Input || p.default.is_some() {
             return exclude(p.span, "only required VAR_INPUT parameters are supported");
         }
         let ty = scalar(h, p.ty, p.span)?;
-        write!(direct, " (p{i} : {})", ty.lean()).unwrap();
+        let arg = binder(h.interner.text(p.name));
+        write!(direct, " ({arg} : {})", ty.lean()).unwrap();
         if ty == Scalar::Dint {
-            writeln!(bindings, "  let p{i} ← Stc.Application.input p{i}").unwrap();
+            writeln!(bindings, "  let {arg} ← Stc.Application.input {arg}").unwrap();
         }
         core_params.push(format!(
             "⟨{:?}, {}, s⟩",
@@ -325,26 +347,28 @@ fn generate(h: &HirCrate, id: DefId, qualified: &str) -> Check<String> {
     }
     writeln!(
         direct,
-        " : Except Stc.Application.Trap {} := do\n{bindings}  let mut result : {} := {}",
+        " : Except Stc.Application.Trap {} := do\n{bindings}  let mut {output} : {} := {}",
         result.lean(),
         result.lean(),
         result.zero()
     )
     .unwrap();
     let mut locals = Vec::new();
-    for (i, l) in body.locals.iter().enumerate() {
+    for l in &body.locals {
         let l = h.local(*l);
+        let local = binder(h.interner.text(l.name));
         if l.external_target.is_some() || l.retain == RetainPolicy::Retain {
             return exclude(l.span, "external or retained local");
         }
         let ty = scalar(h, l.ty, l.span)?;
-        writeln!(direct, "  let mut l{i} : {} := {}", ty.lean(), ty.zero()).unwrap();
+        writeln!(direct, "  let mut {local} : {} := {}", ty.lean(), ty.zero()).unwrap();
     }
-    for (i, l) in body.locals.iter().enumerate() {
+    for l in &body.locals {
         let l = h.local(*l);
+        let local = binder(h.interner.text(l.name));
         let init = if let Some(e) = l.init {
             let (d, c) = ctx.expr(e, 0)?;
-            writeln!(direct, "  l{i} := {d}").unwrap();
+            writeln!(direct, "  {local} := {d}").unwrap();
             format!("some ({c})")
         } else {
             "none".into()
@@ -356,8 +380,12 @@ fn generate(h: &HirCrate, id: DefId, qualified: &str) -> Check<String> {
         ));
     }
     let (stmts, core) = ctx.block(&body.stmts, 1)?;
+    writeln!(direct, "{stmts}  return {output}").unwrap();
+    if !with_hir {
+        return Ok(format!("{direct}\nend {namespace}\n"));
+    }
     let mut text = format!(
-        "{direct}{stmts}  return result\n\ndef s : Stc.Syntax.Span := ⟨⟨0⟩, 0, 0⟩\n\ndef hir : Stc.Hir.Function :=\n  ⟨{qualified:?}, some ({}), [{}], [{}],\n    {core}, s⟩\n",
+        "{direct}\n-- Optional compiler verification. Application proofs use run.\ndef s : Stc.Syntax.Span := ⟨⟨0⟩, 0, 0⟩\n\ndef hir : Stc.Hir.Function :=\n  ⟨{qualified:?}, some ({}), [{}], [{}],\n    {core}, s⟩\n",
         result.core(),
         core_params.join(", "),
         locals.join(", ")
@@ -366,7 +394,8 @@ fn generate(h: &HirCrate, id: DefId, qualified: &str) -> Check<String> {
         && params.len() == 1
         && scalar(h, h.param(params[0]).ty, def.span)? == Scalar::Dint
     {
-        text.push_str("\ndef core (p0 : Int) : Option (Except Stc.Application.Trap Int) := Stc.Application.runDInt hir p0\n");
+        let arg = binder(h.interner.text(h.param(params[0]).name));
+        writeln!(text, "\ndef core ({arg} : Int) : Option (Except Stc.Application.Trap Int) := Stc.Application.runDInt hir {arg}").unwrap();
     }
     writeln!(text, "\nend {namespace}").unwrap();
     Ok(text)
@@ -376,6 +405,7 @@ struct Context<'a> {
     h: &'a HirCrate,
     body: &'a Body,
     params: &'a [ParamId],
+    output: &'a str,
 }
 
 type Pair = (String, String);
@@ -388,16 +418,22 @@ impl Context<'_> {
         match p {
             PlaceHir::Param(p) => {
                 if let Some(i) = self.params.iter().position(|x| x == p) {
-                    return Ok((format!("p{i}"), format!(".param {i}")));
+                    return Ok((
+                        binder(self.h.interner.text(self.h.param(*p).name)),
+                        format!(".param {i}"),
+                    ));
                 }
             }
             PlaceHir::Local(l) => {
                 if let Some(i) = self.body.locals.iter().position(|x| x == l) {
-                    return Ok((format!("l{i}"), format!(".local {i}")));
+                    return Ok((
+                        binder(self.h.interner.text(self.h.local(*l).name)),
+                        format!(".local {i}"),
+                    ));
                 }
             }
             PlaceHir::Result(owner) if *owner == self.body.owner => {
-                return Ok(("result".into(), ".result".into()));
+                return Ok((self.output.into(), ".result".into()));
             }
             _ => {}
         }

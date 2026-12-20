@@ -984,7 +984,7 @@ Generate Lean definitions from eligible Structured Text functions
 stc emit-lean [<file>...] [options]
 ```
 
-Writes modules and manifest.json under target/stc/lean. Without --pou all eligible functions are emitted. An empty selection, unknown name or excluded requested function fails. Keep proof files outside this generated tree.
+Emits direct run definitions by default. Writes modules and manifest.json under target/stc/lean. Without --pou all eligible functions are emitted. An empty selection, unknown name or excluded requested function fails. Keep proof files outside this generated tree.
 
 | Option | Description |
 | --- | --- |
@@ -993,6 +993,7 @@ Writes modules and manifest.json under target/stc/lean. Without --pou all eligib
 | `--locked` | Require an up-to-date stc.lock. |
 | `--relaxed` | Enable relaxed language rules. |
 | **Verification** | |
+| `--with-hir` | Include reference HIR for optional compiler agreement proofs. |
 | `--pou <name>` | Select a qualified function or unique short name. Repeat to select several. |
 | **Diagnostics** | |
 | `--color <mode>` | Use auto, always or never for terminal colors. |

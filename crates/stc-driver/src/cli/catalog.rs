@@ -1237,13 +1237,18 @@ pub static PAGES: &[Page] = &[
             RELAXED,
             OptionHelp {
                 section: "Verification",
+                syntax: "--with-hir",
+                description: "Include reference HIR for optional compiler agreement proofs.",
+            },
+            OptionHelp {
+                section: "Verification",
                 syntax: "--pou <name>",
                 description: "Select a qualified function or unique short name. Repeat to select several.",
             },
             COLOR,
         ],
         example: "main.st --pou Scale",
-        notes: "Writes modules and manifest.json under target/stc/lean. Without --pou all eligible functions are emitted. An empty selection, unknown name or excluded requested function fails. Keep proof files outside this generated tree.",
+        notes: "Emits direct run definitions by default. Writes modules and manifest.json under target/stc/lean. Without --pou all eligible functions are emitted. An empty selection, unknown name or excluded requested function fails. Keep proof files outside this generated tree.",
     },
     Page {
         path: "hir-dump",

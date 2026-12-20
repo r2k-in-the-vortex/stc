@@ -132,7 +132,11 @@ fn run(args: &[String]) -> ExitCode {
         Command::Check | Command::Build | Command::Verify | Command::EmitLean => {
             if invocation.paths.is_empty() {
                 let mode = if matches!(invocation.command, Command::Verify | Command::EmitLean) {
-                    Mode::Lean(invocation.command, &invocation.lean_roots)
+                    Mode::Lean(
+                        invocation.command,
+                        &invocation.lean_roots,
+                        invocation.lean_with_hir,
+                    )
                 } else if invocation.command == Command::Check {
                     Mode::Check
                 } else {
@@ -440,6 +444,7 @@ fn run_files(invocation: &Invocation, reporter: &mut Reporter, log: Log) -> u8 {
         lean::run(
             command,
             &invocation.lean_roots,
+            invocation.lean_with_hir,
             &analysis.expect("analyzed").hir,
             &sources,
             std::path::Path::new("."),

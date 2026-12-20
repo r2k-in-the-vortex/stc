@@ -63,8 +63,18 @@ fn mixed_input_is_selective_and_coverage_is_read_only() {
     let scale = p.0.join("target/stc/lean/Generated/P_SCALE.lean");
     let source = fs::read_to_string(&scale).unwrap();
     assert!(source.contains("Stc.Application.mul"));
-    assert!(source.contains("def hir"));
-    assert!(source.contains("def core"));
+    assert!(source.contains("def run («raw» : Int)"));
+    assert!(source.contains("let mut «bounded»"));
+    assert!(source.contains("return «Scale»"));
+    assert!(!source.contains("def hir"));
+    assert!(!source.contains("def core"));
+    assert_eq!(manifest["withHir"], false);
+    p.invoke(&["emit-lean", "--with-hir", "main.st"], true);
+    let reference = fs::read_to_string(&scale).unwrap();
+    assert!(reference.contains("def hir"));
+    assert!(reference.contains("def core"));
+    assert_eq!(p.manifest()["withHir"], true);
+    p.invoke(&["verify", "--coverage", "--with-hir", "main.st"], false);
     p.invoke(&["emit-lean", "--pou=scale", "main.st"], true);
     assert_eq!(p.manifest(), manifest);
     assert_eq!(fs::read_to_string(scale).unwrap(), source);
@@ -179,6 +189,8 @@ sources = ["main.st"]
         true,
     );
     assert_eq!(p.manifest()["functions"][0]["name"], "SCALE");
+    p.invoke(&["emit-lean", "--with-hir"], true);
+    assert_eq!(p.manifest()["withHir"], true);
 }
 
 #[test]
