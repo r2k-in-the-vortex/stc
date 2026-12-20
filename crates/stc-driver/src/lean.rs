@@ -188,7 +188,7 @@ fn publish(
     let metadata = out.join("manifest.json");
     if dir.is_symlink()
         || metadata.is_symlink()
-        || ((dir.try_exists()? || metadata.try_exists()?)
+        || ((metadata.try_exists()? || (dir.try_exists()? && fs::read_dir(&dir)?.next().is_some()))
             && fs::read_to_string(&metadata)
                 .ok()
                 .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -208,18 +208,42 @@ fn publish(
             fs::write(file, content)?;
         }
         fs::write(stage.join("manifest.json"), format!("{manifest:#}\n"))?;
-        if metadata.try_exists()? {
-            fs::remove_file(&metadata)?;
-        }
-        if dir.try_exists()? {
-            fs::remove_dir_all(&dir)?;
-        }
-        fs::rename(stage.join("Generated"), dir)?;
+        // Editors may hold a Windows directory handle without delete sharing.
+        // Keep the directory and the ownership manifest throughout replacement.
+        install_modules(&stage.join("Generated"), &dir)?;
         fs::rename(stage.join("manifest.json"), metadata)
     };
     let result = write();
     let _ = fs::remove_dir_all(stage);
     result
+}
+
+fn install_modules(stage: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(dest)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            return Err(std::io::Error::other("symlink in generated Lean tree"));
+        }
+        if !stage.join(entry.file_name()).try_exists()? {
+            if ty.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    for entry in fs::read_dir(stage)? {
+        let entry = entry?;
+        let target = dest.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            install_modules(&entry.path(), &target)?;
+        } else {
+            fs::rename(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

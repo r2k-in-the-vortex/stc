@@ -42,6 +42,11 @@ This adds `hir` and `core` to the generated module. Regenerating without
 `--with-hir` removes them. The agreement file needs this option whenever
 you open it in the editor. The application proof works in either mode.
 
+Lake does not run STC. If `Agreement.lean` reports an unknown `hir` or
+`core`, repeat the emission above and check that it succeeded before
+rebuilding. Lake can replay warnings from the shared semantics library.
+Use `lake --log-level=error build CompilerVerification` to show errors only.
+
 ## What the proofs establish
 
 - [Specification.lean](Specification.lean) states the clamped integer formula

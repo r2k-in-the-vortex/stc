@@ -118,6 +118,32 @@ fn regeneration_tracks_dependencies_and_removes_stale_modules() {
 }
 
 #[test]
+fn switching_to_agreement_keeps_the_open_generated_directory() {
+    let p = Project::new("open-directory", SCALE);
+    let dir = p.0.join("target/stc/lean/Generated");
+    // An interrupted older emission can leave an empty directory without a manifest.
+    fs::create_dir_all(&dir).unwrap();
+    p.invoke(&["emit-lean", "main.st"], true);
+    #[cfg(windows)]
+    let _handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE, no FILE_SHARE_DELETE
+            .custom_flags(0x02000000) // FILE_FLAG_BACKUP_SEMANTICS for a directory
+            .open(&dir)
+            .unwrap()
+    };
+    p.invoke(&["emit-lean", "--with-hir", "main.st"], true);
+    assert_eq!(p.manifest()["withHir"], true);
+    assert!(
+        fs::read_to_string(dir.join("P_SCALE.lean"))
+            .unwrap()
+            .contains("def core")
+    );
+}
+
+#[test]
 fn invalid_empty_and_unmanaged_outputs_fail_closed() {
     let p = Project::new("invalid", DRIVER);
     p.invoke(&["verify", "--coverage", "main.st"], false);
