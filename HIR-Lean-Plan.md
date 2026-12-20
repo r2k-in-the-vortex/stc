@@ -65,8 +65,16 @@ GOT mechanics in LLVM codegen. Verify their observable effects separately.
   iteration and traces. Reuse `Stc.Exact` and `Stc.Sem` where applicable. Derive
   reusable lemmas for bounds, successful evaluation and induction over calls.
 
-Start with direct Lean emission. Alongside it, emit `Stc.Hir` terms for the
-supported core and check agreement with the reference interpreter, including
+**Application and compiler proofs (owner clarification 2026-12-20).** Emit
+direct definitions by default (`run` for functions, later `step` for FBs).
+Preserve ST variable and result names where possible. Every showcase ships
+a default `Specification` proof and a separate optional `Agreement` proof.
+Explain the distinction in source comments. Plain `lake build` must work
+after default emission with only the application inputs. Keep compiler probes
+out of the application imports. CI exercises both paths independently.
+
+For compiler verification, `--with-hir` adds `Stc.Hir` terms for the
+supported core. Check agreement with the reference interpreter, including
 termination with sufficient fuel. Generate agreement proofs independently of
 user specifications as coverage grows. The existing core models scalar program
 cycles but excludes FB calls, enums and aggregates. Extend it incrementally or
@@ -221,7 +229,7 @@ unrelated failure. Record the failure even if a rerun passes.
 | Phase | Status | Acceptance date | Commit | CI | Evidence and owner reference |
 | --- | --- | --- | --- | --- | --- |
 | 0 | Accepted | 2026-12-16 | `fdb429e` | [49957575672](https://github.com/r2k-in-the-vortex/stc/actions/runs/49957575672) | Owner approval 2026-12-16, D-293–296 |
-| 1a | Scope approved 2026-12-16, awaiting CI and owner review | — | — | — | [Walkthrough](examples/verification/scaling/README.md) |
+| 1a | Default output revised 2026-12-20, awaiting CI and owner review | — | — | — | [Walkthrough](examples/verification/scaling/README.md) |
 | 1b | Scalar extension | — | — | — | — |
 | 2 | State-machine extension | — | — | — | — |
 | 3 | Scan extension | — | — | — | — |
@@ -243,6 +251,9 @@ under workflow sections 9–10, without blocking WL-7 or the v3 release.
 
 ### Phase 1a evidence for owner review
 
+- Initial implementation `9360d5e` passed [CI](https://github.com/r2k-in-the-vortex/stc/actions/runs/50423254825)
+  after compacting CLI help. The revised default needs separate validation.
+
 - The [scaler](examples/verification/scaling/main.st) clamps every DINT to
   0–4095 and maps it to 0–10000 with truncation. The
   [specification](examples/verification/scaling/Specification.lean) proves
@@ -254,7 +265,7 @@ under workflow sections 9–10, without blocking WL-7 or the v3 release.
   trapped with OVERFLOW on 2147483647 where the specification requires 10000.
 - The walkthrough selected SCALE and rejected MONITOR through READDRIVER.
   Re-emission produced the same module hash and preserved the proof sources.
-  The six CLI integration tests covered 413 of 432 lines of the emitter.
+  The original six CLI integration tests covered 413 of 432 lines of the emitter.
 - Owner review is required for the engineering specification and walkthrough
   before opening a PR. These checks do not certify LLVM lowering or the binary.
 
@@ -269,7 +280,8 @@ typed inputs, literals, locals, assignments, IF, comparisons, Boolean guards
 and checked integer operations needed for scaling. Route these operations
 through shared elaboration in both backends. Support a unit with a selected
 pure function even when its enclosing application cannot be dumped as core.
-Generate a minimal core harness for the selected function and compare the
+Emit only `run` by default. With `--with-hir`, also emit the reference HIR
+and a minimal core harness for unary DINT-to-DINT functions. Compare the
 same inputs with the compiled implementation. Report unsupported constructs
 explicitly. Leave general calls, FBs and other numeric types for later releases.
 

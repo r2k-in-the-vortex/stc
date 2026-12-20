@@ -154,6 +154,12 @@ checked integer addition, subtraction, negation, multiplication and division.
 Calls, global access, indirect access, other scalar types, loops and stateful
 POUs are excluded. The report traces excluded function calls to their cause.
 
+Default emission provides the direct `run` definition. It uses quoted Lean
+identifiers to retain ST names and adds a prime to avoid shadowing helpers.
+For compiler verification, `--with-hir` adds a reference `hir` and, for unary
+DINT-to-DINT functions, an interpreter wrapper `core`. Agreement proofs are
+optional for applications. The manifest records the choice in `withHir`.
+
 Successful emission replaces the disposable `target/stc/lean/Generated/` tree
 under the project root or the working directory for explicit files.
 `target/stc/lean/manifest.json` records the format version, compiler and

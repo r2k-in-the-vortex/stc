@@ -23,6 +23,25 @@ The compiler replaces its generated tree under `target/stc/lean/`. Keep proofs
 here, outside that tree. After editing ST, regenerate before invoking Lake.
 Stop on any emission error because the previous successful output can remain.
 
+The default build proves only [Specification.lean](Specification.lean) against
+the generated `run`. Lean quotes ST names such as `«raw»` and `«bounded»`.
+[Checks.lean](Checks.lean) can be opened in VS Code with this same output.
+It imports the specification and needs no compiler probes.
+
+## Optional compiler verification
+
+To work on [Agreement.lean](Agreement.lean), run from the repository root
+
+```sh
+target/debug/stc emit-lean --with-hir --pou Scale examples/verification/scaling/main.st examples/verification/scaling/driver.st
+cd examples/verification/scaling
+lake build CompilerVerification
+```
+
+This adds `hir` and `core` to the generated module. Regenerating without
+`--with-hir` removes them. The agreement file needs this option whenever
+you open it in the editor. The application proof works in either mode.
+
 ## What the proofs establish
 
 - [Specification.lean](Specification.lean) states the clamped integer formula
@@ -47,7 +66,8 @@ cargo build --locked -p stc-runtime --target-dir target/test-runtime
 python tools/ci/check_lean_emission.py
 ```
 
-The script emits the scaler and [probe functions](probes.st), builds the
+The script first checks the default build and editor checks. It then emits
+the scaler with reference HIR and [probe functions](probes.st), builds the
 proofs, audits their axioms, and checks the Lean results against one scan of
 a compiled test program. Set `STC_CLANG` to the system Clang path if necessary.
 The probe named Faulty moves multiplication ahead of clamping. On 2147483647
