@@ -4,13 +4,14 @@ Let an engineer prove properties of selected ST functions, function blocks (FBs)
 and single-task programs while the rest of the application continues to build
 normally. Each phase ends with a runnable industrial example and a checked proof.
 
-## Launch status — plan and Phase 1a approved
+## Status — Phase 1a accepted, Phase 1b awaiting scope approval
 
 This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
 with the branch and delivery exceptions below. The owner answered Q1–Q8 on
 2026-12-16 and approved this plan and Phase 1a scope the same day.
-Baseline CI passed. Phase 1a is implemented and awaiting acceptance. The semantics 1.1
-fixes and exploratory Lean files are baseline work, not a shipped backend.
+The owner accepted Phase 1a on 2026-12-20 and directed separate follow-up
+on the Intel macOS download failure. Phase 1b has not started. Acceptance
+does not authorize a PR, merge or change to the release target.
 
 ## Phase 0 — close owner questions and lock scope
 
@@ -229,8 +230,8 @@ unrelated failure. Record the failure even if a rerun passes.
 | Phase | Status | Acceptance date | Commit | CI | Evidence and owner reference |
 | --- | --- | --- | --- | --- | --- |
 | 0 | Accepted | 2026-12-16 | `fdb429e` | [49957575672](https://github.com/r2k-in-the-vortex/stc/actions/runs/49957575672) | Owner approval 2026-12-16, D-293–296 |
-| 1a | Default output revised 2026-12-20, awaiting CI and owner review | — | — | — | [Walkthrough](examples/verification/scaling/README.md) |
-| 1b | Scalar extension | — | — | — | — |
+| 1a | Accepted by owner, CI exception below | 2026-12-20 | `39595cc` | [50694527256](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256) | [Walkthrough](examples/verification/scaling/README.md) and owner acceptance |
+| 1b | Proposed scope, awaiting owner approval | — | — | — | [Open questions](#phase-1b-owner-questions) |
 | 2 | State-machine extension | — | — | — | — |
 | 3 | Scan extension | — | — | — | — |
 | 4 | Collections extension | — | — | — | — |
@@ -249,11 +250,19 @@ CI and leave merging to the owner. Record the merge SHA and verify parent CI.
 Keep this plan and branch while work continues. Retire them at final closeout
 under workflow sections 9–10, without blocking WL-7 or the v3 release.
 
-### Phase 1a evidence for owner review
+### Phase 1a acceptance evidence
 
 - Initial implementation `9360d5e` passed [CI](https://github.com/r2k-in-the-vortex/stc/actions/runs/50423254825)
-  after compacting CLI help. The revised default needs separate validation.
-
+  after compacting CLI help. The revised default passed [CI](https://github.com/r2k-in-the-vortex/stc/actions/runs/50688192767)
+  at `ffc013f`. Windows regeneration passed [CI](https://github.com/r2k-in-the-vortex/stc/actions/runs/50690688695)
+  at `a7ffa33`.
+  At `39595cc` both scaler targets passed with warnings treated as errors,
+  the registry audit passed, and all 79 corpus cases matched. The
+  [Lean job](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256/job/156429220533)
+  passed. Overall CI failed because the [Intel macOS smoke job](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256/job/156429547810)
+  timed out downloading VS Code before tests started. The owner explicitly
+  left this for separate follow-up without a rerun. This exception applies
+  only to Phase 1a acceptance.
 - The [scaler](examples/verification/scaling/main.st) clamps every DINT to
   0–4095 and maps it to 0–10000 with truncation. The
   [specification](examples/verification/scaling/Specification.lean) proves
@@ -266,8 +275,8 @@ under workflow sections 9–10, without blocking WL-7 or the v3 release.
 - The walkthrough selected SCALE and rejected MONITOR through READDRIVER.
   Re-emission produced the same module hash and preserved the proof sources.
   The original six CLI integration tests covered 413 of 432 lines of the emitter.
-- Owner review is required for the engineering specification and walkthrough
-  before opening a PR. These checks do not certify LLVM lowering or the binary.
+- These checks do not certify LLVM lowering or the binary. The separate
+  pre-PR walkthrough and approval gate remains in effect.
 
 ### 1a. First usable Lean emission
 
@@ -305,6 +314,48 @@ imports in dependency order and invalidate callers when a dependency changes.
 **Showcase — a sensor conversion library.** Refactor the scaler into clamp and
 conversion helpers and prove the same result. Exercise guarded division, swapped
 named arguments and the existing competing-trap and captured-read regressions.
+
+#### Phase 1b owner questions
+
+The following recommendations are proposals. Confirm or amend them before
+implementation. Keep the Phase 1a example runnable unchanged.
+
+1. **Which calls and declarations qualify?** Support acyclic calls between
+   source-defined pure functions, including namespaced helpers, required
+   positional or named inputs, scalar aliases and resolved compile-time
+   constants. Include calls in local initializers. Defer omitted/default
+   arguments, recursion, external bodies, output or reference parameters,
+   mutable globals, FBs and loops. Keep captured global reads as compiler
+   regression tests outside the eligible subset.
+2. **How wide is the scalar subset?** Include signed and unsigned 8/16/32/64-bit
+   integers, BYTE through LWORD, checked integer arithmetic including MOD,
+   comparisons, bitwise AND/OR/XOR/NOT and resolved integer conversions.
+   Retain BOOL. Use mathematical Lean integers with width and sign checks at
+   ST boundaries and operations. Defer shifts, rotates, bit reinterpretation,
+   enums, subranges and floats. Preserve existing STC conversion rules.
+3. **Which standard functions ship?** Include ABS, binary MIN/MAX, LIMIT,
+   SEL and MUX for supported signatures. Reuse the
+   [reference evaluator](lean/Stc/Sem/Values.lean) and validate against
+   compiled ST, including unselected trapping arguments, signed minimum,
+   reversed LIMIT bounds and out-of-range MUX indices. Resolve any semantic
+   discrepancy before admitting an overload.
+4. **What demonstrates success?** Add a separate sensor library. For every
+   DINT input prove the composed result equals the Phase 1a formula without
+   traps. Clamp to 0–4095, convert to UINT, widen to UDINT before multiplying
+   by 10000, divide by 4095 and convert back to DINT. Force the product into
+   UINT in the mutation. At input 7 the product 70000 exceeds 65535, while
+   the correct output is 17. Confirm the actual typed width and trap in both
+   backends. Require optional compiler agreement for the composed root across
+   its helpers and differential cases for every added operation.
+
+**Already settled.** Keep the existing CLI, generated module names and
+application proof interface. Select one root and emit each reachable helper
+once. Demonstrate that editing a helper rebuilds dependent proofs, a failing
+dependency reports the complete path, and unrelated eligible roots still
+work. Check source-order evaluation before formal binding with two competing
+traps. Keep `Specification` as the default Lake target and `Agreement` in the
+optional compiler build. No new release or integration decision is needed
+to start Phase 1b once its scope is approved.
 
 ### 2. Readable state machines
 
