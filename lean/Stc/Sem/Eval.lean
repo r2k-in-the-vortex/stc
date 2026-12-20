@@ -440,7 +440,7 @@ theorem StackTyped.value_head {ctx : Ctx} {c : Cont} {rest : List Cont} {ty : Ty
 
 /-- A stack with a loop marker satisfies `StackHasLoop`. -/
 theorem StackTyped.hasLoop {ctx : Ctx} {c : Cont} {rest : List Cont} {input : Expect}
-    {lc : LoopCtx} (h : StackTyped ctx (c :: rest) input lc) (hm : c.isLoopMarker = true) :
+    {lc : LoopCtx} (_h : StackTyped ctx (c :: rest) input lc) (hm : c.isLoopMarker = true) :
     StackHasLoop (c :: rest) :=
   Or.inl hm
 
@@ -922,7 +922,7 @@ theorem GlobalsTyped.setGlobal {u : HirUnit} {globals : List Value} {i : Nat}
   intro j w hw
   rw [List.getElem?_set] at hw
   by_cases hji : i = j
-  · rw [if_pos hji, if_pos hif] at hw
+  · rw [ite_eq_left hji, ite_eq_left hif] at hw
     simp only [Option.some.injEq] at hw
     subst hw
     rw [hji] at hgi
@@ -1567,9 +1567,9 @@ theorem calleeFrameMatches {u : HirUnit} {index : Nat} {fn : Function} {args : L
     · rw [← hlv]
       exact Value.default_wellFormed (hcore.locals l (List.mem_of_getElem? hl))
   · cases hrt : fn.resultType with
-    | none => simp [hrt]
+    | none => simp
     | some ty =>
-        simp [hrt]
+        simp
         exact ⟨rfl, Value.default_wellFormed (hcore.result ty hrt)⟩
 
 /-! ## Context transport for initializer typing -/
@@ -1592,13 +1592,13 @@ theorem ExprHasType.transport {ctx ctx' : Ctx}
     (fun hloc => .var (hlookup hloc))
     (fun hop _ ih => .unary hop ih)
     (fun hop _ _ ihl ihr => .binary hop ihl ihr)
-    (fun hcall ih => .call ih)
+    (fun _hcall ih => .call ih)
     (fun _ hconv hcore ih => .cast ih hconv hcore)
     (fun hsig _ ih => .function (hfun hsig) ih)
-    (fun hstd ih => .std ih)
+    (fun _hstd ih => .std ih)
     (fun _ hres ih => .mk ih hres)
     .nil
-    (fun h h' ih ihs => .cons ih ihs)
+    (fun _h _h' ih ihs => .cons ih ihs)
     h
 
 /-- The globals context and the program context agree on every lookup that
@@ -1695,9 +1695,9 @@ theorem initState_typed {u : HirUnit} {env : Env} (hunit : HasType u env) (cycle
   have hfocus : FocusTyped u pf
       (if cycles = 0 then .halted else .stmts (initBody u) LoopCtx.top) := by
     by_cases hc0 : cycles = 0
-    · rw [if_pos hc0]
+    · rw [ite_eq_left hc0]
       exact True.intro
-    · rw [if_neg hc0]
+    · rw [ite_eq_right hc0]
       exact ⟨rfl, StackTyped.nil rfl rfl, initBody_typed hunit,
         by intro hd; simp [LoopCtx.top] at hd⟩
   have hframes : (initState u cycles).frames = [pf] := rfl
@@ -1932,13 +1932,13 @@ theorem CalleeSignatureV.push {ctx : Ctx} {callee : Callee} {done : List Value}
     CalleeSignatureV ctx callee (done ++ [v]) ts result := by
   cases callee with
   | function index sp =>
-      simp only [CalleeSignatureV, List.append_nil] at hsig ⊢
+      simp only [CalleeSignatureV] at hsig ⊢
       rcases hsig with ⟨sig, hsigfn, hparams, hresSig⟩
       refine ⟨sig, hsigfn, ?_, hresSig⟩
       rw [hparams]
       simp [List.map_append, hvy]
   | std fn sp =>
-      simp only [CalleeSignatureV, List.append_nil] at hsig ⊢
+      simp only [CalleeSignatureV] at hsig ⊢
       simpa [List.map_append, hvy] using hsig
 
 /-- Performing a call after its arguments are evaluated preserves
@@ -2066,7 +2066,7 @@ theorem performCall_preserves {u : HirUnit} {env : Env} {s c' : State} {f : Fram
           have hshape' : FramesShape (calleeFrame :: { caller with expect := none } :: fr) :=
             FramesShape.push (index := index)
               (FramesShape.updateHead (f := caller) (f' := { caller with expect := none })
-                hshape (by simpa using hkind))
+                hshape (by simp))
               (by simp [calleeFrame])
           have hs' : performCall u { s with frames := caller :: fr }
               (.function index cspan) args true span = .step c' := by
@@ -2074,7 +2074,7 @@ theorem performCall_preserves {u : HirUnit} {env : Env} {s c' : State} {f : Fram
           simp only [performCall, hfn] at hs'
           cases hs'
           exact ConfigTyped.pushFrame (f := f) hc hf hcalleeMatch hcaller hshape' hfocus
-            (by intro hd; simp [calleeFrame, LoopCtx.top] at hd)
+            (by intro hd; simp [LoopCtx.top] at hd)
             (by simpa using hkind) hcallerExpect
       | false =>
           obtain ⟨ty0, hty0⟩ : ∃ ty0, result = some ty0 := by
@@ -2094,7 +2094,7 @@ theorem performCall_preserves {u : HirUnit} {env : Env} {s c' : State} {f : Fram
           have hshape' : FramesShape (calleeFrame :: { caller with expect := fn.resultType } :: fr) :=
             FramesShape.push (index := index)
               (FramesShape.updateHead (f := caller) (f' := { caller with expect := fn.resultType })
-                hshape (by simpa using hkind))
+                hshape (by simp))
               (by simp [calleeFrame])
           have hs' : performCall u { s with frames := caller :: fr }
               (.function index cspan) args false span = .step c' := by
@@ -2102,7 +2102,7 @@ theorem performCall_preserves {u : HirUnit} {env : Env} {s c' : State} {f : Fram
           simp only [performCall, hfn] at hs'
           cases hs'
           exact ConfigTyped.pushFrame (f := f) hc hf hcalleeMatch hcaller hshape' hfocus
-            (by intro hd; simp [calleeFrame, LoopCtx.top] at hd)
+            (by intro hd; simp [LoopCtx.top] at hd)
             (by simpa using hkind) hcallerExpect
 
 /-- Evaluating the next call argument preserves configuration typing. -/
@@ -2513,8 +2513,8 @@ theorem stepValue_cast_preserves {u : HirUnit} {c c' : State} {f : Frame}
     {fr : List Frame} {k : List Cont} {to src : Ty} {span : Span} {v : Value}
     (hc : ConfigTyped u c) (hf : c.frames = f :: fr)
     (hk : f.k = Cont.mk (.cast to) f.loopCtx f.loopCtx span :: k)
-    (hvwf : v.WellFormed) (hvy : v.ty = src)
-    (hconv : ConversionLegal src to) (hcore : to.isCore = true)
+    (_hvwf : v.WellFormed) (hvy : v.ty = src)
+    (_hconv : ConversionLegal src to) (hcore : to.isCore = true)
     (hrest : StackTyped (frameCtx u f.kind) k (.value to) f.loopCtx)
     (hs : stepValue u c v = .step c') : ConfigTyped u c' := by
   simp only [stepValue, hf, hk] at hs
@@ -2659,19 +2659,19 @@ theorem stepValue_forInit_preserves {u : HirUnit} {c c' : State} {f : Frame}
     ConfigTyped.setVar hc1 rfl hlookup' hvwf
   cases hid : var.id with
   | param i =>
-      simp only [s1, State.setVar, hf, hid] at hs
+      simp only [State.setVar, hf, hid] at hs
       cases hs
       simpa [s1, k', Cont.same, State.updateHead, State.setVar, hf, hid] using hc2
   | «local» i =>
-      simp only [s1, State.setVar, hf, hid] at hs
+      simp only [State.setVar, hf, hid] at hs
       cases hs
       simpa [s1, k', Cont.same, State.updateHead, State.setVar, hf, hid] using hc2
   | result =>
-      simp only [s1, State.setVar, hf, hid] at hs
+      simp only [State.setVar, hf, hid] at hs
       cases hs
       simpa [s1, k', Cont.same, State.updateHead, State.setVar, hf, hid] using hc2
   | global i =>
-      simp only [s1, State.setVar, hf, hid] at hs
+      simp only [State.setVar, hf, hid] at hs
       cases hs
       simpa [s1, k', Cont.same, State.updateHead, State.setVar, hf, hid] using hc2
 
@@ -2822,7 +2822,7 @@ theorem forContinue_preserves {u : HirUnit} {c c' : State} {f g : Frame}
     Option.getD_some, List.tail_cons] at hs
   by_cases hkeep : forKeep ((({ c with frames := g :: fr }).lookupVar? var.id).getD stopVal) stopVal stepVal = true
   · -- The body runs: push a loop marker and enter the body.
-    rw [if_pos hkeep] at hs
+    rw [ite_eq_left hkeep] at hs
     cases hs
     let bodyLc : LoopCtx := LoopCtx.body lc (var.id :: lc.controlled)
     let k' : List Cont := Cont.mk (.forBody var stopVal stepVal body) bodyLc lc span :: rest
@@ -2839,7 +2839,7 @@ theorem forContinue_preserves {u : HirUnit} {c c' : State} {f g : Frame}
         hshape hgKind)
       (by intro _; exact Or.inl rfl) hgKind
   · -- The loop is finished: resume with the remaining stack.
-    rw [if_neg hkeep] at hs
+    rw [ite_eq_right hkeep] at hs
     cases hs
     exact ConfigTyped.updateHeadFrame (f' := { g with k := rest, loopCtx := lc }) hc hf
       (FrameMatches.updateKLoop hgm)
@@ -2869,7 +2869,7 @@ theorem forAdvance_preserves {u : HirUnit} {c c' : State} {f g : Frame}
     (hcur : ∀ w, ({ c with frames := g :: fr }).lookupVar? var.id = some w →
       w.ty = ty ∧ w.WellFormed) :
     ConfigTyped u c' := by
-  simp only [forAdvance, hcontAfter, hcontSpan] at hs
+  simp only [forAdvance, hcontSpan] at hs
   generalize hcl : (({ c with frames := g :: fr }).lookupVar? var.id).getD stepVal = cur at hs
   have hcurTy : cur.ty = ty := by
     cases hl : ({ c with frames := g :: fr }).lookupVar? var.id with
@@ -3031,7 +3031,7 @@ theorem stepValue_forStep_preserves {u : HirUnit} {c c' : State} {f : Frame}
     (hk : f.k = Cont.mk (.forStep var stopVal body) f.loopCtx f.loopCtx span :: k)
     (hvar : (frameCtx u f.kind).lookup var.id = some ty)
     (hint : ty.isInt = true)
-    (hnot : var.id ∉ f.loopCtx.controlled)
+    (_hnot : var.id ∉ f.loopCtx.controlled)
     (hstop : stopVal.WellFormed ∧ stopVal.ty = ty)
     (hbody : StmtListHasType (frameCtx u f.kind) (f.loopCtx.depth + 1)
       (var.id :: f.loopCtx.controlled) body)
@@ -3176,23 +3176,22 @@ theorem stepValue_not_stuck {u : HirUnit} {c : State} {f : Frame} {rest : List F
   | nil => exact absurd hk hne
   | cons cont rest =>
       rw [hk] at hstack
-      simp only [hk]
       cases hstack with
-      | assign hlookup hrest => simp [stepValue, hf, hk]
+      | assign hlookup hrest => simp
       | unary hop hrest =>
-          simp only [stepValue, hf, hk]
+          simp only
           split <;> simp
       | binaryL hrhs hop hres hrest =>
-          simp only [stepValue, hf, hk]
+          simp only
           split <;> simp
       | binaryR hlhs hty hop hres hrest =>
-          simp only [stepValue, hf, hk]
+          simp only
           split <;> simp
       | cast hconv hcore hrest =>
-          simp only [stepValue, hf, hk]
+          simp only
           split <;> simp
       | callArgs hrem htyped hdone hsig hresult hrest =>
-          simp only [stepValue, hf, hk]
+          simp only
           split
           · exfalso; exact hrem rfl
           · simp only [performCall]
@@ -3203,32 +3202,32 @@ theorem stepValue_not_stuck {u : HirUnit} {c : State} {f : Frame} {rest : List F
             · simp only [CalleeSignatureV] at hsig
               rcases hsig with ⟨sig, hsigfn, _hargs⟩
               obtain ⟨fn, hfn⟩ := frameCtx_functions_lookup hfm hsigfn
-              simp [performCall, hfn, hf]
+              simp [hfn]
           · simp
       | ifCond harms helse hrest =>
-          simp only [stepValue, hf, hk]
+          simp only
           repeat' split
           all_goals simp
       | caseSel hsel hint hlabels hbodies helse hrest =>
-          simp only [stepValue, hf, hk]
+          simp only
           split <;> simp
       | whileCond hcond hbody hrest =>
-          simp only [stepValue, hf, hk]
+          simp only
           split <;> simp
       | repeatCond hcond hbody hrest =>
-          simp only [stepValue, hf, hk]
+          simp only
           split <;> simp
       | forInit hvar hint hnot hstop hstep hzero hbody hrest =>
-          simp only [stepValue, hf, hk]
+          simp only
           split
           · next heq => exfalso; exact State.setVar_frames_ne_nil (by rw [hf]; simp) heq
           · simp
       | forStop hvar hint hnot hstep hzero hbody hrest =>
-          simp only [stepValue, hf, hk, forContinue]
+          simp only [forContinue]
           repeat' split
           all_goals simp
       | forStep hvar hint hnot hstop hbody hrest =>
-          simp only [stepValue, hf, hk, forContinue]
+          simp only [forContinue]
           repeat' split
           all_goals simp
 
@@ -3383,7 +3382,7 @@ theorem stepStmt_preserves {u : HirUnit} {env : Env} {c c' : State} {f : Frame}
                     ({ c with frames := { f with k := below, loopCtx := marker.after } :: fr }).lookupVar?
                         var.id = c.lookupVar? var.id := by
                   cases hid : var.id <;>
-                    simp [State.lookupVar?, State.head?, hf, hid]
+                    simp [State.lookupVar?, State.head?, hf]
                 rw [hlookEq] at hw
                 obtain ⟨v, hv, hty, hwf⟩ := ConfigTyped.lookupVar?_typed hc hf hvar
                 rw [hv] at hw
@@ -3795,7 +3794,6 @@ theorem stepResume_not_stuck {u : HirUnit} {c : State} {f : Frame} {rest : List 
   | nil => exact completeFrame_not_stuck hf hshape
   | cons cont rest =>
       rw [hk] at h
-      simp only [hk]
       cases h with
       | seq hstmts hrest => simp
       | whileLoop hdepth hctrl hcond hbody hrest => simp
@@ -3814,7 +3812,6 @@ theorem stepReturned_not_stuck {u : HirUnit} {c : State} {f : Frame} {rest : Lis
   cases hk : f.k with
   | nil => simp
   | cons cont rest =>
-      simp only [hk]
       by_cases hw : cont.wantsValue = true
       · cases rv with
         | none =>

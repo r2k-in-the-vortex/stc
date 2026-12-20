@@ -158,7 +158,7 @@ theorem neg_natAbs_le (a : Int) : -((a.natAbs : Int)) ≤ a := by
 
 /-- A representable value's magnitude is bounded by the layout's signed
 half-width or unsigned maximum. -/
-theorem natAbs_le_of_fits {ty : IntType} {v : Int} (hw : 0 < ty.width)
+theorem natAbs_le_of_fits {ty : IntType} {v : Int} (_hw : 0 < ty.width)
     (h : ty.fits v = true) :
     v.natAbs ≤ if ty.signed then 2 ^ (ty.width - 1) else 2 ^ ty.width - 1 := by
   have hlo : ty.minimum ≤ v := (IntType.fits_iff.mp h).1
@@ -170,7 +170,7 @@ theorem natAbs_le_of_fits {ty : IntType} {v : Int} (hw : 0 < ty.width)
       simp [IntType.maximum, hs]
     rw [hmin] at hlo
     rw [hmax] at hhi
-    rw [if_pos hs]
+    rw [ite_eq_left hs]
     have hle : (v.natAbs : Int) ≤ 2 ^ (ty.width - 1) := by
       by_cases hv : 0 ≤ v
       · rw [Int.natAbs_of_nonneg hv]; omega
@@ -181,7 +181,7 @@ theorem natAbs_le_of_fits {ty : IntType} {v : Int} (hw : 0 < ty.width)
       simp [IntType.maximum, hs]
     rw [hmin] at hlo
     rw [hmax] at hhi
-    rw [if_neg hs]
+    rw [ite_eq_right hs]
     have hlt : (v.natAbs : Int) < (2 : Int) ^ ty.width := by
       by_cases hv : 0 ≤ v
       · rw [Int.natAbs_of_nonneg hv]; omega
@@ -217,7 +217,7 @@ theorem IntType.div_fits {ty : IntType} {a b r : Int} (hw : 0 < ty.width)
         have hmax : ty.maximum = (2 : Int) ^ (ty.width - 1) - 1 := by
           simp [IntType.maximum, hs]
         rw [hmin, hmax]
-        rw [if_pos hs] at hna
+        rw [ite_eq_left hs] at hna
         constructor
         · have hN : ((a.tdiv b).natAbs : Int) ≤ 2 ^ (ty.width - 1) := by
             have hle : (a.tdiv b).natAbs ≤ 2 ^ (ty.width - 1) := Nat.le_trans hbound hna
@@ -230,9 +230,7 @@ theorem IntType.div_fits {ty : IntType} {a b r : Int} (hw : 0 < ty.width)
             · exfalso
               have hnat : (a.tdiv b).natAbs = 2 ^ (ty.width - 1) := by
                 rw [heq]
-                have h0 : (0 : Int) ≤ (2 : Int) ^ (ty.width - 1) := by omega
-                have hc := Int.natAbs_of_nonneg h0
-                simpa using hc
+                simp
               have haN : a.natAbs = 2 ^ (ty.width - 1) := by
                 have h1 : (a.tdiv b).natAbs ≤ a.natAbs := hbound
                 have h2 : a.natAbs ≤ 2 ^ (ty.width - 1) := hna
@@ -276,7 +274,7 @@ theorem IntType.div_fits {ty : IntType} {a b r : Int} (hw : 0 < ty.width)
         have hmax : ty.maximum = (2 : Int) ^ ty.width - 1 := by
           simp [IntType.maximum, hs]
         rw [hmin, hmax]
-        rw [if_neg hs] at hna
+        rw [ite_eq_right hs] at hna
         have hbgt : 0 < b := by rw [hmin] at hlo_b; omega
         have hnonneg : 0 ≤ a.tdiv b :=
           Int.tdiv_nonneg (by rw [hmin] at hlo_a; exact hlo_a) (by omega)
@@ -342,7 +340,7 @@ theorem IntType.mod_fits {ty : IntType} {a b r : Int} (hw : 0 < ty.width)
         have hmax : ty.maximum = (2 : Int) ^ ty.width - 1 := by
           simp [IntType.maximum, hs]
         rw [hmin, hmax]
-        rw [if_neg hs] at hna
+        rw [ite_eq_right hs] at hna
         have hnonneg : 0 ≤ a.tmod b := by
           rw [hmin] at hlo_a
           exact Int.tmod_nonneg b hlo_a
@@ -562,7 +560,7 @@ theorem evalBinary_ok {op : BinaryOp} {ty : Ty} {a b : Int} {v : Value}
         have hh := hop
         simp only [binaryWellTyped] at hh
         exact (Bool.and_eq_true_iff.mp hh).2
-      simp only [evalBinary, BinaryOp.isComparison, Except.ok.injEq] at h
+      simp only [evalBinary, Except.ok.injEq] at h
       subst h
       exact ⟨rfl, Value.wellFormed_of hcore (bitAndVal_fits hbit a b)⟩
   | or =>
@@ -570,7 +568,7 @@ theorem evalBinary_ok {op : BinaryOp} {ty : Ty} {a b : Int} {v : Value}
         have hh := hop
         simp only [binaryWellTyped] at hh
         exact (Bool.and_eq_true_iff.mp hh).2
-      simp only [evalBinary, BinaryOp.isComparison, Except.ok.injEq] at h
+      simp only [evalBinary, Except.ok.injEq] at h
       subst h
       exact ⟨rfl, Value.wellFormed_of hcore (bitOrVal_fits hbit a b)⟩
   | xor =>
@@ -578,31 +576,31 @@ theorem evalBinary_ok {op : BinaryOp} {ty : Ty} {a b : Int} {v : Value}
         have hh := hop
         simp only [binaryWellTyped] at hh
         exact (Bool.and_eq_true_iff.mp hh).2
-      simp only [evalBinary, BinaryOp.isComparison, Except.ok.injEq] at h
+      simp only [evalBinary, Except.ok.injEq] at h
       subst h
       exact ⟨rfl, Value.wellFormed_of hcore (bitXorVal_fits hbit a b)⟩
   | eq =>
-      simp only [evalBinary, BinaryOp.isComparison, Except.ok.injEq] at h
+      simp only [evalBinary, Except.ok.injEq] at h
       subst h
       exact ⟨rfl, boolPayload_wellFormed _⟩
   | ne =>
-      simp only [evalBinary, BinaryOp.isComparison, Except.ok.injEq] at h
+      simp only [evalBinary, Except.ok.injEq] at h
       subst h
       exact ⟨rfl, boolPayload_wellFormed _⟩
   | lt =>
-      simp only [evalBinary, BinaryOp.isComparison, Except.ok.injEq] at h
+      simp only [evalBinary, Except.ok.injEq] at h
       subst h
       exact ⟨rfl, boolPayload_wellFormed _⟩
   | le =>
-      simp only [evalBinary, BinaryOp.isComparison, Except.ok.injEq] at h
+      simp only [evalBinary, Except.ok.injEq] at h
       subst h
       exact ⟨rfl, boolPayload_wellFormed _⟩
   | gt =>
-      simp only [evalBinary, BinaryOp.isComparison, Except.ok.injEq] at h
+      simp only [evalBinary, Except.ok.injEq] at h
       subst h
       exact ⟨rfl, boolPayload_wellFormed _⟩
   | ge =>
-      simp only [evalBinary, BinaryOp.isComparison, Except.ok.injEq] at h
+      simp only [evalBinary, Except.ok.injEq] at h
       subst h
       exact ⟨rfl, boolPayload_wellFormed _⟩
 
@@ -759,7 +757,7 @@ theorem evalStd_ok {fn : StdFn} {args : List Value} {argTys : List Ty} {ty : Ty}
           | nil =>
               simp only [stdResult?] at hres
               by_cases hti : t.isInt = true
-              · simp only [hti, if_true, Option.some.injEq] at hres
+              · simp only [hti, ite_true, Option.some.injEq] at hres
                 rw [← hres]
                 cases hargs with
                 | cons hx hnil =>
@@ -788,7 +786,7 @@ theorem evalStd_ok {fn : StdFn} {args : List Value} {argTys : List Ty} {ty : Ty}
                       simp only [stdResult?] at hres
                       by_cases hg : t1.isBool = true
                       · by_cases heq : (t2 == t3) = true
-                        · simp only [hg, heq, Bool.and_true, if_true, Option.some.injEq] at hres
+                        · simp only [hg, heq, Bool.and_true, ite_true, Option.some.injEq] at hres
                           rw [← hres]
                           cases hargs with
                           | cons hgv rest =>
@@ -816,7 +814,7 @@ theorem evalStd_ok {fn : StdFn} {args : List Value} {argTys : List Ty} {ty : Ty}
               | nil =>
                   simp only [stdResult?] at hres
                   by_cases heq : (t1 == t2 && t1.isMagnitude) = true
-                  · simp only [heq, if_true, Option.some.injEq] at hres
+                  · simp only [heq, ite_true, Option.some.injEq] at hres
                     rw [← hres]
                     cases hargs with
                     | cons hx rest =>
@@ -841,7 +839,7 @@ theorem evalStd_ok {fn : StdFn} {args : List Value} {argTys : List Ty} {ty : Ty}
               | nil =>
                   simp only [stdResult?] at hres
                   by_cases heq : (t1 == t2 && t1.isMagnitude) = true
-                  · simp only [heq, if_true, Option.some.injEq] at hres
+                  · simp only [heq, ite_true, Option.some.injEq] at hres
                     rw [← hres]
                     cases hargs with
                     | cons hx rest =>
@@ -869,7 +867,7 @@ theorem evalStd_ok {fn : StdFn} {args : List Value} {argTys : List Ty} {ty : Ty}
                   | nil =>
                       simp only [stdResult?] at hres
                       by_cases h1 : (t1 == t2 && t2 == t3 && t2.isMagnitude) = true
-                      · simp only [h1, if_true, Option.some.injEq] at hres
+                      · simp only [h1, ite_true, Option.some.injEq] at hres
                         rw [← hres]
                         cases hargs with
                         | cons hmn rest =>
@@ -894,7 +892,7 @@ theorem evalStd_ok {fn : StdFn} {args : List Value} {argTys : List Ty} {ty : Ty}
               simp only [stdResult?] at hres
               by_cases hk : kt.isInt = true
               · by_cases hall : dts.all (fun t => t == dt) = true
-                · simp only [hk, hall, Bool.and_true, if_true, Option.some.injEq] at hres
+                · simp only [hk, hall, Bool.and_true, ite_true, Option.some.injEq] at hres
                   rw [← hres]
                   cases args with
                   | nil => cases hargs

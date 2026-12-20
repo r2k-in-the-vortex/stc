@@ -364,7 +364,7 @@ def forKeep (current stopVal stepVal : Value) : Bool :=
   else decide (current.value ≤ stopVal.value)
 
 /-- Push a `FOR` body or complete the loop, depending on the bound check. -/
-def forContinue (u : HirUnit) (c : State) (cont : Cont) (rest : List Cont)
+def forContinue (_u : HirUnit) (c : State) (cont : Cont) (rest : List Cont)
     (var : Place) (stopVal stepVal : Value) (body : List Stmt) : Outcome :=
   let current := (c.lookupVar? var.id).getD stopVal
   let keep := forKeep current stopVal stepVal
@@ -464,7 +464,7 @@ def stepStmt (u : HirUnit) (c : State) (s : Stmt) (rest : List Stmt)
           .step { c with
             focus := .expr value
             frames := { f with k := Cont.same (.assign place) lc span :: seqCont :: f.k } :: fr }
-      | .call call callSpan =>
+      | .call call _callSpan =>
           match call with
           | .call callee args innerSpan =>
               match args with
@@ -665,10 +665,10 @@ def stepResume (u : HirUnit) (c : State) : Outcome :=
           | _ => .stuck
 
 /-- Deliver a returned value to the caller. -/
-def stepReturned (u : HirUnit) (c : State) (rv : Option Value) : Outcome :=
+def stepReturned (_u : HirUnit) (c : State) (rv : Option Value) : Outcome :=
   match c.frames with
   | [] => .stuck
-  | f :: fr =>
+  | f :: _fr =>
       match f.k with
       | [] => .step { c with focus := .resume }
       | cont :: _ =>
