@@ -1,3 +1,5 @@
+/- Optional compiler verification. Emit with --with-hir before building this proof.
+The default application build checks only Specification. -/
 import Generated.P_SCALE
 
 open Generated.P_SCALE Stc.Application Stc.Sem Verification.Semantics

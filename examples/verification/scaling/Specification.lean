@@ -1,3 +1,5 @@
+/- Default application proof against the generated run definition.
+Agreement is optional and belongs to compiler verification. -/
 import Generated.P_SCALE
 
 open Generated.P_SCALE Stc.Application

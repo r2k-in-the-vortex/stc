@@ -11,4 +11,8 @@ lean_lib Generated where
 
 @[default_target]
 lean_lib Scaling where
-  roots := #[`Specification, `Agreement]
+  roots := #[`Specification]
+
+-- Optional compiler agreement proof. The default builds only Specification.
+lean_lib CompilerVerification where
+  roots := #[`Agreement]

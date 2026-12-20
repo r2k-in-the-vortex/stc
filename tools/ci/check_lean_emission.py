@@ -74,14 +74,32 @@ def comparisons(directory):
 
 
 def main():
-    subprocess.run([STC, "emit-lean", *SOURCES, PROJECT / "driver.st"], cwd=ROOT, check=True)
-    subprocess.run(["lake", "build", "Scaling", "Generated"], cwd=PROJECT, check=True)
+    # Reproduce the application walkthrough without any optional modules.
+    subprocess.run([STC, "emit-lean", "--pou", "Scale", SOURCES[0], PROJECT / "driver.st"],
+                   cwd=ROOT, check=True)
+    subprocess.run(["lake", "build"], cwd=PROJECT, check=True)
+    subprocess.run(["lake", "env", "lean", "Checks.lean"], cwd=PROJECT, check=True)
+
+    # Compiler verification additionally exercises the interpreter and probes.
+    subprocess.run([STC, "emit-lean", "--with-hir", *SOURCES, PROJECT / "driver.st"],
+                   cwd=ROOT, check=True)
+    subprocess.run(["lake", "build", "Scaling", "CompilerVerification", "Generated"], cwd=PROJECT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         checks = comparisons(directory)
         compile_and_run(directory, "PROGRAM Main\nVAR y : DINT; END_VAR\n"
                         "y := Faulty(DINT#2147483647);\nEND_PROGRAM\n", trap=True)
-        prelude = (PROJECT / "Checks.lean").read_text(encoding="utf-8")
+        imports = "import Agreement\n" + "".join(
+            f"import Generated.P_{fn.upper()}\n" for fn in [*VECTORS, "Faulty"]
+        )
+        prelude = imports + (PROJECT / "Checks.lean").read_text(encoding="utf-8")
+        prelude += """
+open Generated
+#print axioms Scaling.agreement
+example : P_FAULTY.run 2147483647 = .error .overflow := by rfl
+example : P_FAULTY.core 2147483647 = some (.error .overflow) := by rfl
+example : P_ADJUST.run (-2147483648) = .error .overflow := by rfl
+"""
         result = subprocess.run(["lake", "env", "lean", "--stdin"], cwd=PROJECT,
                                 input=prelude + "\n" + checks, text=True,
                                 encoding="utf-8", stdout=subprocess.PIPE)
