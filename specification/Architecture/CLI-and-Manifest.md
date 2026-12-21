@@ -139,7 +139,7 @@ JSON `bindings` lists all peers. An empty
 
 Future commands (not v1): `stc doc`.
 
-#### Selective Lean emission (D-294, D-295)
+#### Selective Lean emission (D-294, D-295, D-297)
 
 `stc verify --coverage` analyzes a project or explicit ST files and lists source
 POUs with eligibility or an exclusion reason and source byte range. A valid
@@ -148,11 +148,20 @@ mixed project succeeds. Eligibility describes translation support only.
 `stc emit-lean` generates the supported subset or the roots selected by repeated
 `--pou` options. Use a qualified name or an unambiguous short name. Invalid
 projects, unknown or excluded requested roots, empty emission and write errors
-fail. Neither command invokes Lean. Phase 1a accepts leaf functions with BOOL
-and DINT inputs, locals, assignments, IF, comparisons, Boolean guards and
-checked integer addition, subtraction, negation, multiplication and division.
-Calls, global access, indirect access, other scalar types, loops and stateful
-POUs are excluded. The report traces excluded function calls to their cause.
+fail. Neither command invokes Lean. Each selected root includes its reachable
+helpers once in dependency order. The report traces exclusions back to their
+source, including recursive calls and access to mutable globals.
+
+Eligible pure functions use required inputs, scalar aliases, resolved constants,
+locals, assignments, IF, comparisons and Boolean guards. Acyclic calls evaluate
+inputs in source order before binding named or positional arguments. Supported
+scalars include BOOL, signed and unsigned integers of 8, 16, 32 and 64 bits,
+and BYTE through LWORD. Integer operations include checked arithmetic, MOD
+and integer conversions. Bit strings support AND, OR, XOR and NOT. Exact
+standard functions include ABS, binary MIN/MAX, LIMIT, SEL and MUX. Ordinary
+argument evaluation is eager even for unselected SEL and MUX inputs.
+Boolean AND and OR short-circuit. Default arguments, reference or output
+parameters, shifts, rotates, loops, stateful POUs and floats are excluded.
 
 Default emission provides the direct `run` definition. It uses quoted Lean
 identifiers to retain ST names and adds a prime to avoid shadowing helpers.
@@ -164,9 +173,12 @@ Successful emission replaces the disposable `target/stc/lean/Generated/` tree
 under the project root or the working directory for explicit files.
 `target/stc/lean/manifest.json` records the format version, compiler and
 semantics versions, HIR dump digest, source digests, qualified names, spans,
-module paths and output digests. Stop on failure before importing any files.
+module paths, direct `dependencies` and output digests. Regenerate after
+editing a helper and rebuild the proof to refresh imported dependencies.
+Stop on failure before importing any files.
 Proofs belong in a separate Lake project. See the
-[scaler walkthrough](../../examples/verification/scaling/README.md).
+[scaler walkthrough](../../examples/verification/scaling/README.md) and
+[composed sensor library](../../examples/verification/sensor/README.md).
 
 ### 1.2 Common options
 

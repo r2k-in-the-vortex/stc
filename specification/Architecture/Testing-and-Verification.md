@@ -643,6 +643,15 @@ The debug suite also covers the externally fixed contracts of D-173–D-179:
 Floating-point transcendentals, platform libm behavior, and NaN/infinity edge cases are **not**
 proved; they are tested against high-precision reference vectors with documented tolerances.
 
+Application proofs use the [selective emitter](CLI-and-Manifest.md#selective-lean-emission-d-294-d-295-d-297).
+The Lean CI job checks the [scaler](../../examples/verification/scaling/README.md)
+and the [sensor library](../../examples/verification/sensor/README.md) first
+against their mathematical specifications, then with optional reference HIR.
+The sensor checks change a helper, verify that its caller observes the edit,
+inspect the width of checked LLVM products and compare concrete results and
+traps against compiled scans. Agreement covers the generated definitions and
+reference interpreter. The compiled comparisons cover the tested inputs.
+
 ### 5.2 Lean project
 
 ```text

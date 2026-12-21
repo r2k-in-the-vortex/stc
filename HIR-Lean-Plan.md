@@ -231,7 +231,7 @@ unrelated failure. Record the failure even if a rerun passes.
 | --- | --- | --- | --- | --- | --- |
 | 0 | Accepted | 2026-12-16 | `fdb429e` | [49957575672](https://github.com/r2k-in-the-vortex/stc/actions/runs/49957575672) | Owner approval 2026-12-16, D-293–296 |
 | 1a | Accepted by owner, CI exception below | 2026-12-20 | `39595cc` | [50694527256](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256) | [Walkthrough](examples/verification/scaling/README.md) and owner acceptance |
-| 1b | Scope approved 2026-12-20, implementation pending | — | — | — | [Owner decisions](#phase-1b-owner-decisions), D-297 |
+| 1b | In progress, initializer question open | — | — | — | [Owner decisions](#phase-1b-owner-decisions), D-297 |
 | 2 | State-machine extension | — | — | — | — |
 | 3 | Scan extension | — | — | — | — |
 | 4 | Collections extension | — | — | — | — |
@@ -355,6 +355,25 @@ work. Check source-order evaluation before formal binding with two competing
 traps. Keep `Specification` as the default Lake target and `Agreement` in the
 optional compiler build. No new release or integration decision is needed
 to start Phase 1b.
+
+#### Phase 1b implementation evidence
+
+- [Baseline CI](https://github.com/r2k-in-the-vortex/stc/actions/runs/50698109954)
+  passed at `bd80919` before implementation.
+- The [sensor walkthrough](examples/verification/sensor/README.md) selects
+  `ScaleSensor` and emits `ClampRaw` and `ConvertCounts` once each. Local
+  specification and optional agreement builds passed with warnings treated
+  as errors. Re-emission preserved the proof files and generated module hash.
+- The compiler checks passed 91 comparisons including eight traps. The
+  16-bit product trapped on input 7 and the 32-bit version returned 17.
+  Changing the helper multiplier to 11000 changed the root result to 18
+  without changing the root definition. The original 34 scaler comparisons
+  still pass. Eleven CLI tests covered 699 of 731 emitter lines.
+- **Open Q1 clarification.** The existing frontend accepts constant
+  conversion calls in initializers but rejects a user-defined call such as
+  `Sensor.Times(raw)` with `STC-E-CONST-001` before either backend runs.
+  Decide whether to keep the current language boundary or extend it.
+  Calls in assignments and initializers that reach typed HIR are supported.
 
 ### 2. Readable state machines
 
