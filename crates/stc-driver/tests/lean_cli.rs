@@ -149,7 +149,7 @@ fn invalid_empty_and_unmanaged_outputs_fail_closed() {
     p.invoke(&["verify", "--coverage", "main.st"], false);
     fs::write(
         p.0.join("main.st"),
-        "FUNCTION F : INT F := INT#5; END_FUNCTION",
+        "FUNCTION F : REAL F := 5.0; END_FUNCTION",
     )
     .unwrap();
     p.invoke(&["verify", "--coverage", "main.st"], true);
@@ -239,22 +239,192 @@ fn supported_operators_and_out_of_scope_constructs_are_distinguished() {
         ),
     );
     let report = p.invoke(&["verify", "--coverage", "main.st"], true);
-    for name in ["WIDE", "OUTER", "LOOPING", "WITHCALL", "WITHMOD"] {
-        assert!(report.contains(&format!("{name} excluded")), "{report}");
+    for name in ["WIDE", "OUTER", "WITHCALL", "WITHMOD"] {
+        assert!(report.contains(&format!("{name} eligible")), "{report}");
     }
+    assert!(report.contains("LOOPING excluded"), "{report}");
     p.invoke(&["emit-lean", "main.st"], true);
     let manifest = p.manifest();
     let entries = manifest["functions"].as_array().unwrap();
-    assert_eq!(entries.len(), 4);
-    for (entry, name) in entries
-        .iter()
-        .zip(["ADJUST", "FAULTY", "GUARDED", "TOGGLE"])
-    {
-        assert_eq!(entry["name"], name);
+    assert_eq!(entries.len(), 8);
+    for entry in entries {
         assert!(
             p.0.join("target/stc/lean")
                 .join(entry["path"].as_str().unwrap())
                 .exists()
         );
     }
+}
+
+#[test]
+fn composed_selection_tracks_reachable_helpers_and_transitive_exclusions() {
+    let p = Project::new(
+        "graph",
+        "
+        VAR_GLOBAL sensorInput : DINT; END_VAR
+        FUNCTION Unrelated : BOOL Unrelated := TRUE; END_FUNCTION
+        FUNCTION FilterA : DINT VAR_INPUT raw : DINT; END_VAR
+            FilterA := Normalize(raw);
+        END_FUNCTION
+        FUNCTION FilterB : DINT VAR_INPUT raw : DINT; END_VAR
+            FilterB := Normalize(raw);
+        END_FUNCTION
+        FUNCTION Sample : DINT VAR_INPUT raw : DINT; END_VAR
+            Sample := FilterA(raw) + FilterB(raw);
+        END_FUNCTION",
+    );
+    let helper = "FUNCTION Normalize : DINT VAR_INPUT raw : DINT; END_VAR
+                  Normalize := raw + 1; END_FUNCTION";
+    let file = p.0.join("normalize.st");
+    fs::write(&file, helper).unwrap();
+    let args = ["emit-lean", "main.st", "normalize.st", "--pou", "Sample"];
+    p.invoke(&args, true);
+    let before = p.manifest();
+    let names: std::collections::BTreeSet<_> = before["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["FILTERA", "FILTERB", "NORMALIZE", "SAMPLE"].into());
+    assert_eq!(before["functions"].as_array().unwrap().len(), 4);
+    fs::write(&file, helper.replace("+ 1", "+ 2")).unwrap();
+    p.invoke(&args, true);
+    let after = p.manifest();
+    assert_ne!(before["functions"], after["functions"]);
+    fs::write(&file, helper.replace("raw + 1", "sensorInput")).unwrap();
+    let report = p.invoke(&["verify", "--coverage", "main.st", "normalize.st"], true);
+    assert!(report.contains("UNRELATED eligible"), "{report}");
+    assert!(
+        report.contains("SAMPLE -> FILTERA -> NORMALIZE")
+            || report.contains("SAMPLE -> FILTERB -> NORMALIZE"),
+        "{report}"
+    );
+    assert!(report.contains("normalize.st"), "{report}");
+    p.invoke(&args, false);
+    assert_eq!(p.manifest(), after);
+    p.invoke(&["emit-lean", "main.st", "normalize.st"], true);
+    assert_eq!(p.manifest()["functions"].as_array().unwrap().len(), 1);
+    assert!(!p.0.join("target/stc/lean/Generated/P_SAMPLE.lean").exists());
+}
+
+#[test]
+fn namespaced_calls_use_aliases_and_constants() {
+    let p = Project::new(
+        "init",
+        "
+        TYPE Counts : DINT; END_TYPE
+        VAR_GLOBAL CONSTANT Gain : DINT := 5; END_VAR
+        NAMESPACE Sensor
+        FUNCTION Times : DINT VAR_INPUT v : DINT; END_VAR
+            Times := v * Gain;
+        END_FUNCTION
+        END_NAMESPACE
+        FUNCTION ReadScaled : Counts VAR_INPUT raw : Counts; END_VAR
+        VAR value : DINT := INT_TO_DINT(INT#7); END_VAR
+            value := Sensor.Times(raw);
+            ReadScaled := value;
+        END_FUNCTION",
+    );
+    p.invoke(&["check", "main.st"], true);
+    p.invoke(&["emit-lean", "--pou", "ReadScaled", "main.st"], true);
+    let source =
+        fs::read_to_string(p.0.join("target/stc/lean/Generated/P_READSCALED.lean")).unwrap();
+    assert!(
+        source.contains("import Generated.P_SENSOR.P_TIMES"),
+        "{source}"
+    );
+    assert_eq!(p.manifest()["functions"].as_array().unwrap().len(), 2);
+
+    // The frontend folds conversion calls in declarations. A runtime call
+    // there must receive the same diagnostic on all three driver paths.
+    let path = p.0.join("main.st");
+    let source = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        source.replace("INT_TO_DINT(INT#7)", "Sensor.Times(raw)"),
+    )
+    .unwrap();
+    for args in [
+        &["check", "main.st"][..],
+        &["verify", "--coverage", "main.st"],
+        &["emit-lean", "main.st"],
+    ] {
+        let message = p.invoke(args, false);
+        assert!(message.contains("STC-E-CONST-001"), "{message}");
+    }
+}
+
+#[test]
+fn cycles_and_deferred_operations_do_not_block_the_sensor_root() {
+    let p = Project::new(
+        "cycles",
+        include_str!("../../../examples/verification/sensor/main.st"),
+    );
+    fs::write(
+        p.0.join("others.st"),
+        "
+        FUNCTION FirstFn : DINT VAR_INPUT n : DINT; END_VAR FirstFn := SecondFn(n); END_FUNCTION
+        FUNCTION SecondFn : DINT VAR_INPUT n : DINT; END_VAR SecondFn := FirstFn(n); END_FUNCTION
+        FUNCTION DefaultArg : DINT VAR_INPUT n : DINT := 5; END_VAR DefaultArg := n; END_FUNCTION
+        FUNCTION Shifted : WORD VAR_INPUT n : WORD; END_VAR Shifted := SHL(n, 1); END_FUNCTION
+        FUNCTION AsBool : BOOL VAR_INPUT n : INT; END_VAR AsBool := INT_TO_BOOL(n); END_FUNCTION
+        FUNCTION Modes : BOOL VAR_INPUT b : BOOL; END_VAR Modes := SEL(b,FALSE,TRUE); END_FUNCTION
+    ",
+    )
+    .unwrap();
+    let report = p.invoke(&["verify", "--coverage", "main.st", "others.st"], true);
+    for name in ["FIRSTFN", "SECONDFN", "DEFAULTARG", "SHIFTED", "ASBOOL"] {
+        assert!(report.contains(&format!("{name} excluded")), "{report}");
+    }
+    assert!(
+        report.contains("FIRSTFN -> SECONDFN -> FIRSTFN: recursive call"),
+        "{report}"
+    );
+    assert!(report.contains("MODES eligible"), "{report}");
+    p.invoke(
+        &[
+            "emit-lean",
+            "main.st",
+            "others.st",
+            "--with-hir",
+            "--pou",
+            "ScaleSensor",
+            "--pou",
+            "ClampRaw",
+        ],
+        true,
+    );
+    let manifest = p.manifest();
+    let entries = manifest["functions"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[2]["name"], "SCALESENSOR");
+    assert_eq!(
+        entries[2]["dependencies"],
+        serde_json::json!(["CLAMPRAW", "CONVERTCOUNTS"])
+    );
+}
+
+#[test]
+fn compiler_probes_emit_forwarders_and_checked_operations() {
+    let probes = include_str!("../../../examples/verification/sensor/probes.st");
+    let p = Project::new("probes",&format!("{probes}
+        FUNCTION Mask : WORD VAR_INPUT x : WORD; END_VAR Mask := ((NOT x) OR x) XOR (x AND x); END_FUNCTION
+        FUNCTION Route : BOOL VAR_INPUT x : BOOL; END_VAR Route := SEL(x, FALSE, TRUE); END_FUNCTION
+        FUNCTION OuterCall : DINT VAR_INPUT x : DINT; END_VAR OuterCall := Reordered(x); END_FUNCTION
+    "));
+    p.invoke(&["emit-lean", "--with-hir", "main.st"], true);
+    let generated = p.0.join("target/stc/lean/Generated");
+    for name in [
+        "P_MASK",
+        "P_ROUTE",
+        "P_SELECTINDEX",
+        "P_REMAINDER",
+        "P_MAGNITUDE",
+    ] {
+        assert!(generated.join(format!("{name}.lean")).is_file(), "{name}");
+    }
+    let outer = fs::read_to_string(generated.join("P_OUTERCALL.lean")).unwrap();
+    assert!(outer.contains("Generated.P_REORDERED.adapter0"), "{outer}");
+    assert!(outer.contains("Generated.P_REORDERED.hirAt"), "{outer}");
 }

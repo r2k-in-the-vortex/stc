@@ -1,0 +1,14 @@
+FUNCTION ClampRaw : DINT
+VAR_INPUT raw : DINT; END_VAR
+    ClampRaw := LIMIT(DINT#0, raw, DINT#4095);
+END_FUNCTION
+
+FUNCTION ConvertCounts : DINT
+VAR_INPUT counts : UINT; END_VAR
+    ConvertCounts := UDINT_TO_DINT((UINT_TO_UDINT(counts) * UDINT#10000) / UDINT#4095);
+END_FUNCTION
+
+FUNCTION ScaleSensor : DINT
+VAR_INPUT raw : DINT; END_VAR
+    ScaleSensor := ConvertCounts(DINT_TO_UINT(ClampRaw(raw)));
+END_FUNCTION

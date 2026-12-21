@@ -87,7 +87,7 @@ fn execute(
         }
         let id = DefId::new(index as u32);
         let qualified = name(hir, id);
-        let output = generate(hir, id, &qualified, with_hir);
+        let output = generate(hir, id, &qualified);
         if functions
             .insert(qualified.clone(), (def.span, output))
             .is_some()
@@ -112,36 +112,55 @@ fn execute(
             _ => return Err(format!("ambiguous POU {root}, use a qualified name")),
         }
     }
-    let mut files = BTreeMap::new();
-    let mut entries = Vec::new();
+    let mut included = Vec::new();
     let mut rejected = false;
-    for (qualified, (span, result)) in functions {
-        let requested = selected.contains(&qualified);
+    let mut eligible = BTreeSet::new();
+    for (qualified, (span, _)) in &functions {
+        if !roots.is_empty() && !selected.contains(qualified) {
+            continue;
+        }
         let src = sources.file_path(span.file).unwrap_or_default();
-        match result {
-            Err(error) => {
-                let path = exclusion_path(hir, &qualified, error, sources);
+        match closure(&functions, qualified, sources, &eligible) {
+            Err(path) => {
                 if command == Command::Verify {
                     println!("{qualified} excluded  {path}");
-                } else if requested || roots.is_empty() {
+                } else {
                     eprintln!("{qualified} excluded  {path}");
                 }
-                rejected |= requested;
+                rejected |= selected.contains(qualified);
             }
-            Ok(_) if command == Command::Verify => {
-                println!("{qualified} eligible  {src}:{}..{}", span.start, span.end)
+            Ok(order) => {
+                eligible.extend(order.iter().cloned());
+                if command == Command::Verify {
+                    println!("{qualified} eligible  {src}:{}..{}", span.start, span.end)
+                } else {
+                    included.extend(order);
+                }
             }
-            Ok(content) if requested || roots.is_empty() => {
-                let module = module(&qualified);
-                let path = format!("{}.lean", module.replace('.', "/"));
-                entries.push(
-                    json!({"name":qualified,"module":module,"path":path,"sha256":digest(&content),
-                    "span":{"file":src,"start":span.start,"end":span.end}}),
-                );
-                files.insert(path, content);
-            }
-            _ => {}
         }
+    }
+    let mut files = BTreeMap::new();
+    let mut entries = Vec::new();
+    for qualified in included {
+        let (span, Ok(unit)) = &functions[&qualified] else {
+            unreachable!()
+        };
+        let src = sources.file_path(span.file).unwrap_or_default();
+        // Only reference emission needs a complete index table per root.
+        let order = if with_hir && !unit.calls.is_empty() {
+            closure(&functions, &qualified, sources, &BTreeSet::new())?
+        } else {
+            vec![qualified.clone()]
+        };
+        let content = unit.render(&functions, &order, with_hir);
+        let module = module(&qualified);
+        let path = format!("{}.lean", module.replace('.', "/"));
+        entries.push(
+            json!({"name":qualified,"module":module,"path":path,"sha256":digest(&content),
+            "dependencies":unit.dependencies(),
+            "span":{"file":src,"start":span.start,"end":span.end}}),
+        );
+        files.insert(path, content);
     }
     if command == Command::Verify {
         return Ok(());
@@ -247,69 +266,192 @@ fn install_modules(stage: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 #[derive(Debug)]
-struct Exclusion(Span, String, Option<DefId>);
+struct Exclusion(Span, String);
 type Check<T> = Result<T, Exclusion>;
 fn exclude<T>(span: Span, reason: &str) -> Check<T> {
-    Err(Exclusion(span, reason.into(), None))
+    Err(Exclusion(span, reason.into()))
 }
 
-fn exclusion_path(h: &HirCrate, start: &str, mut error: Exclusion, sources: &SourceMap) -> String {
-    let mut chain = vec![start.to_owned()];
-    while let Some(id) = error.2 {
-        let target = name(h, id);
-        if chain.contains(&target) {
-            chain.push(target);
-            error.1 = "recursive call".into();
-            break;
+type Functions = BTreeMap<String, (Span, Check<Unit>)>;
+
+struct Call {
+    target: String,
+    adapter: Option<String>,
+}
+
+struct Unit {
+    direct: String,
+    reference: String,
+    calls: Vec<Call>,
+    wrapper: Option<String>,
+}
+
+// Use an explicit traversal stack. A long chain of acyclic functions need
+// not fit on the host call stack. The first failing path explains the root.
+fn closure(
+    functions: &Functions,
+    root: &str,
+    sources: &SourceMap,
+    eligible: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let mut done = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    let mut path = Vec::new();
+    let mut stack = vec![(root, false)];
+    let mut order = Vec::new();
+    while let Some((key, exit)) = stack.pop() {
+        if exit {
+            order.push(key.to_owned());
+            active.remove(key);
+            path.pop();
+            done.insert(key);
+            continue;
         }
-        chain.push(target.clone());
-        match generate(h, id, &target, false) {
-            Ok(_) => break,
-            Err(next) => error = next,
+        if done.contains(key) || eligible.contains(key) {
+            continue;
+        }
+        path.push(key);
+        let Some((span, item)) = functions.get(key) else {
+            return Err(format!("{}: unavailable function", path.join(" -> ")));
+        };
+        let failure = |pos: Span, reason: &str| {
+            format!(
+                "{}: {} at {}:{}..{}",
+                path.join(" -> "),
+                reason,
+                sources.file_path(pos.file).unwrap_or_default(),
+                pos.start,
+                pos.end
+            )
+        };
+        if !active.insert(key) {
+            return Err(failure(*span, "recursive call"));
+        }
+        let unit = item.as_ref().map_err(|e| failure(e.0, &e.1))?;
+        stack.push((key, true));
+        for call in unit.calls.iter().rev() {
+            stack.push((&call.target, false));
         }
     }
-    format!(
-        "{}: {} at {}:{}..{}",
-        chain.join(" -> "),
-        error.1,
-        sources.file_path(error.0.file).unwrap_or_default(),
-        error.0.start,
-        error.0.end
-    )
+    Ok(order)
+}
+
+impl Unit {
+    fn dependencies(&self) -> BTreeSet<&str> {
+        self.calls.iter().map(|c| c.target.as_str()).collect()
+    }
+
+    fn render(&self, functions: &Functions, order: &[String], with_hir: bool) -> String {
+        let root = order.last().unwrap();
+        let namespace = module(root);
+        let mut text = String::new();
+        for dep in self.dependencies() {
+            writeln!(text, "import {}", module(dep)).unwrap();
+        }
+        text.push_str(&self.direct);
+        if with_hir {
+            text.push_str(&self.reference);
+            if !self.calls.is_empty() {
+                // Link a table local to this root. Imported HIR bodies take
+                // their callee indices as arguments, so unrelated roots and
+                // diamond-shaped imports cannot change a call's destination.
+                let keys = std::iter::once(root)
+                    .chain(&order[..order.len() - 1])
+                    .collect::<Vec<_>>();
+                let indices: BTreeMap<_, _> =
+                    keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+                let mut helpers = Vec::new();
+                let mut adapters = Vec::new();
+                for key in &keys {
+                    let unit = functions[*key].1.as_ref().unwrap();
+                    let prefix = if *key == root {
+                        String::new()
+                    } else {
+                        format!("{}.", module(key))
+                    };
+                    let mut body = format!(
+                        "{prefix}{}",
+                        if unit.calls.is_empty() {
+                            "hir"
+                        } else {
+                            "hirAt"
+                        }
+                    );
+                    for (i, call) in unit.calls.iter().enumerate() {
+                        let target = indices[&call.target];
+                        let idx = if call.adapter.is_some() {
+                            adapters.push(format!("{prefix}adapter{i} {target}"));
+                            keys.len() + adapters.len() - 1
+                        } else {
+                            target
+                        };
+                        write!(body, " {idx}").unwrap();
+                    }
+                    if *key == root {
+                        writeln!(text, "\ndef hir : Stc.Hir.Function := {body}").unwrap();
+                    } else {
+                        helpers.push(body);
+                    }
+                }
+                helpers.extend(adapters);
+                writeln!(
+                    text,
+                    "\ndef helpers : List Stc.Hir.Function := [{}]",
+                    helpers.join(", ")
+                )
+                .unwrap();
+            }
+            if let Some(arg) = &self.wrapper {
+                let run = if self.calls.is_empty() {
+                    "runDInt hir"
+                } else {
+                    "runComposed hir helpers"
+                };
+                writeln!(text, "\ndef core ({arg} : Int) : Option (Except Stc.Application.Trap Int) := Stc.Application.{run} {arg}").unwrap();
+            }
+        }
+        writeln!(text, "\nend {namespace}").unwrap();
+        text
+    }
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Scalar {
     Bool,
-    Dint,
+    Int(u8, bool),
+    Bits(u8),
 }
 impl Scalar {
+    const DINT: Self = Self::Int(32, true);
     fn lean(self) -> &'static str {
+        if self == Self::Bool { "Bool" } else { "Int" }
+    }
+    fn core(self) -> String {
         match self {
-            Self::Bool => "Bool",
-            Self::Dint => "Int",
+            Self::Bool => ".bool".into(),
+            Self::Int(w, s) => format!(".int {w} {s}"),
+            Self::Bits(w) => format!(".bits {w}"),
         }
     }
-    fn core(self) -> &'static str {
-        match self {
-            Self::Bool => ".bool",
-            Self::Dint => ".int 32 true",
+    fn operation(self, method: &str) -> String {
+        if self == Self::DINT {
+            format!("Stc.Application.{method}")
+        } else {
+            format!("(Stc.Hir.Ty{}).layout.{method}", self.core())
         }
     }
     fn zero(self) -> &'static str {
-        match self {
-            Self::Bool => "false",
-            Self::Dint => "0",
-        }
+        if self == Self::Bool { "false" } else { "0" }
     }
 }
 fn scalar(h: &HirCrate, id: TyId, span: Span) -> Check<Scalar> {
-    match h.types.get(id) {
+    match *h.types.get(id) {
         Ty::Bool => Ok(Scalar::Bool),
         Ty::Int(IntTy {
-            signed: true,
-            width: 32,
-        }) => Ok(Scalar::Dint),
+            width: w @ (8 | 16 | 32 | 64),
+            signed,
+        }) => Ok(Scalar::Int(w, signed)),
+        Ty::BitString(w @ (8 | 16 | 32 | 64)) => Ok(Scalar::Bits(w)),
         _ => exclude(span, &format!("unsupported type {}", h.type_name(id))),
     }
 }
@@ -320,13 +462,13 @@ fn scalar(h: &HirCrate, id: TyId, span: Span) -> Check<Scalar> {
 fn binder(name: &str) -> String {
     let suffix = match name {
         "Stc" | "Int" | "Bool" | "decide" | "pure" | "true" | "false" | "hir" | "Except"
-        | "Option" => "'",
+        | "Option" | "Generated" | "helpers" => "'",
         _ => "",
     };
     format!("«{name}{suffix}»")
 }
 
-fn generate(h: &HirCrate, id: DefId, qualified: &str, with_hir: bool) -> Check<String> {
+fn generate(h: &HirCrate, id: DefId, qualified: &str) -> Check<Unit> {
     let def = &h.defs[id.index()];
     let DefKind::Function {
         result: Some(result),
@@ -336,16 +478,17 @@ fn generate(h: &HirCrate, id: DefId, qualified: &str, with_hir: bool) -> Check<S
     else {
         return exclude(
             def.span,
-            "only leaf functions with a result and body are supported",
+            "only functions with a result and body are supported",
         );
     };
     let body = &h.bodies[body.index()];
     let output = binder(h.interner.text(def.name.expect("named function")));
-    let ctx = Context {
+    let mut ctx = Context {
         h,
         body,
         params,
         output: &output,
+        calls: Vec::new(),
     };
     let result = scalar(h, *result, def.span)?;
     let namespace = module(qualified);
@@ -360,8 +503,15 @@ fn generate(h: &HirCrate, id: DefId, qualified: &str, with_hir: bool) -> Check<S
         let ty = scalar(h, p.ty, p.span)?;
         let arg = binder(h.interner.text(p.name));
         write!(direct, " ({arg} : {})", ty.lean()).unwrap();
-        if ty == Scalar::Dint {
+        if ty == Scalar::DINT {
             writeln!(bindings, "  let {arg} ← Stc.Application.input {arg}").unwrap();
+        } else if ty != Scalar::Bool {
+            writeln!(
+                bindings,
+                "  let {arg} ← Stc.Application.checkInput ({}) {arg}",
+                ty.core()
+            )
+            .unwrap();
         }
         core_params.push(format!(
             "⟨{:?}, {}, s⟩",
@@ -405,24 +555,41 @@ fn generate(h: &HirCrate, id: DefId, qualified: &str, with_hir: bool) -> Check<S
     }
     let (stmts, core) = ctx.block(&body.stmts, 1)?;
     writeln!(direct, "{stmts}  return {output}").unwrap();
-    if !with_hir {
-        return Ok(format!("{direct}\nend {namespace}\n"));
+    let calls = ctx.calls;
+    let mut reference = "\n-- Optional compiler verification. Application proofs use run.\ndef s : Stc.Syntax.Span := ⟨⟨0⟩, 0, 0⟩\n".to_owned();
+    for (i, call) in calls.iter().enumerate() {
+        if let Some(body) = &call.adapter {
+            writeln!(
+                reference,
+                "\ndef adapter{i} (target : Nat) : Stc.Hir.Function :=\n  {body}"
+            )
+            .unwrap();
+        }
     }
-    let mut text = format!(
-        "{direct}\n-- Optional compiler verification. Application proofs use run.\ndef s : Stc.Syntax.Span := ⟨⟨0⟩, 0, 0⟩\n\ndef hir : Stc.Hir.Function :=\n  ⟨{qualified:?}, some ({}), [{}], [{}],\n    {core}, s⟩\n",
-        result.core(),
-        core_params.join(", "),
-        locals.join(", ")
-    );
-    if result == Scalar::Dint
+    let decl = if calls.is_empty() {
+        "hir".into()
+    } else {
+        let names = (0..calls.len())
+            .map(|i| format!("idx{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("hirAt ({names} : Nat)")
+    };
+    writeln!(reference, "\ndef {decl} : Stc.Hir.Function :=\n  ⟨{qualified:?}, some ({}), [{}], [{}],\n    {core}, s⟩", result.core(), core_params.join(", "), locals.join(", ")).unwrap();
+    let wrapper = if result == Scalar::DINT
         && params.len() == 1
-        && scalar(h, h.param(params[0]).ty, def.span)? == Scalar::Dint
+        && scalar(h, h.param(params[0]).ty, def.span)? == Scalar::DINT
     {
-        let arg = binder(h.interner.text(h.param(params[0]).name));
-        writeln!(text, "\ndef core ({arg} : Int) : Option (Except Stc.Application.Trap Int) := Stc.Application.runDInt hir {arg}").unwrap();
-    }
-    writeln!(text, "\nend {namespace}").unwrap();
-    Ok(text)
+        Some(binder(h.interner.text(h.param(params[0]).name)))
+    } else {
+        None
+    };
+    Ok(Unit {
+        direct,
+        reference,
+        calls,
+        wrapper,
+    })
 }
 
 struct Context<'a> {
@@ -430,6 +597,7 @@ struct Context<'a> {
     body: &'a Body,
     params: &'a [ParamId],
     output: &'a str,
+    calls: Vec<Call>,
 }
 
 type Pair = (String, String);
@@ -464,57 +632,207 @@ impl Context<'_> {
         exclude(e.span, "nonlocal or indirect variable access")
     }
 
-    fn expr(&self, id: ExprId, depth: usize) -> Check<Pair> {
+    fn expr(&mut self, id: ExprId, depth: usize) -> Check<Pair> {
         let e = self.h.expr(id);
         if depth > 128 {
             return exclude(e.span, "expression nesting limit");
         }
         let ty = scalar(self.h, e.ty, e.span)?;
-        let next = |id| self.expr(id, depth + 1);
         match &e.kind {
             ExprKindHir::Literal(l) => {
                 let (d, n) = match l.value {
                     ConstValue::Bool(b) => (b.to_string(), i128::from(b)),
-                    ConstValue::Int(n) if i32::try_from(n).is_ok() => (format!("({n} : Int)"), n),
+                    ConstValue::Int(n) => (format!("({n} : Int)"), n),
                     _ => return exclude(e.span, "unsupported literal"),
                 };
                 Ok((d, format!(".literal ⟨{}, {n}⟩ s", ty.core())))
+            }
+            ExprKindHir::Place(PlaceHir::Global(g)) => {
+                let DefKind::Global {
+                    constant: true,
+                    init: Some(init),
+                    at: None,
+                    io: None,
+                    ..
+                } = self.h.defs[g.index()].kind
+                else {
+                    return exclude(e.span, "nonlocal or indirect variable access");
+                };
+                if !matches!(self.h.expr(init).kind, ExprKindHir::Literal(_)) {
+                    return exclude(e.span, "unresolved global constant");
+                }
+                self.expr(init, depth + 1)
             }
             ExprKindHir::Place(_) => {
                 let (d, c) = self.place(id)?;
                 Ok((d, format!(".var ({c}) s")))
             }
             ExprKindHir::Unary { op, operand } => {
-                let (v, c) = next(*operand)?;
+                let (v, c) = self.expr(*operand, depth + 1)?;
                 let (d, op) = match op {
                     UnOp::Plus => (v, "pos"),
-                    UnOp::Neg => (format!("(← Stc.Application.neg {v})"), "neg"),
+                    UnOp::Neg => (format!("(← {} {v})", ty.operation("neg")), "neg"),
+                    UnOp::Not if ty != Scalar::Bool => {
+                        (format!("(Stc.Sem.bitNotVal ({}) {v})", ty.core()), "not")
+                    }
                     UnOp::Not => (format!("(!{v})"), "not"),
                 };
                 Ok((d, format!(".unary .{op} ({c}) s")))
             }
             ExprKindHir::Binary { op, lhs, rhs } => {
-                let (a, ac) = next(*lhs)?;
-                let (b, bc) = next(*rhs)?;
+                let (a, ac) = self.expr(*lhs, depth + 1)?;
+                let (b, bc) = self.expr(*rhs, depth + 1)?;
                 let (d, op) = binary(*op, ty, a, b, e.span)?;
                 Ok((d, format!(".binary .{op} ({ac}) ({bc}) s")))
             }
-            ExprKindHir::Call { callee, .. } => {
-                let target = match callee {
-                    CalleeHir::Function(id) | CalleeHir::Fb { def: id, .. } => Some(*id),
-                    _ => None,
-                };
-                Err(Exclusion(
-                    e.span,
-                    "calls require a later phase".into(),
-                    target,
-                ))
+            ExprKindHir::Cast { operand, kind, .. } => self.convert(*operand, ty, *kind, depth),
+            ExprKindHir::Call { callee, args } => {
+                if let CalleeHir::Conversion { .. } = callee
+                    && let [arg] = args.as_slice()
+                    && let Some(value) = arg.value
+                {
+                    return self.convert(value, ty, CastKind::Explicit, depth);
+                }
+                self.call(callee, args, ty, e.span, depth)
             }
             _ => exclude(e.span, "unsupported expression or conversion"),
         }
     }
 
-    fn block(&self, ids: &[StmtId], level: usize) -> Check<Pair> {
+    fn convert(
+        &mut self,
+        operand: ExprId,
+        to: Scalar,
+        kind: CastKind,
+        depth: usize,
+    ) -> Check<Pair> {
+        let e = self.h.expr(operand);
+        let src = scalar(self.h, e.ty, e.span)?;
+        if !matches!((src, to), (Scalar::Int(..), Scalar::Int(..))) {
+            return exclude(e.span, "only integer conversions are supported");
+        }
+        let (v, c) = self.expr(operand, depth + 1)?;
+        let kind = match kind {
+            CastKind::Implicit => "implicit",
+            CastKind::Explicit => "explicit",
+        };
+        Ok((
+            format!(
+                "(← Stc.Application.cast ({}) ({}) {v})",
+                src.core(),
+                to.core()
+            ),
+            format!(".cast ({c}) ({}) .{kind} s", to.core()),
+        ))
+    }
+
+    fn call(
+        &mut self,
+        callee: &CalleeHir,
+        args: &[ArgHir],
+        result: Scalar,
+        span: Span,
+        depth: usize,
+    ) -> Check<Pair> {
+        let mut actuals = Vec::new();
+        let mut core = Vec::new();
+        for (arg, value) in ArgHir::inputs(args) {
+            if arg.negated || arg.target.is_some() || arg.field.is_some() {
+                return exclude(arg.span, "only input bindings are supported");
+            }
+            let (v, c) = self.expr(value, depth + 1)?;
+            actuals.push((v, scalar(self.h, self.h.expr(value).ty, arg.span)?));
+            core.push(c);
+        }
+        if actuals.len() != args.len() {
+            return exclude(span, "all arguments must be supplied inputs");
+        }
+        let core = core.join(", ");
+        match callee {
+            CalleeHir::StdFunction(id) => {
+                let kind = self.h.std_fns[id.index()].kind;
+                let op = match (kind, args.len()) {
+                    (StdFnKind::Abs, 1) => "abs",
+                    (StdFnKind::Min, 2) => "min",
+                    (StdFnKind::Max, 2) => "max",
+                    (StdFnKind::Limit, 3) => "limit",
+                    (StdFnKind::Sel, 3) => "sel",
+                    (StdFnKind::Mux, 2..) => "mux",
+                    _ => return exclude(span, "unsupported standard function or arity"),
+                };
+                let values = actuals
+                    .into_iter()
+                    .map(|(v, t)| {
+                        if t == Scalar::Bool {
+                            format!("(Stc.Sem.Value.boolValue {v})")
+                        } else {
+                            format!("⟨{}, {v}⟩", t.core())
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let value = format!("(← Stc.Application.standard .{op} [{values}])");
+                let value = if result == Scalar::Bool {
+                    format!("({value} != 0)")
+                } else {
+                    value
+                };
+                Ok((value, format!(".call (.std .{op} s) [{core}] s")))
+            }
+            CalleeHir::Function(id) => {
+                let DefKind::Function { params, .. } = &self.h.defs[id.index()].kind else {
+                    return exclude(span, "unknown function");
+                };
+                let mut order = Vec::new();
+                for p in params {
+                    let Some(i) = args.iter().position(|arg| arg.formal == Some(*p)) else {
+                        return exclude(span, "omitted or default argument");
+                    };
+                    order.push(i);
+                }
+                if args.len() != order.len() {
+                    return exclude(span, "unexpected function argument");
+                }
+                let target = name(self.h, *id);
+                let idx = self.calls.len();
+                let run = format!("{}.run", module(&target));
+                // Call expressions are evaluated in source order, not formal
+                // order. Use the same forwarding pattern as the core dump.
+                let (direct, adapter) = if order.is_sorted() {
+                    let mut call = run;
+                    for (v, _) in actuals {
+                        write!(call, " {v}").unwrap();
+                    }
+                    (format!("(← {call})"), None)
+                } else {
+                    let mut bindings = String::new();
+                    let mut inputs = Vec::new();
+                    for (i, (v, t)) in actuals.iter().enumerate() {
+                        write!(bindings, "let a{i}' := {v}; ").unwrap();
+                        inputs.push(format!("⟨\"ARG{i}\", {}, s⟩", t.core()));
+                    }
+                    let mut call = run;
+                    let mut refs = Vec::new();
+                    for i in order {
+                        write!(call, " a{i}'").unwrap();
+                        refs.push(format!(".var (.param {i}) s"));
+                    }
+                    let body = format!(
+                        "⟨\"__ARGS_{idx}\", some ({}), [{}], [], [.assign ⟨.result, s⟩ (.call (.function target s) [{}] s) s], s⟩",
+                        result.core(),
+                        inputs.join(", "),
+                        refs.join(", ")
+                    );
+                    (format!("(← do {bindings}{call})"), Some(body))
+                };
+                self.calls.push(Call { target, adapter });
+                Ok((direct, format!(".call (.function idx{idx} s) [{core}] s")))
+            }
+            _ => exclude(span, "unsupported call target"),
+        }
+    }
+
+    fn block(&mut self, ids: &[StmtId], level: usize) -> Check<Pair> {
         let mut direct = String::new();
         let mut core = Vec::new();
         let indent = "  ".repeat(level);
@@ -591,9 +909,18 @@ fn binary(
             CheckedInt::Sub => "sub",
             CheckedInt::Mul => "mul",
             CheckedInt::Div => "div",
-            CheckedInt::Mod => return exclude(span, "MOD is outside the scalar subset"),
+            CheckedInt::Mod => "mod",
         };
-        return Ok((format!("(← Stc.Application.{method} {a} {b})"), method));
+        return Ok((format!("(← {} {a} {b})", ty.operation(method)), method));
+    }
+    if let Scalar::Bits(_) = ty {
+        let (method, op) = match op {
+            BinOp::And => ("bitAndVal", "and"),
+            BinOp::Or => ("bitOrVal", "or"),
+            BinOp::Xor => ("bitXorVal", "xor"),
+            _ => return exclude(span, "unsupported bit string operation"),
+        };
+        return Ok((format!("(Stc.Sem.{method} ({}) {a} {b})", ty.core()), op));
     }
     let (sign, op) = match op {
         BinOp::Eq => ("=", "eq"),
