@@ -5104,15 +5104,27 @@ impl Lowerer<'_> {
         span: Span,
     ) -> Res<()> {
         let facts = self.types.facts(ty)?.clone();
-        let TypeCategory::Subrange { lower, upper, .. } = facts.category else {
+        let TypeCategory::Subrange {
+            base, lower, upper, ..
+        } = facts.category
+        else {
             return Ok(());
         };
         let bits = match value.ty {
             IrType::Int(bits) => bits,
             _ => return Ok(()),
         };
-        let below = f.icmp("slt", value, &Value::int(bits, lower));
-        let above = f.icmp("sgt", value, &Value::int(bits, upper));
+        let unsigned = matches!(base, crate::layout::ScalarKind::Int { signed: false, .. });
+        let below = f.icmp(
+            if unsigned { "ult" } else { "slt" },
+            value,
+            &Value::int(bits, lower),
+        );
+        let above = f.icmp(
+            if unsigned { "ugt" } else { "sgt" },
+            value,
+            &Value::int(bits, upper),
+        );
         let bad = f.binop("or", &below, &above);
         self.trap_if(f, &bad, trap::RANGE, span)
     }
