@@ -488,7 +488,7 @@ fn generate(h: &HirCrate, id: DefId, qualified: &str) -> Check<Unit> {
     else {
         return exclude(
             def.span,
-            "only functions with a result and body are supported",
+            "expected a function with a result and body or an ordinary function block",
         );
     };
     let body = &h.bodies[body.index()];

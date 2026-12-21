@@ -52,6 +52,7 @@ fn mixed_input_is_selective_and_coverage_is_read_only() {
         "{report}"
     );
     assert!(report.contains("MAIN excluded"), "{report}");
+    assert!(report.contains("or an ordinary function block"), "{report}");
     assert!(!report.contains("CTU excluded"));
     assert!(!p.0.join("target/stc/lean").exists());
     p.invoke(&["emit-lean", "main.st"], true);
