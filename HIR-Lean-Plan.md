@@ -4,7 +4,7 @@ Let an engineer prove properties of selected ST functions, function blocks (FBs)
 and single-task programs while the rest of the application continues to build
 normally. Each phase ends with a runnable industrial example and a checked proof.
 
-## Status — Phases 1a and 1b accepted, Phase 2 scope approved
+## Status — Phases 1a and 1b accepted, Phase 2 implemented, awaiting acceptance
 
 This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
 with the branch and delivery exceptions below. The owner answered Q1–Q8 on
@@ -233,7 +233,7 @@ unrelated failure. Record the failure even if a rerun passes.
 | 0 | Accepted | 2026-12-16 | `fdb429e` | [49957575672](https://github.com/r2k-in-the-vortex/stc/actions/runs/49957575672) | Owner approval 2026-12-16, D-293–296 |
 | 1a | Accepted by owner, CI exception below | 2026-12-20 | `39595cc` | [50694527256](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256) | [Walkthrough](examples/verification/scaling/README.md) and owner acceptance |
 | 1b | Accepted by owner with D-067 unchanged | 2026-12-20 | `1777ca8` | [50712668155](https://github.com/r2k-in-the-vortex/stc/actions/runs/50712668155) | [Sensor walkthrough](examples/verification/sensor/README.md), D-297 amendment |
-| 2 | Scope approved 2026-12-20, in progress | — | — | — | [Owner decisions](#phase-2-owner-decisions), D-298 |
+| 2 | Implemented, owner waived macOS smoke gate | — | `31553ed` | [50857208474](https://github.com/r2k-in-the-vortex/stc/actions/runs/50857208474) | [Motion walkthrough](examples/verification/motion/README.md), D-298 |
 | 3 | Scan extension | — | — | — | — |
 | 4 | Collections extension | — | — | — | — |
 | 5 | Numerical extension | — | — | — | — |
@@ -497,6 +497,9 @@ and split between application specifications and optional compiler agreement.
   to 17 and 14. The emitter excludes incompatible defaults under Q2.
   Deployment initialization remains separate. Explicit nonzero temporary
   initializers are supported and tested on successive calls.
+- On 2026-12-21 the owner waived the macOS ARM64 VS Code smoke job for
+  Phase 2 completion. GitHub could not allocate a runner. The other 44
+  jobs passed, including Lean and coverage. No rerun is required.
 - Owner acceptance is pending. Phase 3 remains out of scope.
 
 ### 3. Composition and single-task scans
