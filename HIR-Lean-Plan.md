@@ -4,14 +4,15 @@ Let an engineer prove properties of selected ST functions, function blocks (FBs)
 and single-task programs while the rest of the application continues to build
 normally. Each phase ends with a runnable industrial example and a checked proof.
 
-## Status — Phase 1a accepted, Phase 1b scope approved
+## Status — Phases 1a and 1b accepted, Phase 2 awaiting scope approval
 
 This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
 with the branch and delivery exceptions below. The owner answered Q1–Q8 on
 2026-12-16 and approved this plan and Phase 1a scope the same day.
 The owner accepted Phase 1a on 2026-12-20 and directed separate follow-up
-on the Intel macOS download failure. Phase 1b Q1–Q4 were approved on 2026-12-20. Acceptance
-does not authorize a PR, merge or change to the release target.
+on the Intel macOS download failure. The owner approved Phase 1b Q1–Q4 and
+accepted Phase 1b on 2026-12-20 with the existing initializer restriction.
+Acceptance does not authorize a PR, merge or change to the release target.
 
 ## Phase 0 — close owner questions and lock scope
 
@@ -231,8 +232,8 @@ unrelated failure. Record the failure even if a rerun passes.
 | --- | --- | --- | --- | --- | --- |
 | 0 | Accepted | 2026-12-16 | `fdb429e` | [49957575672](https://github.com/r2k-in-the-vortex/stc/actions/runs/49957575672) | Owner approval 2026-12-16, D-293–296 |
 | 1a | Accepted by owner, CI exception below | 2026-12-20 | `39595cc` | [50694527256](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256) | [Walkthrough](examples/verification/scaling/README.md) and owner acceptance |
-| 1b | In progress, initializer question open | — | — | — | [Owner decisions](#phase-1b-owner-decisions), D-297 |
-| 2 | State-machine extension | — | — | — | — |
+| 1b | Accepted by owner with D-067 unchanged | 2026-12-20 | `1777ca8` | [50712668155](https://github.com/r2k-in-the-vortex/stc/actions/runs/50712668155) | [Sensor walkthrough](examples/verification/sensor/README.md), D-297 amendment |
+| 2 | Awaiting owner approval | — | — | — | [Proposed scope](#phase-2-owner-questions) |
 | 3 | Scan extension | — | — | — | — |
 | 4 | Collections extension | — | — | — | — |
 | 5 | Numerical extension | — | — | — | — |
@@ -322,7 +323,7 @@ The owner approved Q1–Q4 as recommended on 2026-12-20 (D-297). Keep the Phase 
 1. **Which calls and declarations qualify?** Support acyclic calls between
    source-defined pure functions, including namespaced helpers, required
    positional or named inputs, scalar aliases and resolved compile-time
-   constants. Include calls in local initializers. Defer omitted/default
+   constants. Keep the frontend initializer rules (D-297 amendment). Defer omitted/default
    arguments, recursion, external bodies, output or reference parameters,
    mutable globals, FBs and loops. Keep captured global reads as compiler
    regression tests outside the eligible subset.
@@ -353,8 +354,7 @@ once. Demonstrate that editing a helper rebuilds dependent proofs, a failing
 dependency reports the complete path, and unrelated eligible roots still
 work. Check source-order evaluation before formal binding with two competing
 traps. Keep `Specification` as the default Lake target and `Agreement` in the
-optional compiler build. No new release or integration decision is needed
-to start Phase 1b.
+optional compiler build.
 
 #### Phase 1b implementation evidence
 
@@ -369,11 +369,14 @@ to start Phase 1b.
   Changing the helper multiplier to 11000 changed the root result to 18
   without changing the root definition. The original 34 scaler comparisons
   still pass. Eleven CLI tests covered 699 of 731 emitter lines.
-- **Open Q1 clarification.** The existing frontend accepts constant
-  conversion calls in initializers but rejects a user-defined call such as
-  `Sensor.Times(raw)` with `STC-E-CONST-001` before either backend runs.
-  Decide whether to keep the current language boundary or extend it.
-  Calls in assignments and initializers that reach typed HIR are supported.
+- All 79 differential cases matched. [Full CI](https://github.com/r2k-in-the-vortex/stc/actions/runs/50712668155)
+  passed at `1777ca8`. The owner accepted the sensor specification and
+  Phase 1b with the existing initializer restriction on 2026-12-20.
+- **Q1 resolved.** Keep D-067. The frontend folds constant conversions
+  but rejects user-defined calls in scalar declarations with
+  `STC-E-CONST-001`. Place runtime calls in the function body.
+  [WL-27](FutureWishlist.md#wl-27--compile-time-function-evaluation-ctfe)
+  separately proposes CTFE and shared purity analysis. No Phase 2 dependency.
 
 ### 2. Readable state machines
 
@@ -396,6 +399,53 @@ Mutate the deadline comparison to delay the alarm by one call.
 **Direction commands.** Prove by induction from initialization that forward
 and reverse commands are never simultaneously true. Remove a guard and show
 the conflicting request trace. This concerns commanded outputs only.
+
+#### Phase 2 owner questions
+
+The following recommendations need owner approval before implementation.
+Keep the existing CLI, transitive eligibility, source names, checked operations
+and split between application specifications and optional compiler agreement.
+
+1. **Invocation boundary.** Model one ordinary, non-inherited FB instance
+   with explicit inputs on every call. Generate `init`, `Inputs`, `State`,
+   `Outputs`, `step` and an output projection. Use
+   `step : State → Inputs → Except Trap State`. State includes persistent
+   locals and outputs, so an unassigned output keeps its previous value.
+   Reinitialize supported temporaries per call. Stop traces at the first
+   trap without promising rollback. Allow Phase 1b helpers. Defer nested
+   instances, globals, direct I/O, reference parameters, methods, retention
+   across restart, omitted inputs, timers and scan scheduling.
+2. **Data and control flow.** Include closed named enums with distinct
+   encodings, checked integer subranges, plain scalar-field structures,
+   IF and CASE with multiple labels, inclusive ranges, ELSE and no-match
+   fallthrough. Preserve explicit enum values and actual ST defaults.
+   Require evidence that initialization and transitions preserve valid
+   representations. Exclude unsupported representations with a reason.
+   Check subranges at their real ST boundaries, including unsigned values
+   crossing the sign bit. Resolve mismatches before admitting a type.
+3. **Timeout contract.** Start in Idle. A start request enters Extending
+   with a zero counter. The entry call does not count. Reset takes priority
+   and returns to Idle. Cancellation aborts Extending before feedback.
+   Otherwise feedback wins on calls 1–100, including call 100. Without
+   feedback, call 100 enters Alarm. Complete and Alarm persist until reset.
+   Ignore repeated starts outside Idle. Prove progress and absence of traps
+   for arbitrary feedback under the stated reset and cancellation assumptions.
+   Show calls 99–101 and the delayed-alarm mutation.
+4. **Direction contract.** Use a separate reversing-drive example. Start
+   with both commands off. Stop or simultaneous requests clear both commands.
+   A reversal must pass through at least one invocation with both off.
+   Prove mutual exclusion and the intervening off call for all histories.
+   Remove one interlock and exhibit a concrete conflicting trace. These
+   claims concern commanded outputs, independent of actuator response.
+5. **Compiler evidence.** Reuse the [core CASE evaluator](lean/Stc/Sem/Machine.lean#L284).
+   The current core lacks native FB calls, closed enums and records. For
+   these examples, lower a single invocation to scalar core fields with
+   explicit state, input and output mappings. Check initialization and
+   prove one-step agreement for valid states and inputs, including traps,
+   then lift by induction. Compare successive calls on the same compiled
+   instance with Lean, including boundaries and mutations. Keep the
+   agreement proofs optional for users and mandatory in compiler CI.
+   Revisit scope if the encoding cannot preserve the typed HIR semantics.
 
 ### 3. Composition and single-task scans
 

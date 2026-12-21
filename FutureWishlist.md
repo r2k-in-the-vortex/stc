@@ -3,11 +3,11 @@
 Status: `stc` 2.0.0 is released (2026-11-04). The v3.0.0 target set is locked in
 [v3.0.0-plan.md](v3.0.0-plan.md): WL-1.2, WL-7, WL-14, WL-15, WL-16, WL-17, and WL-18 (F-19).
 The remaining candidates are WL-6, WL-8, WL-9, WL-11, WL-12, WL-13, WL-19, WL-20, WL-21,
-WL-22, WL-23, WL-24, WL-25, and WL-26; they stay here for a later release. This file is deliberately not a
+WL-22, WL-23, WL-24, WL-25, WL-26, and WL-27. They stay here for a later release. This file is deliberately not a
 roadmap, a commitment, or a release plan. The delivered v2.0.0 scope and evidence are in [RELEASE-NOTES.md](RELEASE-NOTES.md) and
 [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md).
 
-- Date: 2026-10-29; revised 2026-11-22 (live Globals/watch refresh candidate WL-25 added)
+- Created 2026-10-29 and revised 2026-12-20 to add WL-27.
 - Branch: `v3.0.0-planning`
 - Baseline: `stc` 2.0.0, released 2026-11-04; profile `stc-2013-oop-utf8-v1`
 
@@ -28,8 +28,10 @@ These apply to every candidate until a future target set is locked.
 - **The released v2.0.0 artifact and language profile are the compatibility baseline.** Future
   work is additive around the released compiler, runtime, artifact formats, and language profile
   unless a selected item explicitly says otherwise.
-- **No core language or compiler feature work.** This wishlist contains no new ST language
-  features, no codegen redesign, and no runtime architecture rewrite. Compiler changes are
+- **Core language and compiler scope.** The owner requested one candidate exception,
+  WL-27, for compile-time function evaluation. It requires separate language review
+  before selection. No codegen redesign or runtime architecture rewrite is planned.
+  Other compiler changes are
   limited to bug fixes and to instrumentation required by a selected item (for example a stable
   IDE API or a conformance HIR dump); any such change is specified and reviewed as part of that
   item.
@@ -114,6 +116,7 @@ components.
 | WL-24 | ESI 1.0/1.1 ingestion support | Runtime/IO | S | WL-7 ESI reader; older vendor ESI samples | Candidate |
 | WL-25 | Live Globals browsing and periodically refreshed watches in VS Code | Tooling/debug | S/M | WL-1.1 delivered; runtime `watch.*` API; DAP refresh/lifecycle | Candidate |
 | WL-26 | Servo over EtherCAT (SoE) | EtherCAT | L | WL-7 | Candidate |
+| WL-27 | Compile-time function evaluation (CTFE) | Compiler | M | Constant evaluator and shared HIR purity analysis | Candidate |
 
 ## 5. Candidate items
 
@@ -1958,6 +1961,35 @@ mailboxes, resolving external drive dictionaries, browsing SERCOS IDNs and commi
 drive parameters. Keep SoE addressing and access rules separate from CoE SDOs.
 Verify offline browsing with vendor files and live transfers on a suitable drive fixture.
 
+### WL-27 — Compile-time function evaluation (CTFE)
+
+**Candidate for a later release.** Let engineers reuse pure ST functions in
+constant expressions, for example `Threshold : DINT := ScaleSensor(3072);`.
+The sensor example computes 7501. Fold it to the same typed constant as a
+literal. A call with a runtime input such as `ScaleSensor(raw)` remains
+ineligible for constant evaluation.
+
+**Proposed scope.** Start with acyclic, loop-free scalar functions whose
+arguments are compile-time constants. Extract transitive purity analysis
+from Lean emission into a shared compiler pass over resolved HIR. Both
+consumers should identify mutable globals, I/O, stateful calls and unknown
+effects through the entire call graph and report the offending dependency.
+Keep separate checks for Lean representability and CTFE evaluability.
+Compilation must work without installing or executing Lean.
+
+Evaluate local bindings, branches and calls using STC's checked integer
+widths, conversions, argument order and short-circuit rules. Bound work
+and diagnose exhausted budgets, recursion and traps at the source call.
+Recompute constants when a callee changes. Use ordinary initializer data
+and existing online-change rules for fresh and preserved roots. Do not
+introduce runtime calls during module preparation.
+
+**Evidence to require.** Compare folded values and traps with compiled
+calls. Test nested helpers, rejected nonconstant inputs, an impure callee,
+overflow, division by zero, changed helper bodies and preserved state.
+Review D-067 and the conformance profile before adopting this extension.
+It is independent of the Lean backend release.
+
 ## 6. Cross-cutting notes
 
 - The v2.0.0 release delivered the local IDE, RT evidence, Modbus TCP server, and EtherCAT
@@ -2071,6 +2103,7 @@ These are out of v3.0.0 and are not part of any locked target.
 
 | Date | Change |
 | --- | --- |
+| 2026-12-20 | Added WL-27 at the owner's request as a separate CTFE candidate sharing purity analysis with Lean emission. |
 | 2026-11-23 | WL-7 Phase 0 approved by the owner. All 28 questions are answered by D-259–D-280, the decisions are accepted, and Phase 1 is next. No implementation started. |
 | 2026-11-22 | Added WL-25 (live Globals browsing and periodically refreshed watches in VS Code): a watched global should refresh while the target runs instead of showing `<unavailable>`, and Globals should stay browsable and addable to Watch. Recorded from the owner's VS Code report; the live frame currently exists only for monitoring-only sessions and DAP watches never refresh on an interval. Not part of v3.0.0. |
 | 2026-11-15 | Added WL-24 (ESI 1.0/1.1 ingestion) from the WL-7 Q2 answer and recorded the WL-7 Q5 boundary: mapping edits are limited to ESI-declared entries, with arbitrary object-dictionary mapping excluded and no wishlist entry (D-269). |
