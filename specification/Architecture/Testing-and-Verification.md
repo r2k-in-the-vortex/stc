@@ -652,6 +652,14 @@ inspect the width of checked LLVM products and compare concrete results and
 traps against compiled scans. Agreement covers the generated definitions and
 reference interpreter. The compiled comparisons cover the tested inputs.
 
+The [motion checks](../../examples/verification/motion/README.md) prove
+bounded return, exact timeout, command exclusion and reversal properties
+over repeated calls. Optional agreement relates the generated step to a
+scalar HIR program on valid states. The interpreter sees an explicit list
+of slots for a single instance. [Trace induction](../../lean/Stc/Trace.lean)
+lifts this relation through successive calls. CI also exercises compiled
+instances, including a delayed alarm and a missing interlock.
+
 ### 5.2 Lean project
 
 ```text

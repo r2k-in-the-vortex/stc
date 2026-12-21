@@ -639,6 +639,10 @@ jobs:
         env:
           STC_CLANG: /usr/bin/clang
         run: python3 tools/ci/check_lean_sensor.py
+      - name: Check motion proofs, repeated FB calls and mutations
+        env:
+          STC_CLANG: /usr/bin/clang
+        run: python3 tools/ci/check_lean_motion.py
       - name: Run the reference-interpreter reader, case, result, and CLI tests
         working-directory: lean
         shell: bash

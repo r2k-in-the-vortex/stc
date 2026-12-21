@@ -482,6 +482,23 @@ and split between application specifications and optional compiler agreement.
    agreement proofs optional for users and mandatory in compiler CI.
    Revisit scope if the encoding cannot preserve the typed HIR semantics.
 
+#### Phase 2 implementation evidence
+
+- [Motion](examples/verification/motion/README.md) connects the generated
+  transitions to both contracts. The proofs cover every reachable cylinder
+  state and arbitrary input histories. The finite bound counts calls.
+- [Optional agreement](examples/verification/motion/Agreement.lean) checks
+  startup and one call against scalar HIR, then lifts the state encoding by
+  induction. [CI](tools/ci/check_lean_motion.py) audits the theorems and
+  compares repeated compiled calls, both mutations and representation probes.
+- LLVM subrange checks now respect signedness. A USINT range ending at 200
+  accepts 127, 128 and 200 and traps on 201.
+- A compiled startup probe read zero for persistent FB fields initialized
+  to 17 and 14. The emitter excludes incompatible defaults under Q2.
+  Deployment initialization remains separate. Explicit nonzero temporary
+  initializers are supported and tested on successive calls.
+- Owner acceptance is pending. Phase 3 remains out of scope.
+
 ### 3. Composition and single-task scans
 
 **Goal.** Verify collaborating FBs and a deterministic single-task PROGRAM
