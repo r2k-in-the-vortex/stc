@@ -428,3 +428,176 @@ fn compiler_probes_emit_forwarders_and_checked_operations() {
     assert!(outer.contains("Generated.P_REORDERED.adapter0"), "{outer}");
     assert!(outer.contains("Generated.P_REORDERED.hirAt"), "{outer}");
 }
+
+#[test]
+fn motion_blocks_model_calls_and_link_helpers() {
+    let motion = include_str!("../../../examples/verification/motion/main.st");
+    let probes = include_str!("../../../examples/verification/motion/probes.st");
+    let p = Project::new("motion", &format!("{motion}\n{probes}"));
+    p.invoke(&["emit-lean", "main.st"], true);
+    let generated = p.0.join("target/stc/lean/Generated");
+    let axis = fs::read_to_string(generated.join("P_CYLINDER.lean")).unwrap();
+    for key in [
+        "inductive «CylinderMode»",
+        "«RetractAlarm» => 40",
+        "structure Inputs",
+        "structure State",
+        "structure Outputs",
+        "def init",
+        "def step",
+        "def outputs",
+        "«PrevRetract»",
+    ] {
+        assert!(axis.contains(key), "{key}");
+    }
+    assert!(!axis.contains("def hir"));
+    p.invoke(
+        &["emit-lean", "--with-hir", "--pou", "Recorder", "main.st"],
+        true,
+    );
+    assert_eq!(p.manifest()["functions"].as_array().unwrap().len(), 2);
+    assert!(!generated.join("P_CYLINDER.lean").exists());
+    let recorder = fs::read_to_string(generated.join("P_RECORDER.lean")).unwrap();
+    for key in [
+        "def encode",
+        "def initial",
+        "def helpers",
+        "def hir",
+        ".case ",
+        "some (5)",
+        "throw .range",
+        "Generated.P_TWICE.run",
+        "«Saved».«Code»",
+        "let mut «Delta»",
+    ] {
+        assert!(recorder.contains(key), "{key}");
+    }
+}
+
+#[test]
+fn blocks_exclude_unsupported_storage_and_dependencies() {
+    let p = Project::new(
+        "storage",
+        r#"
+VAR_GLOBAL Signal : BOOL; END_VAR
+FUNCTION ReadSignal : BOOL
+    ReadSignal := Signal;
+END_FUNCTION
+FUNCTION_BLOCK Monitor
+VAR_OUTPUT Flag : BOOL; END_VAR
+    Flag := ReadSignal();
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Nested
+VAR child : Monitor; END_VAR
+    child();
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Startup
+VAR_OUTPUT counter : DINT := 17; END_VAR
+    counter := counter + 1;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK AliasBlock
+VAR_IN_OUT dst : DINT; END_VAR
+    dst := 0;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Standalone
+VAR_OUTPUT n : DINT; END_VAR
+    n := n + 1;
+END_FUNCTION_BLOCK
+"#,
+    );
+    let report = p.invoke(&["verify", "--coverage", "main.st"], true);
+    for key in [
+        "MONITOR -> READSIGNAL: nonlocal",
+        "NESTED excluded",
+        "STARTUP excluded",
+        "ALIASBLOCK excluded",
+        "STANDALONE eligible",
+    ] {
+        assert!(report.contains(key), "{report}");
+    }
+    p.invoke(&["emit-lean", "main.st"], true);
+    let manifest = p.manifest();
+    assert_eq!(manifest["functions"].as_array().unwrap().len(), 1);
+    p.invoke(&["emit-lean", "--pou", "Monitor", "main.st"], false);
+    assert_eq!(p.manifest(), manifest);
+}
+
+#[test]
+fn record_copies_named_calls_and_invalid_defaults() {
+    let p = Project::new(
+        "defaults",
+        r#"
+TYPE
+    State : (low := 0, high := 15);
+    Packet : STRUCT mk : DINT; tag : BOOL; END_STRUCT;
+    BadPacket : STRUCT n : DINT := 5; END_STRUCT;
+    Small : INT (1..20);
+    Preset : DINT (0..20) := 4;
+    Choice : (first, second) := second;
+    Other : (red := 10, blue := 20);
+END_TYPE
+FUNCTION Diff : DINT
+VAR_INPUT leftArg, rightArg : DINT; END_VAR
+    Diff := leftArg - rightArg;
+END_FUNCTION
+FUNCTION_BLOCK Copier
+VAR_INPUT src : Packet; setting : State; END_VAR
+VAR_OUTPUT dest : Packet; END_VAR
+VAR_TEMP tmp : Packet; END_VAR
+    tmp := src;
+    IF setting > low THEN
+        tmp.mk := Diff(rightArg := 1, leftArg := tmp.mk);
+    END_IF;
+    dest := tmp;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK EmptyState
+VAR_INPUT i : DINT; END_VAR
+VAR_TEMP st : DINT; END_VAR
+    st := i + 1;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK NonzeroField
+VAR data : BadPacket; END_VAR
+    data.n := 0;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK SmallDefault
+VAR n : Small; END_VAR
+    n := 2;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK NonzeroDefault
+VAR n : Preset; END_VAR
+    n := 2;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK ChoiceDefault
+VAR m : Choice; END_VAR
+    m := first;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK NoZero
+VAR m : Other; END_VAR
+    m := blue;
+END_FUNCTION_BLOCK
+"#,
+    );
+    let report = p.invoke(&["verify", "--coverage", "main.st"], true);
+    for reason in [
+        "nonzero enumeration default",
+        "nonzero subrange default",
+        "nonzero structure field default",
+        "value outside closed enumeration",
+        "default outside subrange",
+    ] {
+        assert!(report.contains(reason), "{report}");
+    }
+    p.invoke(&["emit-lean", "--with-hir", "main.st"], true);
+    let generated = p.0.join("target/stc/lean/Generated");
+    assert!(generated.join("P_EMPTYSTATE.lean").exists());
+    let copier = fs::read_to_string(generated.join("P_COPIER.lean")).unwrap();
+    for key in [
+        "def adapter0",
+        "«dest» := «tmp»",
+        "inductive «State'»",
+        "«mk'»",
+        "«tag'»",
+    ] {
+        assert!(copier.contains(key), "{key}: {copier}");
+    }
+}

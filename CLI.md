@@ -38,7 +38,7 @@ stc <command> [options]
 - [`compliance`](#stc-compliance) — Show supported language features
 - [`rename`](#stc-rename) — Rename a declaration and its references
 - [`verify`](#stc-verify) — Report Lean eligibility for each POU
-- [`emit-lean`](#stc-emit-lean) — Generate Lean definitions from eligible Structured Text functions
+- [`emit-lean`](#stc-emit-lean) — Generate Lean for eligible functions and function blocks
 - [`hir-dump`](#stc-hir-dump) — Export or verify core HIR JSON
 - [`lsp`](#stc-lsp) — Serve the Language Server Protocol
 - [`dap`](#stc-dap) — Serve the Debug Adapter Protocol
@@ -978,13 +978,13 @@ stc verify --coverage main.st
 
 ## `stc emit-lean`
 
-Generate Lean definitions from eligible Structured Text functions
+Generate Lean for eligible functions and function blocks
 
 ```text
 stc emit-lean [<file>...] [options]
 ```
 
-Emits direct run definitions by default. Writes modules and manifest.json under target/stc/lean. Without --pou all eligible functions are emitted. An empty selection, unknown name or excluded requested function fails. Keep proof files outside this generated tree.
+Emits run for functions and init, step and outputs for function blocks. Writes modules and manifest.json under target/stc/lean. Without --pou all eligible POUs are emitted. An empty selection, unknown name or excluded requested POU fails. Keep proof files outside this generated tree.
 
 | Option | Description |
 | --- | --- |
@@ -994,7 +994,7 @@ Emits direct run definitions by default. Writes modules and manifest.json under 
 | `--relaxed` | Enable relaxed language rules. |
 | **Verification** | |
 | `--with-hir` | Include reference HIR for optional compiler agreement proofs. |
-| `--pou <name>` | Select a qualified function or unique short name. Repeat to select several. |
+| `--pou <name>` | Select a qualified POU or unique short name. Repeat to select several. |
 | **Diagnostics** | |
 | `--color <mode>` | Use auto, always or never for terminal colors. |
 

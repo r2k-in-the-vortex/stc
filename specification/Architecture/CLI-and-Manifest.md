@@ -161,19 +161,32 @@ and integer conversions. Bit strings support AND, OR, XOR and NOT. Exact
 standard functions include ABS, binary MIN/MAX, LIMIT, SEL and MUX. Ordinary
 argument evaluation is eager even for unselected SEL and MUX inputs.
 Boolean AND and OR short-circuit. Default arguments, reference or output
-parameters, shifts, rotates, loops, stateful POUs and floats are excluded.
+parameters, shifts, rotates, loops and floats are excluded.
 
-Default emission provides the direct `run` definition. It uses quoted Lean
+A single ordinary function block (D-298) emits `Inputs`, `State`, `Outputs`,
+`init`, `step` and `outputs`. Supply every input on each invocation. Persistent
+locals and outputs survive calls. Temporaries start fresh. Eligible blocks
+can use scalar helpers, closed enums with distinct tags, checked integer
+subranges, flat structures and CASE with inclusive ranges and fallthrough.
+The emitter excludes nested instances, methods, retention, direct I/O and
+storage whose defaults disagree with compiled startup. In particular,
+persistent fields must start at zero and zero must be valid for their types.
+The first trap ends the modeled trace. No rollback or scheduling is modeled.
+See the [motion example](../../examples/verification/motion/README.md).
+
+Default function emission provides the direct `run` definition. It uses quoted Lean
 identifiers to retain ST names and adds a prime to avoid shadowing helpers.
 For compiler verification, `--with-hir` adds a reference `hir` and, for unary
 DINT-to-DINT functions, an interpreter wrapper `core`. Agreement proofs are
-optional for applications. The manifest records the choice in `withHir`.
+optional for applications. A block's optional `hir` is a scalar program
+with `initial` and `encode` giving its slot layout. The manifest records the choice in `withHir`.
 
 Successful emission replaces the disposable `target/stc/lean/Generated/` tree
 under the project root or the working directory for explicit files.
 `target/stc/lean/manifest.json` records the format version, compiler and
 semantics versions, HIR dump digest, source digests, qualified names, spans,
-module paths, direct `dependencies` and output digests. Regenerate after
+module paths, direct `dependencies` and output digests. The version 1
+`functions` array includes both functions and function blocks. Regenerate after
 editing a helper and rebuild the proof to refresh imported dependencies.
 Stop on failure before importing any files.
 Proofs belong in a separate Lake project. See the

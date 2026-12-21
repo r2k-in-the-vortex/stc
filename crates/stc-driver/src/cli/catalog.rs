@@ -1229,7 +1229,7 @@ pub static PAGES: &[Page] = &[
     Page {
         path: "emit-lean",
         section: "Tools",
-        summary: "Generate Lean definitions from eligible Structured Text functions",
+        summary: "Generate Lean for eligible functions and function blocks",
         arguments: "[<file>...]",
         options: &[
             MANIFEST_PATH,
@@ -1243,12 +1243,12 @@ pub static PAGES: &[Page] = &[
             OptionHelp {
                 section: "Verification",
                 syntax: "--pou <name>",
-                description: "Select a qualified function or unique short name. Repeat to select several.",
+                description: "Select a qualified POU or unique short name. Repeat to select several.",
             },
             COLOR,
         ],
         example: "main.st --pou Scale",
-        notes: "Emits direct run definitions by default. Writes modules and manifest.json under target/stc/lean. Without --pou all eligible functions are emitted. An empty selection, unknown name or excluded requested function fails. Keep proof files outside this generated tree.",
+        notes: "Emits run for functions and init, step and outputs for function blocks. Writes modules and manifest.json under target/stc/lean. Without --pou all eligible POUs are emitted. An empty selection, unknown name or excluded requested POU fails. Keep proof files outside this generated tree.",
     },
     Page {
         path: "hir-dump",

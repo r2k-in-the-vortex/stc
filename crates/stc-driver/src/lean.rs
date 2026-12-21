@@ -1,4 +1,5 @@
 //! Selective Lean emission from the same analyzed input as a build.
+mod block;
 use crate::cli::Command;
 use serde_json::json;
 use stc_hir::*;
@@ -169,7 +170,7 @@ fn execute(
         return Err("requested POU is ineligible".into());
     }
     if files.is_empty() {
-        return Err("no eligible functions to emit".into());
+        return Err("no eligible functions or function blocks to emit".into());
     }
     let inputs: Vec<_> = (0..sources.len())
         .map(|i| {
@@ -192,7 +193,7 @@ fn execute(
     let out = root.join("target/stc/lean");
     publish(&out, files, &manifest)
         .map_err(|error| format!("cannot publish {}: {error}", out.display()))?;
-    println!("Emitted {} function(s) to {}", entries.len(), out.display());
+    println!("Emitted {} POU(s) to {}", entries.len(), out.display());
     Ok(())
 }
 
@@ -284,6 +285,7 @@ struct Unit {
     reference: String,
     calls: Vec<Call>,
     wrapper: Option<String>,
+    fb: bool,
 }
 
 // Use an explicit traversal stack. A long chain of acyclic functions need
@@ -358,8 +360,12 @@ impl Unit {
                 let keys = std::iter::once(root)
                     .chain(&order[..order.len() - 1])
                     .collect::<Vec<_>>();
-                let indices: BTreeMap<_, _> =
-                    keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+                let indices: BTreeMap<_, _> = keys
+                    .iter()
+                    .enumerate()
+                    .skip(usize::from(self.fb))
+                    .map(|(i, k)| (*k, i - usize::from(self.fb)))
+                    .collect();
                 let mut helpers = Vec::new();
                 let mut adapters = Vec::new();
                 for key in &keys {
@@ -381,14 +387,15 @@ impl Unit {
                         let target = indices[&call.target];
                         let idx = if call.adapter.is_some() {
                             adapters.push(format!("{prefix}adapter{i} {target}"));
-                            keys.len() + adapters.len() - 1
+                            indices.len() + adapters.len() - 1
                         } else {
                             target
                         };
                         write!(body, " {idx}").unwrap();
                     }
                     if *key == root {
-                        writeln!(text, "\ndef hir : Stc.Hir.Function := {body}").unwrap();
+                        let ty = if self.fb { "Program" } else { "Function" };
+                        writeln!(text, "\ndef hir : Stc.Hir.{ty} := {body}").unwrap();
                     } else {
                         helpers.push(body);
                     }
@@ -470,6 +477,9 @@ fn binder(name: &str) -> String {
 
 fn generate(h: &HirCrate, id: DefId, qualified: &str) -> Check<Unit> {
     let def = &h.defs[id.index()];
+    if matches!(def.kind, DefKind::FunctionBlock { .. }) {
+        return block::generate_fb(h, id, qualified);
+    }
     let DefKind::Function {
         result: Some(result),
         params,
@@ -489,6 +499,7 @@ fn generate(h: &HirCrate, id: DefId, qualified: &str) -> Check<Unit> {
         params,
         output: &output,
         calls: Vec::new(),
+        slots: None,
     };
     let result = scalar(h, *result, def.span)?;
     let namespace = module(qualified);
@@ -589,6 +600,7 @@ fn generate(h: &HirCrate, id: DefId, qualified: &str) -> Check<Unit> {
         reference,
         calls,
         wrapper,
+        fb: false,
     })
 }
 
@@ -597,16 +609,27 @@ struct Context<'a> {
     body: &'a Body,
     params: &'a [ParamId],
     output: &'a str,
+    slots: Option<&'a [block::Slot]>,
     calls: Vec<Call>,
 }
 
 type Pair = (String, String);
 impl Context<'_> {
+    fn scalar(&self, ty: TyId, span: Span) -> Check<Scalar> {
+        if self.slots.is_some() {
+            block::scalar_base(self.h, ty, span)
+        } else {
+            scalar(self.h, ty, span)
+        }
+    }
     fn place(&self, id: ExprId) -> Check<Pair> {
         let e = self.h.expr(id);
         let ExprKindHir::Place(p) = &e.kind else {
             return exclude(e.span, "expected scalar variable");
         };
+        if let Some(slots) = self.slots {
+            return block::place(self.h, slots, id);
+        }
         match p {
             PlaceHir::Param(p) => {
                 if let Some(i) = self.params.iter().position(|x| x == p) {
@@ -637,12 +660,22 @@ impl Context<'_> {
         if depth > 128 {
             return exclude(e.span, "expression nesting limit");
         }
-        let ty = scalar(self.h, e.ty, e.span)?;
+        let ty = self.scalar(e.ty, e.span)?;
+        if let Some(slots) = self.slots
+            && let Some((_, DefKind::Enum { .. })) = block::named(self.h, e.ty)
+            && (!block::declares(slots, e.ty)
+                || !matches!(e.kind, ExprKindHir::Place(_) | ExprKindHir::Literal(_)))
+        {
+            return exclude(e.span, "unsupported enumeration expression");
+        }
         match &e.kind {
             ExprKindHir::Literal(l) => {
                 let (d, n) = match l.value {
                     ConstValue::Bool(b) => (b.to_string(), i128::from(b)),
                     ConstValue::Int(n) => (format!("({n} : Int)"), n),
+                    ConstValue::Enum { def, value } if self.slots.is_some() => {
+                        (block::enum_literal(self.h, def, value, e.span)?, value)
+                    }
                     _ => return exclude(e.span, "unsupported literal"),
                 };
                 Ok((d, format!(".literal ⟨{}, {n}⟩ s", ty.core())))
@@ -682,6 +715,16 @@ impl Context<'_> {
             ExprKindHir::Binary { op, lhs, rhs } => {
                 let (a, ac) = self.expr(*lhs, depth + 1)?;
                 let (b, bc) = self.expr(*rhs, depth + 1)?;
+                let (a, b) = if self.slots.is_some()
+                    && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                {
+                    (
+                        block::tag(self.h, self.h.expr(*lhs).ty, &a),
+                        block::tag(self.h, self.h.expr(*rhs).ty, &b),
+                    )
+                } else {
+                    (a, b)
+                };
                 let (d, op) = binary(*op, ty, a, b, e.span)?;
                 Ok((d, format!(".binary .{op} ({ac}) ({bc}) s")))
             }
@@ -707,11 +750,12 @@ impl Context<'_> {
         depth: usize,
     ) -> Check<Pair> {
         let e = self.h.expr(operand);
-        let src = scalar(self.h, e.ty, e.span)?;
+        let src = self.scalar(e.ty, e.span)?;
         if !matches!((src, to), (Scalar::Int(..), Scalar::Int(..))) {
             return exclude(e.span, "only integer conversions are supported");
         }
         let (v, c) = self.expr(operand, depth + 1)?;
+        let v = block::tag(self.h, e.ty, &v);
         let kind = match kind {
             CastKind::Implicit => "implicit",
             CastKind::Explicit => "explicit",
@@ -740,8 +784,11 @@ impl Context<'_> {
             if arg.negated || arg.target.is_some() || arg.field.is_some() {
                 return exclude(arg.span, "only input bindings are supported");
             }
+            if let Some((_, DefKind::Enum { .. })) = block::named(self.h, self.h.expr(value).ty) {
+                return exclude(arg.span, "enumeration argument to scalar helper");
+            }
             let (v, c) = self.expr(value, depth + 1)?;
-            actuals.push((v, scalar(self.h, self.h.expr(value).ty, arg.span)?));
+            actuals.push((v, self.scalar(self.h.expr(value).ty, arg.span)?));
             core.push(c);
         }
         if actuals.len() != args.len() {
@@ -849,6 +896,18 @@ impl Context<'_> {
                     ) {
                         return exclude(stmt.span, "assignment to parameter");
                     }
+                    if let Some(slots) = self.slots {
+                        block::assign(
+                            self,
+                            slots,
+                            *place,
+                            *value,
+                            &indent,
+                            &mut direct,
+                            &mut core,
+                        )?;
+                        continue;
+                    }
                     let (dest, key) = self.place(*place)?;
                     let (d, c) = self.expr(*value, 0)?;
                     writeln!(direct, "{indent}{dest} := {d}").unwrap();
@@ -870,6 +929,15 @@ impl Context<'_> {
                         direct.push_str(&ds);
                     }
                     core.push(format!(".ifThenElse [{}] {cs} s", cases.join(", ")));
+                }
+                StmtKindHir::Case {
+                    selector,
+                    arms,
+                    else_body,
+                } => {
+                    let (d, c) = self.case_stmt(*selector, arms, else_body, level)?;
+                    direct.push_str(&d);
+                    core.push(c);
                 }
                 StmtKindHir::Empty => core.push(".empty s".into()),
                 _ => return exclude(stmt.span, "unsupported statement"),
