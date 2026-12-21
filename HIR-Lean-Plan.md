@@ -204,7 +204,7 @@ before starting it. If a later feature is infeasible, earlier releases stand.
 | --- | --- | --- |
 | 1a | Mixed projects emit exactly the eligible dependency closure. Negative selection, changed dependencies and stale files fail as specified. Boolean guard regressions pass. Scaling meets its specification and Q3 agreement gate. | Coverage and manifest fixtures, Lean theorems, LLVM comparisons, multiply-before-clamping overflow witness |
 | 1b | Emit composed pure functions across the added scalar types. Preserve argument order, conversions and trap priority. | Generated call graph, mixed-width tests, guarded division and reversed-name regressions |
-| 2 | Prove the 100-call deadline, boundary priority, alarm latch and output invariant for arbitrary histories. Reject invalid enum and subrange assumptions. | Initialization and induction proofs, boundary traces at calls 99–101, conflicting-command witness |
+| 2 | Prove both cylinder deadlines, feedback priority, direction-specific alarm latching and output interlocks for arbitrary histories. Reject invalid enum and subrange assumptions. | Initialization and induction proofs, a full stroke in each direction, traces at calls 99–101 for each stroke, conflicting-command witness |
 | 3 | Prove watchdog timeout and recovery with explicit clock assumptions. Match runtime traces for skipped, repeated, nested and independent calls, retained inputs and output copying. | Mixed-project exclusion paths, scan traces, freshness proof and duplicate-message counterexample |
 | 4 | Prove moving-average history equivalence and matrix indexing, bounds and product correctness. | Lean proofs, wraparound and nonsymmetric matrix witnesses, package pin record |
 | 5 | Check exact inverse identities and singular handling, derivative and integral specifications and the concrete representation bridge approved in Q8. | Theorems with stated domains, cofactor and sample-period witnesses |
@@ -390,11 +390,29 @@ output projection. Preserve ordered assignments, unassigned fields and traps.
 Require every input on each call initially. Supply a trace runner and induction
 lemmas so proofs can use an initial condition and a one-step invariant.
 
-**Timeout sequence.** From entry to Extending with a zero counter, prove that
-within the next 100 invocations the FB reaches Complete or Alarm for every
-feedback history without reset or cancellation. Specify feedback priority on
-call 100, prove absent feedback forces Alarm and prove Alarm latches until reset.
-Mutate the deadline comparison to delay the alarm by one call.
+**Showcase — double-acting cylinder.** A single FB controls two solenoid
+commands. An operator can extend and then retract without resetting the FB.
+Each stroke has its own start command, end switch and timeout alarm.
+
+| Start command | Moving state | Energized command | Target switch | Success | Timeout |
+| --- | --- | --- | --- | --- | --- |
+| `StartExtend` | `Extending` | `ExtendCmd` | `AtExtended` | `Extended` | `ExtendAlarm` |
+| `StartRetract` | `Retracting` | `RetractCmd` | `AtRetracted` | `Retracted` | `RetractAlarm` |
+
+Prove that neither direction can energize both commands. From entry into
+either moving state, prove that the matching completion or alarm occurs
+within 100 further calls unless reset or cancelled. The opposite switch
+cannot complete the stroke or restart the counter. Prove that each alarm
+keeps both commands off until reset. These properties describe the FB's
+response to sampled inputs, without assuming that the cylinder moves.
+
+Demonstrate a successful extension followed by a jammed retraction.
+Keep `AtExtended` high and `AtRetracted` low. On retraction call 99 the
+retract command is still on. On call 100 it turns off and `RetractAlarm`
+latches. On call 101 a new extend request cannot clear it. Repeat with
+`AtRetracted` arriving on call 100 to show that completion wins. Mirror
+the boundary tests for extension. Mutate only the retract comparison to
+delay its alarm by one call, leaving the extension tests green.
 
 **Direction commands.** Prove by induction from initialization that forward
 and reverse commands are never simultaneously true. Remove a guard and show
@@ -423,14 +441,19 @@ and split between application specifications and optional compiler agreement.
    representations. Exclude unsupported representations with a reason.
    Check subranges at their real ST boundaries, including unsigned values
    crossing the sign bit. Resolve mismatches before admitting a type.
-3. **Timeout contract.** Start in Idle. A start request enters Extending
-   with a zero counter. The entry call does not count. Reset takes priority
-   and returns to Idle. Cancellation aborts Extending before feedback.
-   Otherwise feedback wins on calls 1–100, including call 100. Without
-   feedback, call 100 enters Alarm. Complete and Alarm persist until reset.
-   Ignore repeated starts outside Idle. Prove progress and absence of traps
-   for arbitrary feedback under the stated reset and cancellation assumptions.
-   Show calls 99–101 and the delayed-alarm mutation.
+3. **Cylinder contract.** Start in `Idle` with both commands off. Accept
+   a rising edge on either start input from `Idle`, `Extended` or
+   `Retracted` only when the other start input is low. If the requested
+   switch is already active, complete immediately without a command pulse.
+   Otherwise enter the matching moving state with a zero counter. Ignore
+   new starts during motion or alarm and never queue them. Track both
+   input levels on every call so a held request cannot restart motion.
+   Reset has highest priority and returns to `Idle`. Cancel blocks starts
+   and aborts motion to `Idle` before checking feedback, but cannot clear
+   an alarm. The entry call does not count. Check the target switch before
+   timeout on calls 1–100. With no target feedback, latch the matching
+   alarm on call 100. Deactivate both commands outside motion. Prove both
+   deadlines and absence of traps for arbitrary feedback histories.
 4. **Direction contract.** Use a separate reversing-drive example. Start
    with both commands off. Stop or simultaneous requests clear both commands.
    A reversal must pass through at least one invocation with both off.
