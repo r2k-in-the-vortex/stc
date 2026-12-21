@@ -4,13 +4,13 @@ Let an engineer prove properties of selected ST functions, function blocks (FBs)
 and single-task programs while the rest of the application continues to build
 normally. Each phase ends with a runnable industrial example and a checked proof.
 
-## Status — Phase 1a accepted, Phase 1b awaiting scope approval
+## Status — Phase 1a accepted, Phase 1b scope approved
 
 This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
 with the branch and delivery exceptions below. The owner answered Q1–Q8 on
 2026-12-16 and approved this plan and Phase 1a scope the same day.
 The owner accepted Phase 1a on 2026-12-20 and directed separate follow-up
-on the Intel macOS download failure. Phase 1b has not started. Acceptance
+on the Intel macOS download failure. Phase 1b Q1–Q4 were approved on 2026-12-20. Acceptance
 does not authorize a PR, merge or change to the release target.
 
 ## Phase 0 — close owner questions and lock scope
@@ -231,7 +231,7 @@ unrelated failure. Record the failure even if a rerun passes.
 | --- | --- | --- | --- | --- | --- |
 | 0 | Accepted | 2026-12-16 | `fdb429e` | [49957575672](https://github.com/r2k-in-the-vortex/stc/actions/runs/49957575672) | Owner approval 2026-12-16, D-293–296 |
 | 1a | Accepted by owner, CI exception below | 2026-12-20 | `39595cc` | [50694527256](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256) | [Walkthrough](examples/verification/scaling/README.md) and owner acceptance |
-| 1b | Proposed scope, awaiting owner approval | — | — | — | [Open questions](#phase-1b-owner-questions) |
+| 1b | Scope approved 2026-12-20, implementation pending | — | — | — | [Owner decisions](#phase-1b-owner-decisions), D-297 |
 | 2 | State-machine extension | — | — | — | — |
 | 3 | Scan extension | — | — | — | — |
 | 4 | Collections extension | — | — | — | — |
@@ -315,10 +315,9 @@ imports in dependency order and invalidate callers when a dependency changes.
 conversion helpers and prove the same result. Exercise guarded division, swapped
 named arguments and the existing competing-trap and captured-read regressions.
 
-#### Phase 1b owner questions
+#### Phase 1b owner decisions
 
-The following recommendations are proposals. Confirm or amend them before
-implementation. Keep the Phase 1a example runnable unchanged.
+The owner approved Q1–Q4 as recommended on 2026-12-20 (D-297). Keep the Phase 1a example runnable unchanged.
 
 1. **Which calls and declarations qualify?** Support acyclic calls between
    source-defined pure functions, including namespaced helpers, required
@@ -355,7 +354,7 @@ dependency reports the complete path, and unrelated eligible roots still
 work. Check source-order evaluation before formal binding with two competing
 traps. Keep `Specification` as the default Lake target and `Agreement` in the
 optional compiler build. No new release or integration decision is needed
-to start Phase 1b once its scope is approved.
+to start Phase 1b.
 
 ### 2. Readable state machines
 
