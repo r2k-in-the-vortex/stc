@@ -1,0 +1,14 @@
+{"version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "stc",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "../../../lean",
+   "copy": false,
+   "configFile": "lakefile.lean"}],
+ "name": "sensor",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}
