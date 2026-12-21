@@ -204,7 +204,7 @@ before starting it. If a later feature is infeasible, earlier releases stand.
 | --- | --- | --- |
 | 1a | Mixed projects emit exactly the eligible dependency closure. Negative selection, changed dependencies and stale files fail as specified. Boolean guard regressions pass. Scaling meets its specification and Q3 agreement gate. | Coverage and manifest fixtures, Lean theorems, LLVM comparisons, multiply-before-clamping overflow witness |
 | 1b | Emit composed pure functions across the added scalar types. Preserve argument order, conversions and trap priority. | Generated call graph, mixed-width tests, guarded division and reversed-name regressions |
-| 2 | Prove both cylinder deadlines, feedback priority, direction-specific alarm latching and output interlocks for arbitrary histories. Reject invalid enum and subrange assumptions. | Initialization and induction proofs, a full stroke in each direction, traces at calls 99–101 for each stroke, conflicting-command witness |
+| 2 | Prove finite return to Idle or the matching alarm from either moving state, feedback priority, alarm latching and output interlocks for arbitrary histories. Reject invalid enum and subrange assumptions. | Initialization and induction proofs, a full stroke in each direction, traces at calls 99–101 for each stroke, conflicting-command witness |
 | 3 | Prove watchdog timeout and recovery with explicit clock assumptions. Match runtime traces for skipped, repeated, nested and independent calls, retained inputs and output copying. | Mixed-project exclusion paths, scan traces, freshness proof and duplicate-message counterexample |
 | 4 | Prove moving-average history equivalence and matrix indexing, bounds and product correctness. | Lean proofs, wraparound and nonsymmetric matrix witnesses, package pin record |
 | 5 | Check exact inverse identities and singular handling, derivative and integral specifications and the concrete representation bridge approved in Q8. | Theorems with stated domains, cofactor and sample-period witnesses |
@@ -396,21 +396,31 @@ Each stroke has its own start command, end switch and timeout alarm.
 
 | Start command | Moving state | Energized command | Target switch | Success | Timeout |
 | --- | --- | --- | --- | --- | --- |
-| `StartExtend` | `Extending` | `ExtendCmd` | `AtExtended` | `Extended` | `ExtendAlarm` |
-| `StartRetract` | `Retracting` | `RetractCmd` | `AtRetracted` | `Retracted` | `RetractAlarm` |
+| `StartExtend` | `Extending` | `ExtendCmd` | `AtExtended` | `Idle` | `ExtendAlarm` |
+| `StartRetract` | `Retracting` | `RetractCmd` | `AtRetracted` | `Idle` | `RetractAlarm` |
 
-Prove that neither direction can energize both commands. From entry into
-either moving state, prove that the matching completion or alarm occurs
-within 100 further calls unless reset or cancelled. The opposite switch
-cannot complete the stroke or restart the counter. Prove that each alarm
-keeps both commands off until reset. These properties describe the FB's
-response to sampled inputs, without assuming that the cylinder moves.
+**Required theorem — finite return to Idle or alarm.** From every reachable
+`Extending` or `Retracting` state with `elapsed = k`, prove `0 ≤ k < 100`.
+For every input history, if calls continue, the FB reaches `Idle` or the
+matching direction's alarm within the next `100 - k` calls without trapping.
+Reset and cancellation satisfy the bound by returning to `Idle` immediately.
+Prove that each call which stays in motion decreases the remaining budget
+by one, even if start commands repeat.
+The bound counts invocations, with no assumption about physical travel time.
 
-Demonstrate a successful extension followed by a jammed retraction.
+**Required theorem — successful completion.** In either direction, the target
+switch returns the FB to `Idle` and clears both commands on that same call,
+including call 100. Without reset, cancellation or target feedback, the
+corresponding alarm must latch exactly on call 100. The opposite switch
+cannot complete the stroke or restart the counter. Prove that both commands
+are never active together and that either alarm keeps them off until reset.
+
+Demonstrate `Idle → Extending → Idle → Retracting → Idle` without a reset.
+Then repeat with a jammed retraction.
 Keep `AtExtended` high and `AtRetracted` low. On retraction call 99 the
 retract command is still on. On call 100 it turns off and `RetractAlarm`
 latches. On call 101 a new extend request cannot clear it. Repeat with
-`AtRetracted` arriving on call 100 to show that completion wins. Mirror
+`AtRetracted` arriving on call 100 to show immediate return to `Idle`. Mirror
 the boundary tests for extension. Mutate only the retract comparison to
 delay its alarm by one call, leaving the extension tests green.
 
@@ -442,16 +452,17 @@ and split between application specifications and optional compiler agreement.
    Check subranges at their real ST boundaries, including unsigned values
    crossing the sign bit. Resolve mismatches before admitting a type.
 3. **Cylinder contract.** Start in `Idle` with both commands off. Accept
-   a rising edge on either start input from `Idle`, `Extended` or
-   `Retracted` only when the other start input is low. If the requested
-   switch is already active, complete immediately without a command pulse.
+   a rising edge on either start input only in `Idle` and only when the
+   other start input is low. If the requested switch is already active,
+   stay in `Idle` without a command pulse.
    Otherwise enter the matching moving state with a zero counter. Ignore
    new starts during motion or alarm and never queue them. Track both
    input levels on every call so a held request cannot restart motion.
    Reset has highest priority and returns to `Idle`. Cancel blocks starts
    and aborts motion to `Idle` before checking feedback, but cannot clear
    an alarm. The entry call does not count. Check the target switch before
-   timeout on calls 1–100. With no target feedback, latch the matching
+   timeout on calls 1–100 and return directly to `Idle` on success.
+   With no target feedback, latch the matching
    alarm on call 100. Deactivate both commands outside motion. Prove both
    deadlines and absence of traps for arbitrary feedback histories.
 4. **Direction contract.** Use a separate reversing-drive example. Start
