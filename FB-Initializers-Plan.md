@@ -1,0 +1,96 @@
+# Function block declaration initializers
+
+## Phase 0 — reproduce and approve
+
+Status on 2026-12-21: awaiting owner approval under
+[Feature Development](workflows/FEATURE-DEVELOPMENT.md) §§2–4.
+Branch `codex/fb-initializers` starts at local `WL-7` (`821c47c`), also the
+base of `codex/hir-lean-plan`. Deliver the compiler fix independently.
+
+**Goal.** Ensure each fresh FB instance sees its declared field values
+before its first call. Preserve the distinction between instance lifetime
+and call lifetime.
+
+**Baseline.** Built the WL-7 debug compiler and runtime, compiled a one-cycle
+ST program to LLVM IR and an executable, then inspected its snapshot.
+The FB samples `VAR_OUTPUT Y : DINT := 17` and `VAR N : DINT := 14` before
+adding 1 and 2 respectively. It overwrites a temporary initialized to 9.
+
+| Observation | WL-7 | Required |
+| --- | --- | --- |
+| PROGRAM instance, first call | 0, 0 | 17, 14 |
+| Same instance, second call | 1, 2 | 18, 16 |
+| Global instance, first call | 0, 0 | 17, 14 |
+| Function-local instance, sum at entry | 0 | 31 |
+| Temporary on both calls | 9, 9 | 9, 9 |
+| Direct PROGRAM scalar | 23 | 23 |
+
+[Global and PROGRAM initialization](crates/stc-codegen/src/unit.rs#L1903)
+skips declarations lacking an outer initializer. Inspect the separate
+stack allocation path as well. Preserve the per-leaf storage and restore
+contracts in D-032, D-102, D-131 and D-147.
+
+### Owner decisions proposed
+
+1. **Scope.** Cover explicit field initializers accepted by the existing
+   frontend for stored FB inputs, outputs and locals, including nested,
+   inherited and array-contained FBs in global, PROGRAM and stack storage.
+   Keep current initializer legality and diagnostics. Exclude unrelated
+   standalone type-default changes, class construction, CTFE and new syntax.
+2. **Precedence.** Apply existing legal configuration or instance overrides
+   before falling back to field declarations and then existing type defaults.
+   Resolve precedence per leaf. An explicit zero wins. Preserve existing
+   expression evaluation rules. A supplied call input replaces its stored
+   value. Never reapply instance defaults on an ordinary call.
+3. **Lifetime.** Initialize fresh storage once, including each new stack
+   instance. Preserve restored retained values and matching online-change
+   roots. Initialize only new roots during online change. A changed default
+   takes effect on fresh initialization. No ABI or migration policy change.
+4. **Delivery.** Verify and push the standalone fix first. After green CI
+   and the manual walkthrough, integrate the verified commits into
+   `codex/hir-lean-plan` without waiting for a release merge. Remove only
+   exclusions for defaults proven to agree with the executable. Keep the
+   two branches independently reviewable. No PR or parent merge without
+   owner approval.
+
+**Exit and evidence.** Owner approves the plan and decisions. Record answers
+in the plan and amend the applicable decisions before implementation.
+Use the workflow's per-phase handoff, review, checks and CI gates. Report
+new semantic questions before proceeding.
+
+## Phase 1 — initialize fresh instances
+
+**Goal and work.** Derive effective field initialization from typed HIR.
+Use it for persistent and stack storage, including nested paths. Preserve
+object records, independent instances and temporary initialization. Inspect
+initializer metadata as well as generated stores.
+
+**Exit and evidence.** Commit failing-then-passing compiled regressions
+for the table, independent instances, nested and inherited fields, arrays,
+explicit overrides where legal and input replacement. Check generated IR,
+run affected compiler suites and demonstrate a passing full CI run.
+No intermediate delivery may overwrite a preserved root.
+
+## Phase 2 — verify restart and online change
+
+**Goal and work.** Exercise cold start, warm restore and online changes with
+mixed existing and new fields. Check changed initializer diagnostics and
+metadata against actual values. Correct any discrepancies within scope.
+
+**Exit and evidence.** Assert values before and after restart, a compatible
+change and rollback. Demonstrate that preserved values survive and fresh
+leaves get their defaults once. Run full CI, update durable documentation
+and present a reproducible manual walkthrough for owner review.
+
+## Downstream integration — Lean branch only
+
+**Goal and work.** Bring the verified compiler commits into the Lean branch.
+Allow matching nonzero initializers in the supported subset. Keep exclusions
+for unsupported expressions and representations. Leave the WL-7 fix free of
+Lean-emitter dependencies.
+
+**Exit and evidence.** Add a nonzero FB example comparing compiled startup
+and repeated calls with generated Lean. Check the default specification,
+optional interpreter agreement and transitive eligibility. Rerun the motion
+showcase, existing proofs and full branch CI. Record the branch revisions
+and results separately.
