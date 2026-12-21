@@ -715,6 +715,17 @@ pub struct ArgHir {
     pub span: Span,
 }
 
+impl ArgHir {
+    /// Evaluate supplied inputs in source order, even for named calls. Only
+    /// bind the resulting values by formal parameter after evaluation, so
+    /// reordering arguments cannot change observable reads or trap priority.
+    pub fn inputs(args: &[Self]) -> impl DoubleEndedIterator<Item = (&Self, ExprId)> {
+        args.iter()
+            .filter(|arg| arg.direction == ArgDirection::Input)
+            .filter_map(|arg| arg.value.map(|value| (arg, value)))
+    }
+}
+
 /// One expression.
 #[derive(Clone, Debug)]
 pub struct ExprHir {

@@ -211,12 +211,9 @@ impl Lowerer<'_> {
                     }
                 }
                 tasks.push(Task::Apply(id));
-                for arg in args.iter().rev() {
-                    if arg.direction == stc_hir::ArgDirection::Input
-                        && let Some(value) = arg.value
-                    {
-                        tasks.push(Task::Eval(value));
-                    }
+                // The task stack pops the first source argument first.
+                for (_, value) in stc_hir::ArgHir::inputs(&args).rev() {
+                    tasks.push(Task::Eval(value));
                 }
             }
             ExprKindHir::Ref { target } => {
@@ -376,12 +373,7 @@ impl Lowerer<'_> {
                 values.push(value);
             }
             ExprKindHir::Call { callee, args } => {
-                let provided = args
-                    .iter()
-                    .filter(|arg| {
-                        arg.direction == stc_hir::ArgDirection::Input && arg.value.is_some()
-                    })
-                    .count();
+                let provided = stc_hir::ArgHir::inputs(&args).count();
                 if values.len() < provided {
                     return Err(CodegenError::internal("missing call argument value"));
                 }
@@ -894,12 +886,8 @@ impl Lowerer<'_> {
         match &callee {
             CalleeHir::Function(def) => {
                 let mut supplied = Vec::new();
-                for arg in &args {
-                    if arg.direction == stc_hir::ArgDirection::Input
-                        && let Some(value) = arg.value
-                    {
-                        supplied.push(self.lower_expr(f, info, value)?);
-                    }
+                for (_, value) in stc_hir::ArgHir::inputs(&args) {
+                    supplied.push(self.lower_expr(f, info, value)?);
                 }
                 let _ = self.lower_function_call(
                     f, info, *def, &args, &supplied, expr.ty, expr.span, true,
@@ -908,12 +896,8 @@ impl Lowerer<'_> {
             }
             CalleeHir::Method { receiver, def } => {
                 let mut supplied = Vec::new();
-                for arg in &args {
-                    if arg.direction == stc_hir::ArgDirection::Input
-                        && let Some(value) = arg.value
-                    {
-                        supplied.push(self.lower_expr(f, info, value)?);
-                    }
+                for (_, value) in stc_hir::ArgHir::inputs(&args) {
+                    supplied.push(self.lower_expr(f, info, value)?);
                 }
                 let _ = self.lower_method_call(
                     f, info, *receiver, *def, &args, &supplied, expr.ty, expr.span, true,
@@ -922,12 +906,8 @@ impl Lowerer<'_> {
             }
             CalleeHir::SuperMethod { receiver, def } => {
                 let mut supplied = Vec::new();
-                for arg in &args {
-                    if arg.direction == stc_hir::ArgDirection::Input
-                        && let Some(value) = arg.value
-                    {
-                        supplied.push(self.lower_expr(f, info, value)?);
-                    }
+                for (_, value) in stc_hir::ArgHir::inputs(&args) {
+                    supplied.push(self.lower_expr(f, info, value)?);
                 }
                 let _ = self.lower_super_method_call(
                     f, info, *receiver, *def, &args, &supplied, expr.ty, expr.span, true,
@@ -940,12 +920,8 @@ impl Lowerer<'_> {
                 method,
             } => {
                 let mut supplied = Vec::new();
-                for arg in &args {
-                    if arg.direction == stc_hir::ArgDirection::Input
-                        && let Some(value) = arg.value
-                    {
-                        supplied.push(self.lower_expr(f, info, value)?);
-                    }
+                for (_, value) in stc_hir::ArgHir::inputs(&args) {
+                    supplied.push(self.lower_expr(f, info, value)?);
                 }
                 let _ = self.lower_interface_method(
                     f, info, *receiver, *interface, *method, &args, &supplied, expr.ty, expr.span,
