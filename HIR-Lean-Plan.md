@@ -4,7 +4,7 @@ Let an engineer prove properties of selected ST functions, function blocks (FBs)
 and single-task programs while the rest of the application continues to build
 normally. Each phase ends with a runnable industrial example and a checked proof.
 
-## Status — Phases 1a and 1b accepted, Phase 2 awaiting scope approval
+## Status — Phases 1a and 1b accepted, Phase 2 scope approved
 
 This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
 with the branch and delivery exceptions below. The owner answered Q1–Q8 on
@@ -233,7 +233,7 @@ unrelated failure. Record the failure even if a rerun passes.
 | 0 | Accepted | 2026-12-16 | `fdb429e` | [49957575672](https://github.com/r2k-in-the-vortex/stc/actions/runs/49957575672) | Owner approval 2026-12-16, D-293–296 |
 | 1a | Accepted by owner, CI exception below | 2026-12-20 | `39595cc` | [50694527256](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256) | [Walkthrough](examples/verification/scaling/README.md) and owner acceptance |
 | 1b | Accepted by owner with D-067 unchanged | 2026-12-20 | `1777ca8` | [50712668155](https://github.com/r2k-in-the-vortex/stc/actions/runs/50712668155) | [Sensor walkthrough](examples/verification/sensor/README.md), D-297 amendment |
-| 2 | Awaiting owner approval | — | — | — | [Proposed scope](#phase-2-owner-questions) |
+| 2 | Scope approved 2026-12-20, in progress | — | — | — | [Owner decisions](#phase-2-owner-decisions), D-298 |
 | 3 | Scan extension | — | — | — | — |
 | 4 | Collections extension | — | — | — | — |
 | 5 | Numerical extension | — | — | — | — |
@@ -428,9 +428,10 @@ delay its alarm by one call, leaving the extension tests green.
 and reverse commands are never simultaneously true. Remove a guard and show
 the conflicting request trace. This concerns commanded outputs only.
 
-#### Phase 2 owner questions
+#### Phase 2 owner decisions
 
-The following recommendations need owner approval before implementation.
+The owner approved Q1–Q5 on 2026-12-20 with the revised five-state cylinder
+and the finite return theorem above (D-298).
 Keep the existing CLI, transitive eligibility, source names, checked operations
 and split between application specifications and optional compiler agreement.
 
