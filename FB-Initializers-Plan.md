@@ -2,7 +2,7 @@
 
 ## Phase 0 — reproduce and approve
 
-Status on 2026-12-21: awaiting owner approval under
+The owner approved the plan and Q1–Q4 on 2026-12-21 under
 [Feature Development](workflows/FEATURE-DEVELOPMENT.md) §§2–4.
 Branch `codex/fb-initializers` starts at local `WL-7` (`821c47c`), also the
 base of `codex/hir-lean-plan`. Deliver the compiler fix independently.
@@ -30,15 +30,16 @@ skips declarations lacking an outer initializer. Inspect the separate
 stack allocation path as well. Preserve the per-leaf storage and restore
 contracts in D-032, D-102, D-131 and D-147.
 
-### Owner decisions proposed
+### Approved owner decisions
 
 1. **Scope.** Cover explicit field initializers accepted by the existing
    frontend for stored FB inputs, outputs and locals, including nested,
    inherited and array-contained FBs in global, PROGRAM and stack storage.
    Keep current initializer legality and diagnostics. Exclude unrelated
    standalone type-default changes, class construction, CTFE and new syntax.
-2. **Precedence.** Apply existing legal configuration or instance overrides
-   before falling back to field declarations and then existing type defaults.
+2. **Precedence.** Use the first applicable value in descending priority
+   from configuration override to instance initializer, field declaration
+   and finally the existing type default.
    Resolve precedence per leaf. An explicit zero wins. Preserve existing
    expression evaluation rules. A supplied call input replaces its stored
    value. Never reapply instance defaults on an ordinary call.
@@ -53,10 +54,20 @@ contracts in D-032, D-102, D-131 and D-147.
    two branches independently reviewable. No PR or parent merge without
    owner approval.
 
-**Exit and evidence.** Owner approves the plan and decisions. Record answers
-in the plan and amend the applicable decisions before implementation.
+**Exit and evidence.** The [D-131 amendment](specification/Decisions.md)
+records the initialization contract. No owner questions remain open.
+Phase 1 begins after Phase 0 CI passes.
 Use the workflow's per-phase handoff, review, checks and CI gates. Report
 new semantic questions before proceeding.
+
+### Phase ledger
+
+| Phase | Status | Acceptance date | Commit | CI |
+| --- | --- | --- | --- | --- |
+| 0 | Owner approved Q1–Q4, pending CI | — | — | Pending |
+| 1 | Fresh instances, pending Phase 0 | — | — | — |
+| 2 | Lifecycle verification, pending Phase 1 | — | — | — |
+| Lean branch | Pending standalone verification and walkthrough | — | — | — |
 
 ## Phase 1 — initialize fresh instances
 
