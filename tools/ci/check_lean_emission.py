@@ -23,10 +23,10 @@ VECTORS = {
 }
 
 
-def compile_and_run(directory, body, trap=False):
+def compile_and_run(directory, body, trap=None, sources=SOURCES):
     source = directory / "scan.st"
     source.write_text(body, encoding="utf-8")
-    args = [STC, "build", *SOURCES, source, "--name", "probe", "--emit=exe",
+    args = [STC, "build", *sources, source, "--name", "probe", "--emit=ir,exe",
             "--out-dir", directory, "--runtime", RUNTIME]
     if os.environ.get("STC_CLANG"):
         args.extend(["--clang", os.environ["STC_CLANG"]])
@@ -37,9 +37,9 @@ def compile_and_run(directory, body, trap=False):
                             cwd=directory, capture_output=True, text=True)
     if trap:
         if result.returncode != 4 or not re.search(
-                r'stc: runtime trap: "?OVERFLOW\b', result.stderr):
-            raise RuntimeError(f"expected overflow, got {result.returncode}: {result.stderr}")
-        print("Mutation: Faulty(2147483647) trapped OVERFLOW in the executable")
+                rf'stc: runtime trap: "?{trap}\b', result.stderr):
+            raise RuntimeError(f"expected {trap}, got {result.returncode}: {result.stderr}")
+        print(f"Compiled witness trapped {trap} as expected")
         return {}
     if result.returncode:
         raise RuntimeError(result.stderr)
@@ -73,6 +73,25 @@ def comparisons(directory):
     return "\n".join(checks)
 
 
+def audit(project, source, namespace, expected):
+    result = subprocess.run(["lake", "env", "lean", "--stdin"], cwd=project,
+                            input=source, text=True,
+                            encoding="utf-8", stdout=subprocess.PIPE)
+    print(result.stdout)
+    result.check_returncode()
+    permitted = {"propext", "Classical.choice", "Quot.sound"}
+    for name, dependencies in re.findall(
+        rf"'{namespace}\.(\w+)' (?:depends on axioms: \[([^\]]*)\]|does not depend on any axioms)",
+        result.stdout,
+    ):
+        extra = set(dependencies.split(", ")) - permitted - {""}
+        if extra:
+            raise RuntimeError(f"unreviewed axioms in {name}: {extra}")
+        expected.discard(name)
+    if expected:
+        raise RuntimeError(f"missing theorem audits: {expected}")
+
+
 def main():
     # Reproduce the application walkthrough without any optional modules.
     subprocess.run([STC, "emit-lean", "--pou", "Scale", SOURCES[0], PROJECT / "driver.st"],
@@ -88,7 +107,7 @@ def main():
         directory = Path(tmp)
         checks = comparisons(directory)
         compile_and_run(directory, "PROGRAM Main\nVAR y : DINT; END_VAR\n"
-                        "y := Faulty(DINT#2147483647);\nEND_PROGRAM\n", trap=True)
+                        "y := Faulty(DINT#2147483647);\nEND_PROGRAM\n", trap="OVERFLOW")
         imports = "import Agreement\n" + "".join(
             f"import Generated.P_{fn.upper()}\n" for fn in [*VECTORS, "Faulty"]
         )
@@ -100,23 +119,8 @@ example : P_FAULTY.run 2147483647 = .error .overflow := by rfl
 example : P_FAULTY.core 2147483647 = some (.error .overflow) := by rfl
 example : P_ADJUST.run (-2147483648) = .error .overflow := by rfl
 """
-        result = subprocess.run(["lake", "env", "lean", "--stdin"], cwd=PROJECT,
-                                input=prelude + "\n" + checks, text=True,
-                                encoding="utf-8", stdout=subprocess.PIPE)
-        print(result.stdout)
-        result.check_returncode()
-        permitted = {"propext", "Classical.choice", "Quot.sound"}
-        expected = {"correct", "agreement", "bounds", "endpoints", "monotone", "error_bound"}
-        for name, dependencies in re.findall(
-            r"'Scaling\.(\w+)' (?:depends on axioms: \[([^\]]*)\]|does not depend on any axioms)",
-            result.stdout,
-        ):
-            extra = set(dependencies.split(", ")) - permitted - {""}
-            if extra:
-                raise RuntimeError(f"unreviewed axioms in {name}: {extra}")
-            expected.discard(name)
-        if expected:
-            raise RuntimeError(f"missing theorem audits: {expected}")
+        audit(PROJECT, prelude + "\n" + checks, "Scaling",
+              {"correct", "agreement", "bounds", "endpoints", "monotone", "error_bound"})
         print(f"{len(checks.splitlines())} comparisons with compiled ST passed")
 
 

@@ -635,6 +635,10 @@ jobs:
         env:
           STC_CLANG: /usr/bin/clang
         run: python3 tools/ci/check_lean_emission.py
+      - name: Check composed sensor proofs, dependency updates and scalar traps
+        env:
+          STC_CLANG: /usr/bin/clang
+        run: python3 tools/ci/check_lean_sensor.py
       - name: Run the reference-interpreter reader, case, result, and CLI tests
         working-directory: lean
         shell: bash
