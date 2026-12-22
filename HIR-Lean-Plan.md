@@ -4,7 +4,7 @@ Let an engineer prove properties of selected ST functions, function blocks (FBs)
 and single-task programs while the rest of the application continues to build
 normally. Each phase ends with a runnable industrial example and a checked proof.
 
-## Status — Phases 1a, 1b and 2 accepted, Phase 3 proposed
+## Status — Phases 1a, 1b and 2 accepted, Phase 3a in progress
 
 This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
 with the branch and delivery exceptions below. The owner answered Q1–Q8 on
@@ -235,7 +235,9 @@ unrelated failure. Record the failure even if a rerun passes.
 | 1a | Accepted by owner, CI exception below | 2026-12-20 | `39595cc` | [50694527256](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256) | [Walkthrough](examples/verification/scaling/README.md) and owner acceptance |
 | 1b | Accepted by owner with D-067 unchanged | 2026-12-20 | `1777ca8` | [50712668155](https://github.com/r2k-in-the-vortex/stc/actions/runs/50712668155) | [Sensor walkthrough](examples/verification/sensor/README.md), D-297 amendment |
 | 2 | Accepted by owner | 2026-12-22 | `2efe5f5` | [50989013291](https://github.com/r2k-in-the-vortex/stc/actions/runs/50989013291) | [Motion walkthrough](examples/verification/motion/README.md), D-298 and initializer integration |
-| 3 | Proposed split, awaiting owner approval | — | — | — | Q1–Q5 below |
+| 3a | Approved 2026-12-22, in progress | — | — | — | Q1–Q5, D-299 |
+| 3b | Scan extension | — | — | — | Detailed review pending |
+| 3c | Timed extension | — | — | — | Detailed review pending |
 | 4 | Collections extension | — | — | — | — |
 | 5 | Numerical extension | — | — | — | — |
 | 6 | Control extension | — | — | — | — |
@@ -511,20 +513,19 @@ and split between application specifications and optional compiler agreement.
   dispenser proofs `2efe5f5` passed [all 45 CI jobs](https://github.com/r2k-in-the-vortex/stc/actions/runs/50989013291),
   including Lean, coverage and macOS smoke. The [integration record](FB-Initializers-Plan.md)
   lists the local checks.
-- The owner accepted Phase 2 on 2026-12-22. Phase 3 requires separate approval.
+- The owner accepted Phase 2 on 2026-12-22. The owner approved Phase 3a separately on the same day.
 
 ### 3. Composition and single-task scans
 
 **Goal.** Verify collaborating FBs and a deterministic single-task PROGRAM
 while keeping device drivers outside the model.
 
-**Proposed sequence, pending owner approval.** Keep the Phase 3 exit above.
-Each increment has its own walkthrough, CI and acceptance. Start only 3a
-after approval. Revisit the detailed scan and clock contracts before 3b and
+**Owner-approved sequence (2026-12-22, D-299).** Keep the Phase 3 exit above.
+Each increment has its own walkthrough, CI and acceptance. Approval covers 3a implementation only. Revisit the detailed scan and clock contracts before 3b and
 3c respectively. Keep the existing CLI, pinned core Lean, transitive
 eligibility, default specification and optional compiler checks throughout.
 
-#### Phase 3 owner questions and recommendations
+#### Phase 3 owner decisions (Q1–Q5 approved as recommended)
 
 1. **Delivery boundary.** Split into 3a ordinary FB composition, 3b single-task
    PROGRAM scans and untimed standard blocks, then 3c timers and elapsed time.
