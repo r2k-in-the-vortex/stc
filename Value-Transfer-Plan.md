@@ -2,17 +2,18 @@
 
 ## Status and delivery
 
-Phase 0 open, 2026-12-22. Owner requested a plan. Q1–Q9 are recommendations
-pending approval. No compiler changes authorized by this document.
+Owner approved Q1–Q9 as recommended on 2026-12-22 and authorized Phase 1.
+See D-300 and D-301. Phase 0 awaits CI. Later implementation phases remain
+separate. The Lean branch stays on hold.
 
 - Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
   fetch, `origin/WL-7` was one commit behind (`3b565c7`). No base changes.
 - Lean Phase 3a is paused at local `codex/hir-lean-plan` (`5ad44d6`).
   Neither that checkpoint nor the separate FB initializer changes are
   prerequisites for this branch. Keep a clean path back to WL-7.
-- Follow [Feature Development](workflows/FEATURE-DEVELOPMENT.md). After
-  approval, record durable decisions in [Decisions](specification/Decisions.md)
-  by amendment where appropriate, then hand off one phase at a time.
+- Follow [Feature Development](workflows/FEATURE-DEVELOPMENT.md). Durable
+  decisions are recorded in [Decisions](specification/Decisions.md)
+  by amendment. Hand off one phase at a time.
   Check decision IDs on both branches before allocation. The Lean branch
   already uses D-293 through D-299.
 
@@ -99,7 +100,7 @@ and writable addresses, document each exemption and guard against new bypasses.
 ## Phase 0 — owner decisions
 
 **Goal and work.** Agree on language behavior, compatibility and release gates
-before changing the compiler. The recommendations below form the proposed
+before changing the compiler. The decisions below define the approved
 scope. Check against D-014, D-015, D-064, D-065, D-130, D-138, D-146,
 D-147 and D-211 and the [calling convention](specification/Architecture/Architecture.md).
 
@@ -157,19 +158,40 @@ D-147 and D-211 and the [calling convention](specification/Architecture/Architec
    Stop for review if the extraction boundary prevents this proof. Keep application Lean emission and watchdog agreement on
    the Lean branch. Resume 3a only after owner review of the fix and
    explicit integration direction.
-9. **WL-7 prerequisites.** After approval, reuse the isolated baseline
+9. **WL-7 prerequisites.** Reuse the isolated baseline
    rustfmt and Clippy cleanup (`c01e7ec`) and unsigned subrange correction
    with regression (`ebd26f6`) from `codex/fb-initializers` as separate
    commits if still absent. The clean base fails `cargo fmt --all --check`
    at `crates/stc-driver/src/cli/catalog.rs` lines 1652 and 1791.
    The subrange correction is needed to trust unsigned boundary tests.
-   Do not import the rest of that branch.
+   Applied as `333f2b5` and `1dbf828` respectively. No other changes imported.
 
 **Exit and evidence.** Record Q1–Q9 answers, any specification amendments,
 the reviewed transfer inventory, branch and baseline evidence, approval
 date, commit and green CI. Until then there is no implementation handoff.
 
-## Implementation phases after approval
+### Reviewed transfer inventory
+
+Names refer to the WL-7 baseline. Each row names its semantic entry,
+HIR transfer or storage boundary, backend path and primary regression.
+Phase 1 will record the enforcement status for each route.
+
+| Route | Sema and HIR | Lowering and destination | Witness or gate | Phase |
+| --- | --- | --- | --- | --- |
+| Scalar assignment, function and method result | check_assign_parts, Assign, Cast | stmt to expr.write_place and place.write_place_path | Signed extension, same-width conversion, bad cast | 1 |
+| Call inputs and defaults | check.rs argument coercion, ArgHir.value | call, oop.lower_fb_call, unit.bind_abi_params | Named order, first trap, omitted input | 2 |
+| Functions and methods, including dispatch | ArgHir.target, output direction | call.prepare_indirect_argument, deferred copies or caller addresses | Widths, constraints, unwritten output, alias | 2 |
+| FB and standard FB outputs | ArgHir.field and target | oop.lower_fb_call, stdlib fields, output negation | Direct assignment oracle and two outputs | 2 |
+| PROGRAM inputs and outputs | check_config_value, BindingHir | unit before and after program body | Both configured directions | 3 |
+| Initializers and defaults | resolve_initializers, lower_initializer, declaration init | unit global and instance init, place array and struct builders, module initializer | Fresh vs preserved storage, constant rejection | 3 |
+| Loop control | check_for, For | stmt.lower_for, control variable store | Boundary step and overflow | 3 |
+| Direct and mapped I/O | PlaceHir direct and AT paths | expr.write_direct_pointer, bitfield, place and config routes | %Q and %M sentinels, reject %I writes | 3 |
+| Reference rebinding, dereference, pointer writes | RefAssign vs Assign, Deref | reference.write_deref and expr pointer address | Null, subrange, pointed value vs handle | 4 |
+| Writable aliases and configuration access | InOut, external_target, VarAccessHir, ConfigInitHir | call, oop, unit binding, place resolution | Immediate visibility and invalid pair rejection | 4 |
+| Records, arrays, strings and object values | StructInit, ArrayInit, aggregate and object assignment | place.write_leaf, write_aggregate_place, string_copy, reference.copy_object_state | Layout, capacity, split roots, lifetime, IN isolation | 4 |
+| Raw storage and ABI | Validated transfers vs internal operations | ir.store, storage helpers, descriptors and host services | Check payload types and review exemptions | 5 |
+
+## Implementation phases
 
 ### 1. Establish the shared transfer contract
 
@@ -274,7 +296,7 @@ No Lean application tooling is required to build the WL-7 fix.
 
 | Phase | Status | Accepted | Commit | CI |
 | --- | --- | --- | --- | --- |
-| 0 | Awaiting owner decisions | — | — | — |
+| 0 | Q1–Q9 approved 2026-12-22, CI pending | — | — | — |
 | 1 | Transfer contract | — | — | — |
 | 2 | Calls | — | — | — |
 | 3 | PROGRAM and implicit transfers | — | — | — |
