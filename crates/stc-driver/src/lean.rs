@@ -267,15 +267,22 @@ fn install_modules(stage: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 #[derive(Debug)]
-struct Exclusion(Span, String);
+struct Exclusion(Span, String, Vec<String>);
+impl Exclusion {
+    fn through(mut self, h: &HirCrate, id: DefId) -> Self {
+        self.2.push(name(h, id));
+        self
+    }
+}
 type Check<T> = Result<T, Exclusion>;
 fn exclude<T>(span: Span, reason: &str) -> Check<T> {
-    Err(Exclusion(span, reason.into()))
+    Err(Exclusion(span, reason.into(), Vec::new()))
 }
 
 type Functions = BTreeMap<String, (Span, Check<Unit>)>;
 
 struct Call {
+    inlined: bool,
     target: String,
     adapter: Option<String>,
 }
@@ -286,6 +293,7 @@ struct Unit {
     calls: Vec<Call>,
     wrapper: Option<String>,
     fb: bool,
+    children: BTreeSet<String>,
 }
 
 // Use an explicit traversal stack. A long chain of acyclic functions need
@@ -316,10 +324,14 @@ fn closure(
         let Some((span, item)) = functions.get(key) else {
             return Err(format!("{}: unavailable function", path.join(" -> ")));
         };
-        let failure = |pos: Span, reason: &str| {
+        let failure = |pos: Span, reason: &str, nested: &[String]| {
             format!(
                 "{}: {} at {}:{}..{}",
-                path.join(" -> "),
+                path.iter()
+                    .copied()
+                    .chain(nested.iter().rev().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" -> "),
                 reason,
                 sources.file_path(pos.file).unwrap_or_default(),
                 pos.start,
@@ -327,11 +339,14 @@ fn closure(
             )
         };
         if !active.insert(key) {
-            return Err(failure(*span, "recursive call"));
+            return Err(failure(*span, "recursive call", &[]));
         }
-        let unit = item.as_ref().map_err(|e| failure(e.0, &e.1))?;
+        let unit = item.as_ref().map_err(|e| failure(e.0, &e.1, &e.2))?;
         stack.push((key, true));
-        for call in unit.calls.iter().rev() {
+        for child in unit.children.iter().rev() {
+            stack.push((child, false));
+        }
+        for call in unit.calls.iter().rev().filter(|call| !call.inlined) {
             stack.push((&call.target, false));
         }
     }
@@ -340,7 +355,12 @@ fn closure(
 
 impl Unit {
     fn dependencies(&self) -> BTreeSet<&str> {
-        self.calls.iter().map(|c| c.target.as_str()).collect()
+        self.calls
+            .iter()
+            .filter(|c| !c.inlined)
+            .map(|c| c.target.as_str())
+            .chain(self.children.iter().map(String::as_str))
+            .collect()
     }
 
     fn render(&self, functions: &Functions, order: &[String], with_hir: bool) -> String {
@@ -358,7 +378,11 @@ impl Unit {
                 // their callee indices as arguments, so unrelated roots and
                 // diamond-shaped imports cannot change a call's destination.
                 let keys = std::iter::once(root)
-                    .chain(&order[..order.len() - 1])
+                    .chain(
+                        order[..order.len() - 1]
+                            .iter()
+                            .filter(|k| !functions[*k].1.as_ref().unwrap().fb),
+                    )
                     .collect::<Vec<_>>();
                 let indices: BTreeMap<_, _> = keys
                     .iter()
@@ -500,6 +524,8 @@ fn generate(h: &HirCrate, id: DefId, qualified: &str) -> Check<Unit> {
         output: &output,
         calls: Vec::new(),
         slots: None,
+        children: &[],
+        remaining_calls: 0,
     };
     let result = scalar(h, *result, def.span)?;
     let namespace = module(qualified);
@@ -601,6 +627,7 @@ fn generate(h: &HirCrate, id: DefId, qualified: &str) -> Check<Unit> {
         calls,
         wrapper,
         fb: false,
+        children: BTreeSet::new(),
     })
 }
 
@@ -610,6 +637,8 @@ struct Context<'a> {
     params: &'a [ParamId],
     output: &'a str,
     slots: Option<&'a [block::Slot]>,
+    children: &'a [block::Child],
+    remaining_calls: usize,
     calls: Vec<Call>,
 }
 
@@ -872,7 +901,11 @@ impl Context<'_> {
                     );
                     (format!("(← do {bindings}{call})"), Some(body))
                 };
-                self.calls.push(Call { target, adapter });
+                self.calls.push(Call {
+                    target,
+                    adapter,
+                    inlined: false,
+                });
                 Ok((direct, format!(".call (.function idx{idx} s) [{core}] s")))
             }
             _ => exclude(span, "unsupported call target"),
@@ -880,6 +913,10 @@ impl Context<'_> {
     }
 
     fn block(&mut self, ids: &[StmtId], level: usize) -> Check<Pair> {
+        let (direct, core) = self.statements(ids, level)?;
+        Ok((direct, format!("[{}]", core.join(", "))))
+    }
+    fn statements(&mut self, ids: &[StmtId], level: usize) -> Check<(String, Vec<String>)> {
         let mut direct = String::new();
         let mut core = Vec::new();
         let indent = "  ".repeat(level);
@@ -939,6 +976,9 @@ impl Context<'_> {
                     direct.push_str(&d);
                     core.push(c);
                 }
+                StmtKindHir::Call { call } if self.slots.is_some() => {
+                    self.invoke(*call, &indent, &mut direct, &mut core)?;
+                }
                 StmtKindHir::Empty => core.push(".empty s".into()),
                 _ => return exclude(stmt.span, "unsupported statement"),
             }
@@ -946,7 +986,7 @@ impl Context<'_> {
         if direct.is_empty() {
             writeln!(direct, "{indent}pure ()").unwrap();
         }
-        Ok((direct, format!("[{}]", core.join(", "))))
+        Ok((direct, core))
     }
 }
 

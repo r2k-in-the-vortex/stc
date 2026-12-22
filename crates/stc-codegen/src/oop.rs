@@ -7,7 +7,7 @@
 //! receive `(handle, table, ...)`; class methods dispatch through the
 //! TYPEINFO's class VTABLE (D-147–D-152).
 
-use stc_hir::{ArgDirection, ArgHir, DefId, DefKind, ExprId, FieldId, TyId};
+use stc_hir::{ArgHir, DefId, DefKind, ExprId, FieldId, TyId};
 use stc_span::Span;
 
 use crate::CodegenError;
@@ -142,10 +142,7 @@ impl Lowerer<'_> {
         };
         let record = self.object_receiver(f, info, instance, span)?;
         let table = Self::object_table_pointer(f, &record);
-        for arg in args {
-            if !matches!(arg.direction, ArgDirection::Input | ArgDirection::InOut) {
-                continue;
-            }
+        for arg in ArgHir::fb_inputs(args) {
             let field = arg
                 .field
                 .ok_or_else(|| CodegenError::internal("FB input argument has no field"))?;
@@ -161,10 +158,7 @@ impl Lowerer<'_> {
         self.record_checkpoint(f, span, crate::unit::checkpoint_flags::CALL);
         let callee = Self::slot_storage(f, info, slot);
         f.call_ptr(IrType::Void, &callee, &[record, table]);
-        for arg in args {
-            if arg.direction != ArgDirection::Output {
-                continue;
-            }
+        for arg in ArgHir::fb_outputs(args) {
             let field = arg
                 .field
                 .ok_or_else(|| CodegenError::internal("FB output argument has no field"))?;

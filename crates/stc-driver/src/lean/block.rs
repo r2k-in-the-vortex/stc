@@ -28,7 +28,11 @@ fn ident(name: &str) -> String {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Slot {
+    index: usize,
+    nested: bool,
+    output: Option<FieldId>,
     root: Root,
     member: Option<FieldId>,
     path: String,
@@ -105,14 +109,13 @@ fn root_place(h: &HirCrate, id: ExprId) -> Check<(Root, Option<FieldId>)> {
 }
 pub(super) fn place(h: &HirCrate, slots: &[Slot], id: ExprId) -> Check<Pair> {
     let key = root_place(h, id)?;
-    if let Some((i, slot)) = slots
+    if let Some(slot) = slots
         .iter()
-        .enumerate()
-        .find(|(_, s)| (s.root, s.member) == key)
+        .find(|s| !s.nested && (s.root, s.member) == key)
     {
-        return Ok((slot.path.clone(), format!(".local {i}")));
+        return Ok((slot.path.clone(), format!(".local {}", slot.index)));
     }
-    exclude(h.expr(id).span, "unsupported block place")
+    composition::output_place(h, slots, id)
 }
 
 pub(super) fn tag(h: &HirCrate, ty: TyId, v: &str) -> String {
@@ -201,6 +204,9 @@ pub(super) fn assign(
     let h = ctx.h;
     let e = h.expr(dest);
     let (root, member) = root_place(h, dest)?;
+    if !slots.iter().any(|s| s.root == root && !s.nested) {
+        return exclude(e.span, "direct child field write");
+    }
     if slots
         .iter()
         .any(|s| s.root == root && s.section == VarSectionKind::Input)
@@ -208,17 +214,13 @@ pub(super) fn assign(
         return exclude(e.span, "assignment to input");
     }
     if let Some((_, DefKind::Struct { .. })) = named(h, e.ty) {
-        let (src, _) = root_place(h, val)?;
-        writeln!(d, "{indent}{} := {}", root.name(h), src.name(h)).unwrap();
-        for (i, s) in slots.iter().enumerate().filter(|(_, s)| s.root == root) {
-            let Some((j, _)) = slots
-                .iter()
-                .enumerate()
-                .find(|(_, t)| t.root == src && t.member == s.member)
-            else {
-                return exclude(e.span, "incompatible structure");
-            };
-            c.push(format!(".assign ⟨.local {i}, s⟩ (.var (.local {j}) s) s"));
+        let (src, fields) = composition::record(h, slots, val, None)?;
+        writeln!(d, "{indent}{} := {src}", root.name(h)).unwrap();
+        for (s, j) in slots.iter().filter(|s| s.root == root).zip(fields) {
+            c.push(format!(
+                ".assign ⟨.local {}, s⟩ (.var (.local {j}) s) s",
+                s.index
+            ));
         }
         return Ok(());
     }
@@ -232,7 +234,19 @@ pub(super) fn assign(
         writeln!(d, "{indent}{name} := {v}").unwrap();
     }
     c.push(format!(".assign ⟨{key}, s⟩ ({rhs}) s"));
-    if let Some((_, DefKind::Subrange { lower, upper, .. })) = named(h, e.ty) {
+    check_range(h, e.ty, e.span, (&name, &key), indent, d, c)
+}
+
+fn check_range(
+    h: &HirCrate,
+    ty: TyId,
+    span: Span,
+    (name, key): (&str, &str),
+    indent: &str,
+    d: &mut String,
+    c: &mut Vec<String>,
+) -> Check<()> {
+    if let Some((_, DefKind::Subrange { lower, upper, .. })) = named(h, ty) {
         writeln!(
             d,
             "{indent}if {name} < ({lower} : Int) ∨ {name} > ({upper} : Int) then throw .range"
@@ -240,7 +254,7 @@ pub(super) fn assign(
         .unwrap();
         // The scalar core has no standalone trap statement. A failed
         // narrowing raises RANGE on exactly the out-of-bounds branch.
-        let ty = scalar_base(h, e.ty, e.span)?.core();
+        let ty = scalar_base(h, ty, span)?.core();
         let bad = format!(
             ".binary .or (.binary .lt (.var ({key}) s) (.literal ⟨{ty}, {lower}⟩ s) s) (.binary .gt (.var ({key}) s) (.literal ⟨{ty}, {upper}⟩ s) s) s"
         );
@@ -306,6 +320,7 @@ struct Binding {
     init: String,
     section: VarSectionKind,
     span: Span,
+    child_type: Option<String>,
 }
 
 fn declarations(h: &HirCrate, bindings: &[Binding], slots: &[Slot]) -> Check<String> {
@@ -374,7 +389,11 @@ fn declarations(h: &HirCrate, bindings: &[Binding], slots: &[Slot]) -> Check<Str
     ] {
         writeln!(result, "structure {name} where").unwrap();
         for b in bindings.iter().filter(|b| sections.contains(&b.section)) {
-            writeln!(result, "  {} : {}", b.name, lean_type(h, b.ty, b.span)?).unwrap();
+            let ty = match &b.child_type {
+                Some(ty) => ty.clone(),
+                None => lean_type(h, b.ty, b.span)?,
+            };
+            writeln!(result, "  {} : {}", b.name, ty).unwrap();
         }
         result.push_str("  deriving Repr, DecidableEq\n\n");
     }
@@ -425,7 +444,7 @@ fn direct(h: &HirCrate, bindings: &[Binding], slots: &[Slot], stmts: &str) -> Ch
         writeln!(out, "  let {mutable}{} := {rhs}", b.name).unwrap();
     }
     for s in slots {
-        if s.section == VarSectionKind::Temp {
+        if s.nested || s.section == VarSectionKind::Temp {
             continue;
         }
         let path = &s.path;
@@ -482,6 +501,8 @@ fn reference(h: &HirCrate, slots: &[Slot], qualified: &str, core: &str, calls: &
         let path = format!("{base}.{}", s.path);
         let v = if s.scalar == Scalar::Bool {
             format!("Stc.Sem.boolPayload {path}")
+        } else if s.nested && matches!(named(h, s.ty), Some((_, DefKind::Enum { .. }))) {
+            format!("{path}.tag")
         } else {
             tag(h, s.ty, &path)
         };
@@ -539,7 +560,27 @@ fn reference(h: &HirCrate, slots: &[Slot], qualified: &str, core: &str, calls: &
     .unwrap();
     result
 }
-pub(super) fn generate_fb(h: &HirCrate, id: DefId, qualified: &str) -> Check<Unit> {
+mod composition;
+pub(super) use composition::Child;
+
+struct Layout {
+    slots: Vec<Slot>,
+    bindings: Vec<Binding>,
+    children: Vec<Child>,
+    body: BodyId,
+}
+
+// Both a diamond of declarations and repeated calls can expand exponentially
+// even in an acyclic graph. Bound each expansion independently per root.
+const MAX_EXPANSION: usize = 16_384;
+
+fn layout(
+    h: &HirCrate,
+    id: DefId,
+    offset: usize,
+    depth: usize,
+    remaining: &mut usize,
+) -> Check<Layout> {
     let def = &h.defs[id.index()];
     let DefKind::FunctionBlock {
         base: None,
@@ -556,7 +597,12 @@ pub(super) fn generate_fb(h: &HirCrate, id: DefId, qualified: &str) -> Check<Uni
     if !interfaces.is_empty() || !methods.is_empty() {
         return exclude(def.span, "methods and interfaces");
     }
+    if depth > 32 || def.span.start == def.span.end {
+        return exclude(def.span, "recursive, deeply nested or standard FB");
+    }
+    let body_id = *body;
     let body = &h.bodies[body.index()];
+    let mut children = Vec::new();
     let mut bindings = Vec::new();
     let mut slots = Vec::new();
     let mut roots = fields.iter().map(|id| Root::Field(*id)).collect::<Vec<_>>();
@@ -596,17 +642,40 @@ pub(super) fn generate_fb(h: &HirCrate, id: DefId, qualified: &str) -> Check<Uni
                 (local.ty, VarSectionKind::Temp, local.init, local.span)
             }
         };
+        if let Some((target, DefKind::FunctionBlock { .. })) = named(h, ty) {
+            let Root::Field(field) = root else {
+                return exclude(span, "temporary FB instance");
+            };
+            if section != VarSectionKind::Var || init.is_some() {
+                return exclude(
+                    span,
+                    "only persistent VAR instances without instance overrides",
+                );
+            }
+            if *remaining == 0 {
+                return exclude(span, "FB instance expansion limit");
+            }
+            *remaining -= 1;
+            let child = Child::new(h, field, target, offset + slots.len(), depth + 1, remaining)?;
+            child.append(h, &mut slots, &mut bindings);
+            children.push(child);
+            continue;
+        }
         let name = root.name(h);
         let mut add = |member, path, ty, init| -> Check<String> {
             let scalar = scalar_base(h, ty, span)?;
-            // Every modeled call supplies all inputs. The remaining slots
+            // Root calls supply all inputs. Nested instances retain omitted
+            // inputs, so only root inputs can ignore defaults. Other slots
             // carry the instance defaults or fresh VAR_TEMP values.
-            let (d, value) = if section == VarSectionKind::Input {
+            let (d, value) = if section == VarSectionKind::Input && depth == 0 {
                 (String::new(), 0)
             } else {
                 init_scalar(h, ty, init, span)?
             };
             slots.push(Slot {
+                index: offset + slots.len(),
+                nested: false,
+                output: None,
                 root,
                 member,
                 path,
@@ -616,6 +685,12 @@ pub(super) fn generate_fb(h: &HirCrate, id: DefId, qualified: &str) -> Check<Uni
                 section,
                 span,
             });
+            if section == VarSectionKind::Input
+                && depth > 0
+                && matches!(named(h, ty), Some((_, DefKind::Enum { .. })))
+            {
+                return Ok(format!("{}.{d}", module(&super::name(h, id))));
+            }
             Ok(d)
         };
         let initial = if let Some((_, DefKind::Struct { fields, overlap })) = named(h, ty) {
@@ -659,6 +734,7 @@ pub(super) fn generate_fb(h: &HirCrate, id: DefId, qualified: &str) -> Check<Uni
             add(None, name.clone(), ty, init)?
         };
         bindings.push(Binding {
+            child_type: None,
             ty,
             name,
             init: initial,
@@ -666,6 +742,24 @@ pub(super) fn generate_fb(h: &HirCrate, id: DefId, qualified: &str) -> Check<Uni
             span,
         });
     }
+    Ok(Layout {
+        slots,
+        bindings,
+        children,
+        body: body_id,
+    })
+}
+
+pub(super) fn generate_fb(h: &HirCrate, id: DefId, qualified: &str) -> Check<Unit> {
+    let mut remaining = MAX_EXPANSION;
+    let layout = layout(h, id, 0, 0, &mut remaining)?;
+    let body = &h.bodies[layout.body.index()];
+    let Layout {
+        bindings,
+        slots,
+        children,
+        ..
+    } = layout;
     let mut ctx = Context {
         h,
         body,
@@ -673,6 +767,8 @@ pub(super) fn generate_fb(h: &HirCrate, id: DefId, qualified: &str) -> Check<Uni
         output: "",
         calls: Vec::new(),
         slots: Some(&slots),
+        children: &children,
+        remaining_calls: MAX_EXPANSION,
     };
     let (stmts, core) = ctx.block(&body.stmts, 1)?;
     let direct = format!(
@@ -687,5 +783,6 @@ pub(super) fn generate_fb(h: &HirCrate, id: DefId, qualified: &str) -> Check<Uni
         calls: ctx.calls,
         wrapper: None,
         fb: true,
+        children: children.iter().map(|c| name(h, c.target)).collect(),
     })
 }

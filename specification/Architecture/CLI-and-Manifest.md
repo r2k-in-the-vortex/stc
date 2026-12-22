@@ -163,18 +163,30 @@ argument evaluation is eager even for unselected SEL and MUX inputs.
 Boolean AND and OR short-circuit. Default arguments, reference or output
 parameters, shifts, rotates, loops and floats are excluded.
 
-A single ordinary function block (D-298) emits `Inputs`, `State`, `Outputs`,
+An ordinary function block (D-298, D-299) emits `Inputs`, `State`, `Outputs`,
 `init`, `step` and `outputs`. Supply every input on each invocation. Persistent
 locals and outputs survive calls. Temporaries start fresh. Eligible blocks
 can use scalar helpers, closed enums with distinct tags, checked integer
 subranges, flat structures and CASE with inclusive ranges and fallthrough.
-The emitter excludes nested instances, methods, retention, direct I/O and
+The emitter excludes methods, retention, direct I/O and
 storage whose defaults disagree with compiled startup. Persistent locals
 and outputs accept supported nonzero literals. A flat record inherits
 omitted member defaults, and an explicit zero or FALSE overrides a member
 default. A temporary record cannot rely on an omitted nonzero member default.
 The first trap ends the modeled trace. No rollback or scheduling is modeled.
 See the [motion example](../../examples/verification/motion/README.md).
+
+A parent can own statically allocated ordinary FBs in persistent VAR storage.
+Each child has separate state and input memory. Supplied arguments update
+input fields in source order before each call. An omitted input keeps its
+last value or its startup default. Skipped children stay unchanged and
+repeated calls use the preceding result. Read child outputs or bind them
+to distinct simple scalar targets. Copies and Boolean negation follow the
+body in binding order. Aliased targets, direct child writes, temporary
+instances, dynamic calls, VAR_IN_OUT and standard FBs are excluded.
+Expansion per root is bounded at 32 child levels, 16,384 child instances
+and 16,384 inlined invocations. See the
+[watchdog example](../../examples/verification/watchdog/README.md).
 
 Default function emission provides the direct `run` definition. It uses quoted Lean
 identifiers to retain ST names and adds a prime to avoid shadowing helpers.

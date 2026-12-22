@@ -716,6 +716,20 @@ pub struct ArgHir {
 }
 
 impl ArgHir {
+    /// Before entering an FB, evaluate and immediately write each supplied
+    /// input in source order. Omitted fields retain their instance values.
+    pub fn fb_inputs(args: &[Self]) -> impl Iterator<Item = &Self> {
+        args.iter()
+            .filter(|arg| matches!(arg.direction, ArgDirection::Input | ArgDirection::InOut))
+    }
+
+    /// After the body, copy each bound output and apply its negation before
+    /// processing the next binding. Preserve malformed arguments for diagnostics.
+    pub fn fb_outputs(args: &[Self]) -> impl Iterator<Item = &Self> {
+        args.iter()
+            .filter(|arg| arg.direction == ArgDirection::Output)
+    }
+
     /// Evaluate supplied inputs in source order, even for named calls. Only
     /// bind the resulting values by formal parameter after evaluation, so
     /// reordering arguments cannot change observable reads or trap priority.
