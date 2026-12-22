@@ -7,6 +7,32 @@ use common::{generate, verify_with_clang};
 use stc_codegen::Mode;
 
 #[test]
+fn fb_subrange_defaults_are_checked_in_stack_and_persistent_storage() {
+    let source = r#"
+TYPE Window : USINT (0..200); END_TYPE
+FUNCTION_BLOCK Probe
+VAR_OUTPUT N : Window := 128; END_VAR
+    N := N;
+END_FUNCTION_BLOCK
+FUNCTION Fresh : BOOL
+VAR L : Probe; END_VAR
+    Fresh := L.N = 128;
+END_FUNCTION
+PROGRAM Main
+VAR Inst : Probe; result : BOOL; END_VAR
+    result := Fresh() AND Inst.N = 128;
+END_PROGRAM
+"#;
+    let module = generate(source, Mode::Executable).module;
+    assert_eq!(
+        module.matches("icmp ugt i8 -128, -56").count(),
+        2,
+        "{module}"
+    );
+    verify_with_clang("fb_subrange_defaults", &module);
+}
+
+#[test]
 fn subrange_checks_follow_base_signedness() {
     let source = r#"
 TYPE

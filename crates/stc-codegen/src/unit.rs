@@ -1114,7 +1114,14 @@ impl Lowerer<'_> {
         let Some(pointer) = info.result_ptr.clone() else {
             return Ok(());
         };
-        self.allocate_object_tree(f, info, crate::expr::ObjectRoot::Result(def), ty, &pointer)
+        self.allocate_object_tree(
+            f,
+            info,
+            crate::expr::ObjectRoot::Result(def),
+            ty,
+            &pointer,
+            None,
+        )
     }
 
     fn lower_locals(
@@ -1148,9 +1155,9 @@ impl Lowerer<'_> {
                     crate::expr::ObjectRoot::Local(*local),
                     data.ty,
                     &slot,
+                    data.init,
                 )?;
-            }
-            if let Some(init) = data.init {
+            } else if let Some(init) = data.init {
                 let value = self.lower_expr(f, info, init)?;
                 self.store_value_as_storage(f, &slot, data.ty, value)?;
             }
@@ -1173,6 +1180,7 @@ impl Lowerer<'_> {
         root: crate::expr::ObjectRoot,
         ty: TyId,
         local_storage: &Value,
+        init: Option<ExprId>,
     ) -> Result<(), CodegenError> {
         let plan = self.types.storage_plan(ty, stc_hir::RetainPolicy::None)?;
         if plan.objects.is_empty() {
@@ -1239,6 +1247,25 @@ impl Lowerer<'_> {
                 let pointer = self.aggregate_pointer(f, object.ty, &object.instance, relative)?;
                 self.write_record_entry(f, &object.record, leaf_index + 1, &pointer);
             }
+        }
+        // Select values after allocating storage and wiring all records.
+        // A nested FB shares its parent storage, so visit each leaf only once.
+        if plan.contains_fb() {
+            for leaf in &plan.leaves {
+                if leaf.is_class_handle() {
+                    continue;
+                }
+                if let Some(expr) = leaf.fb_initializer(self.hir, init, None) {
+                    let (base, container_ty, relative) = self
+                        .object_container(&allocated, ty, local_storage, &leaf.segments)
+                        .ok_or_else(|| CodegenError::internal("missing local storage"))?;
+                    let slot = self.aggregate_pointer(f, container_ty, &base, &relative)?;
+                    self.initialize_fb_leaf(f, info, &slot, leaf.ty, expr)?;
+                }
+            }
+        } else if let Some(expr) = init {
+            let value = self.lower_expr(f, info, expr)?;
+            self.store_value_as_storage(f, local_storage, ty, value)?;
         }
         for (segments, object) in allocated {
             if object.class {
@@ -1900,6 +1927,56 @@ impl Lowerer<'_> {
         f.start_block(next);
     }
 
+    fn initialize_fb_leaf(
+        &mut self,
+        f: &mut Function,
+        info: &mut BodyInfo,
+        destination: &Value,
+        ty: TyId,
+        expr: ExprId,
+    ) -> Result<(), CodegenError> {
+        let value = self.lower_expr(f, info, expr)?;
+        self.check_subrange(f, ty, &value, self.hir.expr(expr).span)?;
+        self.store_value_as_storage(f, destination, ty, value)
+    }
+
+    /// FB-containing declarations need a separate source for each root.
+    /// Keep evaluation and writes inside the same cold/new-root mask.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fb_initializers(
+        &mut self,
+        f: &mut Function,
+        info: &mut BodyInfo,
+        cold: &Value,
+        mask: &Value,
+        ty: TyId,
+        init: Option<ExprId>,
+        config: Option<&crate::types::FieldOverrides>,
+        target: impl Fn(&[crate::types::RootSegment]) -> RootTarget,
+    ) -> Result<bool, CodegenError> {
+        if !self.types.type_has_class(ty) {
+            return Ok(false);
+        }
+        let plan = self.types.storage_plan(ty, stc_hir::RetainPolicy::None)?;
+        if !plan.contains_fb() {
+            return Ok(false);
+        }
+        for leaf in &plan.leaves {
+            if leaf.is_class_handle() {
+                continue;
+            }
+            let Some(expr) = leaf.fb_initializer(self.hir, init, config) else {
+                continue;
+            };
+            let slot = self.root_slot(&target(&leaf.segments))?;
+            let (_, next) = Self::begin_init(f, cold, mask, Some(slot))?;
+            let destination = Self::slot_storage(f, info, slot);
+            self.initialize_fb_leaf(f, info, &destination, leaf.ty, expr)?;
+            Self::close_init(f, &next);
+        }
+        Ok(true)
+    }
+
     fn emit_global_initializers(
         &mut self,
         f: &mut Function,
@@ -1941,6 +2018,11 @@ impl Lowerer<'_> {
             })
             .collect();
         for (def, ty, init, at, retain, name, span) in globals {
+            if self.emit_fb_initializers(f, info, cold, mask, ty, init, None, |path| {
+                RootTarget::global_leaf(def, path)
+            })? {
+                continue;
+            }
             let Some(init) = init else {
                 continue;
             };
@@ -1987,7 +2069,7 @@ impl Lowerer<'_> {
         cold: &Value,
         mask: &Value,
     ) -> Result<(), CodegenError> {
-        let overrides = config_overrides(&self.plan);
+        let overrides = crate::types::config_overrides(&self.plan);
         let instances = self.plan.instances.clone();
         for instance in &instances {
             let DefKind::Program { fields, .. } = &self.hir.defs[instance.program.index()].kind
@@ -1997,8 +2079,25 @@ impl Lowerer<'_> {
             let fields = fields.clone();
             for field in fields {
                 let data = self.hir.field(field).clone();
-                let init = overrides
-                    .get(&(instance.name, field))
+                let configured = overrides.get(&(instance.name, field));
+                if self.emit_fb_initializers(
+                    f,
+                    info,
+                    cold,
+                    mask,
+                    data.ty,
+                    data.init,
+                    configured,
+                    |segments| {
+                        let mut path = vec![crate::types::RootSegment::Field(field)];
+                        path.extend_from_slice(segments);
+                        RootTarget::instance_leaf(instance.name, &path)
+                    },
+                )? {
+                    continue;
+                }
+                let init = configured
+                    .and_then(|values| values.get(&[][..]))
                     .copied()
                     .or(data.init);
                 let Some(init) = init else {
@@ -3022,18 +3121,6 @@ impl Lowerer<'_> {
             debug,
         }
     }
-}
-
-fn config_overrides(plan: &Plan) -> BTreeMap<(Symbol, stc_hir::FieldId), ExprId> {
-    let mut overrides = BTreeMap::new();
-    for init in &plan.config_inits {
-        if init.fields.len() == 1
-            && let Some(value) = init.init
-        {
-            overrides.insert((init.instance, init.fields[0]), value);
-        }
-    }
-    overrides
 }
 
 fn synthetic(hir: &HirCrate, def: DefId) -> bool {

@@ -14,6 +14,21 @@ A start with a valid state file is a **warm restart**; a start without one (or w
 `--reset-retain`) is a **cold restart**. Warm restart restores retained values; cold restart
 initializes declared/type defaults.
 
+An FB can have both retained and non-retained fields. On a warm restart
+with a compatible state file, the retained fields recover their saved values.
+The other fields start from their current initializers. Changing only a
+field's initial value leaves the retained layout compatible. A reset starts
+both kinds of field from their current defaults and saves the new retained
+values on normal shutdown.
+
+For a fresh FB, the compiler resolves each field independently (D-131).
+A configuration override takes priority over the instance initializer,
+then the FB field declaration, then the existing type default. Explicit
+zero is a value. Omitting a sibling leaves its own default in effect.
+Each ordinary call updates the same instance. Supplied inputs replace
+their stored values and temporaries start fresh on each call.
+See the [mixed-retention example](../../crates/stc-driver/tests/fixtures/fb_restart/main.st).
+
 An **online attach** is neither: the host is already running, so in-memory values win and the
 state file is not loaded. Matching per-field roots are preserved, new roots are initialized, and
 removed roots are quarantined. A **cold download** stops/reinitializes the program and applies

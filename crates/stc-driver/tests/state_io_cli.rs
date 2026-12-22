@@ -249,6 +249,47 @@ fn retained_state_round_trips_and_layout_changes_follow_the_policy() {
     assert_eq!(dint(&payload, 0), 1);
 }
 
+#[test]
+fn fb_defaults_apply_only_to_fresh_fields_across_restarts() {
+    if clang().is_none() {
+        return;
+    }
+    let directory = TestDir::new("fb-restart");
+    let source = include_str!("fixtures/fb_restart/main.st");
+    directory.write("stc.toml", include_str!("fixtures/fb_restart/stc.toml"));
+    directory.write("main.st", source);
+
+    // Observe the last cycle on either side of the FB call. Only Total
+    // should be saved, even though both fields belong to one instance.
+    let check = |args: &[&str], expected: [i32; 4]| {
+        let output = directory.run(args);
+        assert!(output.status.success(), "{}", text(&output));
+        let image = directory.read("outputs.bin");
+        let values = [0, 4, 8, 12].map(|offset| dint(&image, offset));
+        assert_eq!(values, expected, "{args:?}");
+        let payload = state_payload(&directory.read("counter.stcstate"));
+        assert_eq!(payload, expected[2].to_le_bytes(), "{args:?}");
+    };
+
+    check(&["run", "--cycles", "2"], [18, 16, 19, 18]);
+    check(&["run", "--cycles", "1"], [19, 14, 20, 16]);
+
+    // A declaration-only edit keeps the state file compatible. Restore
+    // the saved Total but use the new Session default immediately.
+    directory.write(
+        "main.st",
+        &source
+            .replace(":= 17;", ":= 71;")
+            .replace(":= 14;", ":= 82;"),
+    );
+    check(&["run", "--cycles", "1"], [20, 82, 21, 84]);
+    check(
+        &["run", "--cycles", "1", "--reset-retain"],
+        [71, 82, 72, 84],
+    );
+    check(&["run", "--cycles", "1"], [72, 82, 73, 84]);
+}
+
 const RETAIN_AGGREGATE_SOURCE: &str = r#"
 TYPE
   Point : STRUCT

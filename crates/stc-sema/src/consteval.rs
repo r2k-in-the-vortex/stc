@@ -1542,7 +1542,7 @@ impl Analyzer<'_> {
         let mut fields = Vec::new();
         for field_init in structure.fields() {
             let names = field_init.names();
-            let Some((field, field_ty)) = self.resolve_field_path(expected, &names) else {
+            let Some((mut path, field_ty)) = self.resolve_field_path(expected, &names) else {
                 let text = names
                     .iter()
                     .map(stc_syntax::ast::Name::text)
@@ -1558,7 +1558,22 @@ impl Analyzer<'_> {
             let Some(value) = field_init.value() else {
                 continue;
             };
-            if let Some(id) = self.lower_initializer(&value, field_ty, ns) {
+            if let Some(mut id) = self.lower_initializer(&value, field_ty, ns) {
+                // Keep the route through nested instances. Siblings can share
+                // a field definition (A.Y and B.Y) but not its storage.
+                let Some(mut field) = path.pop() else {
+                    continue;
+                };
+                while let Some(parent) = path.pop() {
+                    id = self.hir.alloc_expr(
+                        ExprKindHir::StructInit {
+                            fields: vec![(field, id)],
+                        },
+                        self.hir.field(parent).ty,
+                        field_init.token_span(),
+                    );
+                    field = parent;
+                }
                 fields.push((field, id));
             }
         }
@@ -1572,16 +1587,29 @@ impl Analyzer<'_> {
         &self,
         mut ty: TyId,
         names: &[stc_syntax::ast::Name],
-    ) -> Option<(FieldId, TyId)> {
-        let mut last = None;
+    ) -> Option<(Vec<FieldId>, TyId)> {
+        let mut path = Vec::new();
         for name in names {
             let symbol = self.hir.interner.get(name.text())?;
             let field = self.field_lookup(ty, symbol)?;
             let field_ty = self.hir.fields[field.index()].ty;
             ty = field_ty;
-            last = Some((field, field_ty));
+            path.push(field);
         }
-        last
+        // Only FB initializers use per-leaf projection. Preserve the existing
+        // lowering for standalone structure and class declarations.
+        let last = *path.last()?;
+        if !path.iter().any(|id| {
+            let owner = self.hir.field(*id).owner;
+            matches!(
+                self.hir.defs[owner.index()].kind,
+                DefKind::FunctionBlock { .. }
+            )
+        }) {
+            path.clear();
+            path.push(last);
+        }
+        Some((path, ty))
     }
 
     pub(crate) fn field_lookup(&self, ty: TyId, symbol: stc_hir::Symbol) -> Option<FieldId> {

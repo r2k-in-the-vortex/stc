@@ -529,6 +529,157 @@ fn rename_preserves_values_across_an_online_swap() {
     host.shutdown().expect("shutdown");
 }
 
+#[test]
+fn fb_defaults_apply_only_to_fresh_roots_across_rollback_and_commit() {
+    use stc_runtime::{Candidate, CycleOutcome, Host, LoadMode, LoadOutcome};
+
+    let Some(clang) = clang() else { return };
+    // Adding another instance keeps the FB layout compatible while introducing
+    // new roots with exactly the same field declarations as the preserved ones.
+    let first = TestDir::new("fb-first");
+    let second = TestDir::new("fb-second");
+    let build =
+        |dir: &TestDir, initial: i32, declarations: &str, body: &str, baseline: Option<&Path>| {
+            dir.write("stc.toml", &project_manifest("app", ""));
+            dir.write(
+                "src/main.st",
+                &format!(
+                    r#"
+FUNCTION_BLOCK Counter
+VAR_OUTPUT Y : DINT := {initial}; END_VAR
+VAR N : DINT := 2; END_VAR
+    Y := Y + N;
+    N := N + 1;
+END_FUNCTION_BLOCK
+VAR_GLOBAL
+    Existing : Counter;
+    {declarations}
+END_VAR
+PROGRAM Main
+    {body}
+    Existing();
+END_PROGRAM
+"#
+                ),
+            );
+            let output = build_module(dir, clang, baseline);
+            assert!(output.status.success(), "{}", stderr(&output));
+            read_manifest(&dir.path("out/app.stc-got.json"))
+        };
+    let open = |dir: &TestDir| {
+        let module = dir
+            .path("out")
+            .join(module_name(&dir.path("out/app.stc-meta.json")));
+        Candidate::open(
+            &stc_runtime::host_platform(),
+            &module,
+            &dir.path("out/app.stc-got.bin"),
+        )
+        .expect("open compiled module")
+    };
+    let v1 = build(&first, 17, "", "", None);
+    let v2 = build(
+        &second,
+        90,
+        "Fresh : Counter; Divisor : DINT := 1; Sink : DINT;",
+        "Fresh(); Sink := 1 / Divisor;",
+        Some(&first.path("out/app.stc-got.json")),
+    );
+    let existing = [root_id(&v1, "EXISTING.Y"), root_id(&v1, "EXISTING.N")];
+    let fresh = [root_id(&v2, "FRESH.Y"), root_id(&v2, "FRESH.N")];
+    let digest = |manifest: &Manifest, id| {
+        manifest
+            .roots
+            .iter()
+            .find(|root| root.got_id == id)
+            .unwrap()
+            .initializer_digest
+            .expect("explicit field default")
+    };
+    assert_ne!(digest(&v1, existing[0]), digest(&v2, existing[0]));
+    assert_eq!(digest(&v1, existing[1]), digest(&v2, existing[1]));
+    for (old, new) in existing.into_iter().zip(fresh) {
+        assert_eq!(digest(&v2, old), digest(&v2, new));
+    }
+    let divisor = root_id(&v2, "DIVISOR");
+    let values = |host: &Host, fields: [stc_got::GotId; 2]| {
+        fields.map(|id| i32::from_le_bytes(host.root_storage(id).unwrap()[..4].try_into().unwrap()))
+    };
+    let mut host = Host::new(stc_runtime::host_platform(), ManifestStore::memory());
+    host.load(open(&first), LoadMode::Cold).unwrap();
+    let original = host.active_generation().unwrap();
+    assert_eq!(values(&host, existing), [17, 2]);
+    host.cycle().unwrap();
+    host.cycle().unwrap();
+    assert_eq!(values(&host, existing), [22, 4]);
+
+    let candidate = open(&second);
+    let diff = host.diff(&candidate).unwrap();
+    assert_eq!(
+        diff.decision,
+        Some(stc_runtime::PlanDecision::Online),
+        "{diff:?}"
+    );
+    let ignored: Vec<_> = diff
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == stc_got::codes::W_ONLINE_INITIALIZER)
+        .map(|d| d.got_id)
+        .collect();
+    assert_eq!(ignored, [Some(existing[0])]);
+
+    // Only the candidate's fresh state is written before the deliberate trap.
+    // Shared roots are not a transaction log for arbitrary ST writes.
+    let activate = |host: &mut Host, candidate: Candidate| {
+        let before = values(host, existing);
+        assert!(matches!(
+            host.load(candidate, LoadMode::Online).unwrap(),
+            LoadOutcome::Prepared { .. }
+        ));
+        assert_eq!(values(host, existing), before);
+        host.activate().unwrap();
+        assert_eq!(values(host, fresh), [90, 2]);
+    };
+    activate(&mut host, candidate);
+    assert_eq!(values(&host, existing), [22, 4]);
+    host.root_storage_mut(divisor).unwrap()[..4].copy_from_slice(&0_i32.to_le_bytes());
+    let outcome = host.cycle().unwrap();
+    let CycleOutcome::RolledBack { restored, reason } = outcome else {
+        panic!("expected rollback, got {outcome:?}");
+    };
+    assert_eq!(restored, original);
+    let trap = stc_codegen::abi::trap::DIV_ZERO;
+    assert!(reason.contains(&format!("code {trap} at span")), "{reason}");
+    assert!(!host.rollback_pending());
+    assert_eq!(
+        host.export_manifest().unwrap().header.build_id,
+        v1.header.build_id
+    );
+    assert!(fresh.iter().all(|&id| host.root_storage(id).is_none()));
+    assert_eq!(values(&host, existing), [22, 4]);
+    host.cycle().unwrap();
+    assert_eq!(values(&host, existing), [26, 5]);
+
+    // Retry the same candidate. Its previously modified fresh roots must
+    // start from their own defaults, while the old instance keeps advancing.
+    activate(&mut host, open(&second));
+    assert_eq!(values(&host, existing), [26, 5]);
+    assert!(matches!(
+        host.cycle().unwrap(),
+        CycleOutcome::Committed { .. }
+    ));
+    assert_eq!(
+        host.export_manifest().unwrap().header.build_id,
+        v2.header.build_id
+    );
+    assert_eq!(values(&host, existing), [31, 6]);
+    assert_eq!(values(&host, fresh), [92, 3]);
+    host.cycle().unwrap();
+    assert_eq!(values(&host, existing), [37, 7]);
+    assert_eq!(values(&host, fresh), [95, 4]);
+    host.shutdown().unwrap();
+}
+
 fn module_name(metadata: &Path) -> String {
     let text = std::fs::read_to_string(metadata).expect("metadata");
     let value = stc_got::json::parse(&text).expect("metadata json");
