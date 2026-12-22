@@ -201,3 +201,13 @@ and repeated calls with generated Lean. Check the default specification,
 optional interpreter agreement and transitive eligibility. Rerun the motion
 showcase, existing proofs and full branch CI. Record the branch revisions
 and results separately.
+
+**Accepted 2026-12-21 on `codex/hir-lean-plan`.** Merge `fad2c65` brought
+in `4745201`. Commit `65a66d7` updated eligibility and `2efe5f5` added the
+[dispenser and recorder checks](examples/verification/motion/README.md).
+Compiled stock matched Lean at startup and after each call (6, 4, 4, 2, 0, 0).
+The specification and optional interpreter agreement cover every finite
+request history. All 114 targeted Rust tests, 11 semantics groups, 79 corpus
+cases and 125 scaling and sensor comparisons passed.
+[Full CI](https://github.com/r2k-in-the-vortex/stc/actions/runs/50989013291)
+passed all 45 jobs at `2efe5f5`. This record applies only to the Lean branch.

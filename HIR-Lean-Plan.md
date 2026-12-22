@@ -506,7 +506,11 @@ and split between application specifications and optional compiler agreement.
 - On 2026-12-21 the owner waived the macOS ARM64 VS Code smoke job for
   Phase 2 completion. GitHub could not allocate a runner. The other 44
   jobs passed, including Lean and coverage. No rerun is required.
-- Owner acceptance is pending. Phase 3 remains out of scope.
+- Initializer integration accepted 2026-12-21. Eligibility `65a66d7` and
+  dispenser proofs `2efe5f5` passed [all 45 CI jobs](https://github.com/r2k-in-the-vortex/stc/actions/runs/50989013291),
+  including Lean, coverage and macOS smoke. The [integration record](FB-Initializers-Plan.md)
+  lists the local checks.
+- Phase 2 owner acceptance is pending. Phase 3 remains out of scope.
 
 ### 3. Composition and single-task scans
 
