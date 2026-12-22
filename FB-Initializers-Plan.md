@@ -67,7 +67,7 @@ new semantic questions before proceeding.
 | 0 | Accepted | 2026-12-21 | `c0b307e` | [50918086127](https://github.com/r2k-in-the-vortex/stc/actions/runs/50918086127) |
 | 1 | Accepted by automated gates | 2026-12-21 | `66135f0` | [50968567981](https://github.com/r2k-in-the-vortex/stc/actions/runs/50968567981) |
 | 2 | Accepted by automated gates | 2026-12-21 | `2adc5ea` | [50974637254](https://github.com/r2k-in-the-vortex/stc/actions/runs/50974637254) |
-| Lean branch | Pending owner review of walkthrough | — | — | — |
+| Lean branch | Walkthrough approved, integration authorized | — | — | — |
 
 ## Phase 1 — initialize fresh instances
 
@@ -125,8 +125,8 @@ On 2026-12-21 the Windows host passed 30 execution, 18 online CLI and
 9 state I/O tests. Both focused regressions passed again after tightening
 the rollback check to require the division-by-zero trap. Full CI passed.
 The manual restart run produced the values below. No additional compiler
-or runtime changes were needed. Owner review of the walkthrough is pending
-before a PR or downstream integration.
+or runtime changes were needed. The owner approved the walkthrough and authorized downstream
+integration on 2026-12-21. PR and parent-branch actions remain separate.
 
 Run both compiled regressions from the repository root with Clang available.
 Set `STC_REQUIRE_CLANG=1` so a missing compiler fails the run.
