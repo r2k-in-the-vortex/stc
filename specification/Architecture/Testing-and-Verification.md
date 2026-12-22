@@ -662,6 +662,14 @@ instances, including a delayed alarm and a missing interlock. It checks the
 dispenser before its first call and through depletion, and verifies that a
 partial record initializer overrides only the named member.
 
+The [watchdog checks](../../examples/verification/watchdog/README.md)
+relate independent sequence and streak histories to two instances. The
+optional HIR representation expands each body at its call site and assigns
+disjoint slots to each instance. The proof checks startup, ordered input
+writes, both transitions and both output copies for arbitrary finite
+histories of representable samples. The native witnesses include a
+duplicate-message mutation and two competing argument traps.
+
 ### 5.2 Lean project
 
 ```text

@@ -643,6 +643,10 @@ jobs:
         env:
           STC_CLANG: /usr/bin/clang
         run: python3 tools/ci/check_lean_motion.py
+      - name: Check composed watchdog proofs, child storage and call order
+        env:
+          STC_CLANG: /usr/bin/clang
+        run: python3 tools/ci/check_lean_watchdog.py
       - name: Run the reference-interpreter reader, case, result, and CLI tests
         working-directory: lean
         shell: bash

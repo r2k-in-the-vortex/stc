@@ -4,7 +4,7 @@ Let an engineer prove properties of selected ST functions, function blocks (FBs)
 and single-task programs while the rest of the application continues to build
 normally. Each phase ends with a runnable industrial example and a checked proof.
 
-## Status — Phases 1a, 1b and 2 accepted, Phase 3a in progress
+## Status — Phases 1a, 1b and 2 accepted, Phase 3a on hold
 
 This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
 with the branch and delivery exceptions below. The owner answered Q1–Q8 on
@@ -235,7 +235,7 @@ unrelated failure. Record the failure even if a rerun passes.
 | 1a | Accepted by owner, CI exception below | 2026-12-20 | `39595cc` | [50694527256](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256) | [Walkthrough](examples/verification/scaling/README.md) and owner acceptance |
 | 1b | Accepted by owner with D-067 unchanged | 2026-12-20 | `1777ca8` | [50712668155](https://github.com/r2k-in-the-vortex/stc/actions/runs/50712668155) | [Sensor walkthrough](examples/verification/sensor/README.md), D-297 amendment |
 | 2 | Accepted by owner | 2026-12-22 | `2efe5f5` | [50989013291](https://github.com/r2k-in-the-vortex/stc/actions/runs/50989013291) | [Motion walkthrough](examples/verification/motion/README.md), D-298 and initializer integration |
-| 3a | Approved 2026-12-22, in progress | — | — | — | Q1–Q5, D-299 |
+| 3a | Approved 2026-12-22, on hold | — | — | — | Q1–Q5, D-299 |
 | 3b | Scan extension | — | — | — | Detailed review pending |
 | 3c | Timed extension | — | — | — | Detailed review pending |
 | 4 | Collections extension | — | — | — | — |
@@ -577,6 +577,16 @@ compiled ST. Test a deeper nested call and transitive exclusion. Mutate
 freshness to accept duplicates. After sequences 1 and 2 clear the alarm,
 three more copies of 2 must raise it. Show the mutant stays healthy in
 both generated Lean and compiled ST.
+
+**Hold, 2026-12-22.** The owner paused 3a for the compiler-wide transfer
+audit on `codex/value-transfer` from WL-7. The local checkpoint includes the
+watchdog, composition emitter and tests. Both proof modes and compiled
+watchdog witnesses passed locally. No branch CI or acceptance yet.
+An INT output of −2 copied to a DINT initialized to 65536 produced 131070.
+Keep the provisional cross-representation exclusion until shared conversion
+semantics are integrated and verified. On resumption, review aliases and
+output copies against the approved transfer plan, rerun the full suites
+and obtain owner review before advancing.
 
 #### 3b. Lift calls to scans
 

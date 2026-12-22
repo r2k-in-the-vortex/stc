@@ -509,7 +509,7 @@ END_FUNCTION_BLOCK
     let report = p.invoke(&["verify", "--coverage", "main.st"], true);
     for key in [
         "MONITOR -> READSIGNAL: nonlocal",
-        "NESTED excluded",
+        "NESTED -> MONITOR -> READSIGNAL: nonlocal",
         "STARTUP eligible",
         "ALIASBLOCK excluded",
         "STANDALONE eligible",
@@ -625,4 +625,184 @@ END_FUNCTION_BLOCK
     ] {
         assert!(copier.contains(key), "{key}: {copier}");
     }
+}
+
+const WATCHDOG: &str = include_str!("../../../examples/verification/watchdog/main.st");
+const DEVICE: &str = include_str!("../../../examples/verification/watchdog/driver.st");
+const INSTANCES: &str = include_str!("../../../examples/verification/watchdog/probes.st");
+
+#[test]
+fn nested_instances_follow_the_selected_dependency_closure() {
+    let p = Project::new("channels", &format!("{WATCHDOG}\n{DEVICE}\n{INSTANCES}"));
+    let report = p.invoke(&["verify", "--coverage", "main.st"], true);
+    for key in [
+        "SUPERVISORY -> DRIVERMONITOR -> COMMUNICATIONHANDLER",
+        "COMMUNICATIONMONITOR eligible",
+        "WATCHDOG eligible",
+        "STATION eligible",
+        "TRAPORDER eligible",
+    ] {
+        assert!(report.contains(key), "{report}");
+    }
+    let root = "CommunicationMonitor";
+    p.invoke(&["emit-lean", "--pou", root, "main.st"], true);
+    let generated = p.0.join("target/stc/lean/Generated");
+    let monitor = generated.join("P_COMMUNICATIONMONITOR.lean");
+    assert_eq!(p.manifest()["functions"].as_array().unwrap().len(), 2);
+    assert!(generated.join("P_WATCHDOG.lean").exists());
+    let direct = fs::read_to_string(&monitor).unwrap();
+    assert!(!direct.contains("def hir"));
+    for instance in ["ChannelA", "ChannelB"] {
+        assert!(direct.contains(instance));
+    }
+    p.invoke(
+        &["emit-lean", "--with-hir", "--pou", "Station", "main.st"],
+        true,
+    );
+    assert!(!monitor.exists());
+    assert_eq!(p.manifest()["functions"].as_array().unwrap().len(), 3);
+    for name in ["STATION", "BATCH", "ACCUMULATE"] {
+        let text = fs::read_to_string(generated.join(format!("P_{name}.lean"))).unwrap();
+        assert!(text.contains("def hir") && text.contains("def initial"));
+    }
+    p.invoke(&["emit-lean", "--pou", "Supervisory", "main.st"], false);
+    assert_eq!(p.manifest()["functions"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn reject_aliased_outputs_temporary_instances_and_standard_blocks() {
+    let p = Project::new(
+        "fb-boundary",
+        &format!(
+            r#"{WATCHDOG}
+FUNCTION_BLOCK Aliased
+VAR x : CommunicationMonitor; y : BOOL; END_VAR
+    x(AlarmA => y, AlarmB => y);
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Ephemeral
+VAR_TEMP x : Watchdog; END_VAR
+    x();
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Timed
+VAR t : TON; END_VAR
+    t();
+END_FUNCTION_BLOCK
+"#
+        ),
+    );
+    let report = p.invoke(&["verify", "--coverage", "main.st"], true);
+    for key in ["ALIASED excluded", "EPHEMERAL excluded", "TIMED excluded"] {
+        assert!(report.contains(key), "{report}");
+    }
+}
+
+#[test]
+fn child_records_and_enums_link_their_scalar_helper() {
+    let p = Project::new(
+        "fb-records",
+        r#"
+TYPE
+    Shade : (low := 0, high := 1);
+    Packet : STRUCT
+        Colour : Shade := high;
+        Code : DINT := -4;
+    END_STRUCT;
+END_TYPE
+
+FUNCTION AddOffset : DINT
+VAR_INPUT n : DINT; m : DINT; END_VAR
+    AddOffset := n + m;
+END_FUNCTION
+
+FUNCTION_BLOCK Collector
+VAR_INPUT Data : Packet; Mode : Shade := high; END_VAR
+VAR_OUTPUT Copy : Packet; Level : Shade; END_VAR
+    Copy := Data;
+    Copy.Code := AddOffset(m := 1, n := Data.Code);
+    Level := Mode;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK Top
+VAR_INPUT Input : Packet; Mode : Shade; END_VAR
+VAR_OUTPUT Output : Packet; Colour : Shade; Code : DINT; END_VAR
+VAR Box : Collector; END_VAR
+    Box(Data := Input, Mode := Mode, Level => Colour);
+    Output := Box.Copy;
+    Code := Box.Copy.Code;
+    Output.Colour := Box.Copy.Colour;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK BadWrite
+VAR box : Collector; END_VAR
+    box.Mode := high;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK BadRead
+VAR box : Collector; END_VAR
+VAR_OUTPUT Last : Shade; END_VAR
+    Last := box.Mode;
+END_FUNCTION_BLOCK
+"#,
+    );
+    let report = p.invoke(&["verify", "--coverage", "main.st"], true);
+    for key in [
+        "TOP eligible",
+        "direct child field write",
+        "only child outputs are readable",
+    ] {
+        assert!(report.contains(key), "{report}");
+    }
+    p.invoke(
+        &["emit-lean", "--with-hir", "--pou", "Top", "main.st"],
+        true,
+    );
+    let generated = p.0.join("target/stc/lean/Generated");
+    assert!(generated.join("P_ADDOFFSET.lean").exists());
+    let top = fs::read_to_string(generated.join("P_TOP.lean")).unwrap();
+    assert!(top.contains("Generated.P_COLLECTOR.step"));
+    assert!(top.contains("Generated.P_ADDOFFSET.hir"));
+    assert!(top.contains("adapter0"));
+}
+
+#[test]
+fn child_subrange_boundaries_and_compound_output_targets() {
+    let p = Project::new(
+        "fb-ranges",
+        r#"
+TYPE
+    Band : DINT (0..10);
+    Box : STRUCT n : DINT; END_STRUCT;
+END_TYPE
+FUNCTION_BLOCK Reader
+VAR_INPUT Level : Band; END_VAR
+VAR_OUTPUT Reading : DINT; END_VAR
+    Reading := Level;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Bound
+VAR_INPUT Raw : DINT; END_VAR
+VAR_OUTPUT Display : Band; END_VAR
+VAR r : Reader; END_VAR
+    r(Level := Raw, Reading => Display);
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Compound
+VAR_OUTPUT Display : Box; END_VAR
+VAR r : Reader; END_VAR
+    r(Reading => Display.n);
+END_FUNCTION_BLOCK
+"#,
+    );
+    let report = p.invoke(&["verify", "--coverage", "main.st"], true);
+    assert!(report.contains("BOUND eligible"), "{report}");
+    assert!(report.contains("COMPOUND excluded"), "{report}");
+    assert!(
+        report.contains("simple scalar output target required"),
+        "{report}"
+    );
+    p.invoke(
+        &["emit-lean", "--with-hir", "--pou", "Bound", "main.st"],
+        true,
+    );
+    let bound = fs::read_to_string(p.0.join("target/stc/lean/Generated/P_BOUND.lean")).unwrap();
+    let (before, after) = bound.split_once("Generated.P_READER.step").unwrap();
+    assert!(before.contains("if «R'inputs».«Level» < (0 : Int)"));
+    assert!(after.contains("if «Display» < (0 : Int)"));
 }
