@@ -65,8 +65,8 @@ new semantic questions before proceeding.
 | Phase | Status | Acceptance date | Commit | CI |
 | --- | --- | --- | --- | --- |
 | 0 | Accepted | 2026-12-21 | `c0b307e` | [50918086127](https://github.com/r2k-in-the-vortex/stc/actions/runs/50918086127) |
-| 1 | Fresh instances, in progress | — | — | — |
-| 2 | Lifecycle verification, pending Phase 1 | — | — | — |
+| 1 | Accepted by automated gates | 2026-12-21 | `66135f0` | [50968567981](https://github.com/r2k-in-the-vortex/stc/actions/runs/50968567981) |
+| 2 | Lifecycle verification, ready | — | — | — |
 | Lean branch | Pending standalone verification and walkthrough | — | — | — |
 
 ## Phase 1 — initialize fresh instances
@@ -83,6 +83,11 @@ run affected compiler suites and demonstrate a passing full CI run.
 No intermediate delivery may overwrite a preserved root.
 
 ### Phase 1 evidence
+
+The compiler fix landed at `a08ab4e` on this branch. Full CI passed on
+`66135f0` with all five startup regressions. The local compiler and semantic
+analysis suites passed 335 tests. The focused coverage run exercised 211 of
+220 changed production lines in the four compiler files (95.9%).
 
 - The compiler selects the effective initializer for each storage leaf.
   The manifest and startup stores share that selection. Persistent writes
