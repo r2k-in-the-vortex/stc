@@ -1,0 +1,283 @@
+# Value transfer and conversion consistency
+
+## Status and delivery
+
+Phase 0 open, 2026-12-22. Owner requested a plan. Q1–Q9 are recommendations
+pending approval. No compiler changes authorized by this document.
+
+- Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
+  fetch, `origin/WL-7` was one commit behind (`3b565c7`). No base changes.
+- Lean Phase 3a is paused at local `codex/hir-lean-plan` (`5ad44d6`).
+  Neither that checkpoint nor the separate FB initializer changes are
+  prerequisites for this branch. Keep a clean path back to WL-7.
+- Follow [Feature Development](workflows/FEATURE-DEVELOPMENT.md). After
+  approval, record durable decisions in [Decisions](specification/Decisions.md)
+  by amendment where appropriate, then hand off one phase at a time.
+  Check decision IDs on both branches before allocation. The Lean branch
+  already uses D-293 through D-299.
+
+## Why this matters
+
+```st
+FUNCTION_BLOCK Source
+VAR_OUTPUT Y : INT; END_VAR
+    Y := -2;
+END_FUNCTION_BLOCK
+
+PROGRAM Main
+VAR
+    fb : Source;
+    Bound : DINT := 65536;
+    Plain : DINT := 65536;
+END_VAR
+    fb(Y => Bound);
+    Plain := fb.Y;
+END_PROGRAM
+```
+
+Both results should be −2. With a 16-bit store, the upper half of the
+destination still contains 1 and the observed result is 131070. Narrowing
+can instead write more bytes than the destination owns. Equal widths also
+fail to guarantee the right representation or destination range.
+
+### Baseline evidence
+
+Rebuilt the compiler and static runtime at `821c47c` on Windows with
+`cargo build --locked -p stc-driver --bin stc` and
+`cargo build --locked --target-dir target/test-runtime -p stc-runtime`.
+Compiled ten local diagnostic programs with `stc build --emit=ir,exe`,
+then ran one cycle with a snapshot. These observations predate the fix.
+
+| Probe | WL-7 result | Required or proposed outcome |
+| --- | --- | --- |
+| INT −2 into DINT seeded with 65536 via ordinary assignment | −2 in all eight destinations | Preserve |
+| Same via FB or FUNCTION output | 131070 in all eight for each call kind | −2 |
+| Method output | 131070 | −2 |
+| Configured PROGRAM input and output | 131070 in both directions | −2 |
+| FUNCTION output 11 into DINT (0..10) | Stored 11 | RANGE, as observed for assignment and FB output |
+| FUNCTION VAR_IN_OUT, INT formal with DINT actual | Accepted, produced 131070 | Reject incompatible writable alias |
+| FB VAR_IN_OUT, DINT on both sides | Caller stayed at 65536 after callee wrote −2 | Caller sees −2 |
+
+The eight targets were global, PROGRAM local, record member, array element,
+reference and pointer dereferences, and mapped %Q and %M variables. The
+programs are temporary diagnostics under `target/value-transfer-baseline`.
+The ST example above uses a PROGRAM local to isolate this issue from the
+separate FB startup bug.
+
+Earlier investigation on the Lean branch found failures in 18 widening
+pairs across signed, unsigned and bit-string families, REAL to LREAL,
+DINT to REAL, and DINT 40000 to INT. The latter emitted a 32-bit store
+and returned −25536 instead of trapping. Reproduce these as permanent
+tests on this branch. Do not infer a universal conversion rule from a
+passing comparison between two compiler paths.
+
+## Where to enforce the contract
+
+| Boundary | Current code and proposed obligation |
+| --- | --- |
+| Legality | [Assignment classification](crates/stc-sema/src/types.rs#L2372) and [coercion](crates/stc-sema/src/check.rs#L5266) resolve the permitted conversion once. Distinguish exact, implicit, explicit-only and forbidden. |
+| Value expressions | [Assignment](crates/stc-sema/src/check.rs#L480) already coerces the RHS. Audit [initializers](crates/stc-sema/src/consteval.rs#L1468), results, defaults, FOR values and call inputs for equivalent checking. |
+| Outputs | [Argument checking](crates/stc-sema/src/check.rs#L3659) can accept a pair without recording a conversion. Carry a typed copy-back operation through HIR. [FBs](crates/stc-codegen/src/oop.rs#L126) write a returned value. [Functions and methods](crates/stc-codegen/src/call.rs#L449) can pass the destination address. Both need the same semantic check. |
+| PROGRAM connections | [Sema](crates/stc-sema/src/check.rs#L6287) and [both transfer directions](crates/stc-codegen/src/unit.rs#L2207) must use the actual source and destination, which swap roles for outputs. |
+| Storage | [Place writes](crates/stc-codegen/src/expr.rs#L525), [dereferences](crates/stc-codegen/src/reference.rs#L500), [aggregate writes](crates/stc-codegen/src/place.rs#L2847), direct image accesses and indirect argument passing need checked destination types before any store, copy or pointer handoff. |
+| Verification | Extend [HIR invariants](crates/stc-hir/src/hir.rs#L1845) to verify resolved transfers in release builds. Test malformed HIR independently of frontend tests. |
+
+A value transfer needs its source type, destination type, direction, conversion
+and destination checks, plus the source span for diagnostics. Use ordinary
+typed casts where they suffice. An output place must remain writable, so put
+the conversion on the transfer to that place. Resolve writable aliases with a
+separate storage compatibility rule. Prove an identity transfer cheaply when
+types and constraints permit it.
+
+Require semantic and physical checks at different levels. A checked DINT to
+REAL conversion and a DINT subrange check cannot be inferred from store
+width. An LLVM opaque pointer alone cannot certify destination capacity.
+Keep compiler-internal stores for ABI bookkeeping, descriptors and runtime
+metadata distinct from ST payload writes. Inventory raw stores, bulk copies
+and writable addresses, document each exemption and guard against new bypasses.
+
+## Phase 0 — owner decisions
+
+**Goal and work.** Agree on language behavior, compatibility and release gates
+before changing the compiler. The recommendations below form the proposed
+scope. Check against D-014, D-015, D-064, D-065, D-130, D-138, D-146,
+D-147 and D-211 and the [calling convention](specification/Architecture/Architecture.md).
+
+1. **Scope and delivery.** Treat this as one compiler correctness fix for
+   WL-7, independently mergeable from Lean. Include function, method,
+   FB and PROGRAM bindings, aliases, aggregate and scalar transfers.
+   Deliver the reproducible scalar failures first. Keep the same-type FB
+   VAR_IN_OUT defect in scope with its own tests and commit.
+2. **Conversion policy.** Preserve the documented table and existing
+   explicit conversion syntax. An implicit binding must reject explicit-only
+   and forbidden pairs. Apply ordinary assignment's documented range,
+   signedness, rounding and string rules, even at equal widths. Diagnose
+   known invalid constants at compile time and trap invalid dynamic values
+   before writing. Check any discrepancy in ordinary assignment against the
+   specification and seek a ruling on unspecified behavior.
+3. **Outputs and ordering.** Preserve existing argument evaluation order
+   and evaluate every actual and destination exactly once at its specified
+   point. Preserve compatible direct outputs under D-138. For conversions
+   or additional destination checks use formal-typed storage, then transfer
+   after successful return in source binding order, including legal Boolean
+   negation. Preserve FB retained outputs and omitted inputs. The first
+   failing copy leaves its target unchanged and stops later copies. No
+   rollback of earlier writes or direct aliases. For a converted FUNCTION
+   or METHOD output that can go unwritten, require a definite value before
+   copy-back or reject that binding with a diagnostic. Never invent a zero
+   result or reverse-convert an unrelated old target value.
+4. **Writable aliases.** Require compatible representation, constraints
+   and write permission for VAR_IN_OUT and external aliases. Reject
+   mismatches even if numeric assignment is legal. Preserve actual storage
+   identity and immediate visibility, including FB VAR_IN_OUT. Do not
+   silently turn aliases into converted temporaries. Retain documented
+   conformant descriptors, reference and object compatibility rules where
+   safe. Distinguish rebinding a reference from writing through it.
+5. **Overlapping actuals.** Preserve existing valid direct alias behavior.
+   Reject statically evident overlap involving a converted output and
+   another writable actual if semantics would depend on temporary choice.
+   For unresolved aliasing keep the existing caller responsibility and
+   document the evaluation and copy-back order. No general pointer analysis.
+6. **Enforcement and compatibility.** Require a verified HIR transfer or
+   valid alias at every ST boundary and a destination-aware codegen check
+   before emission. Reject malformed HIR even in release mode. Preserve
+   public ABI, artifact formats, layout and online-change contracts.
+   Test mixed-version behavior and require rebuilding affected callers.
+   Escalate any unavoidable ABI or schema change before implementing it.
+7. **Evidence.** Require an independently specified conversion matrix,
+   targeted native debug and optimized runs, negative HIR tests and
+   regression coverage of every transfer path. Keep a fast representative
+   set in normal CI and run the full generated matrix before acceptance.
+   No timing gate. Existing verification must stay green.
+8. **Formal verification and resumption.** Require a Lean proof for the extracted
+   integer transfer classifier. Every admitted integer transfer must
+   preserve the mathematical value if representable or require a range
+   check otherwise. A direct store must preserve representation and
+   destination constraints. Use existing extraction and exact semantics.
+   Stop for review if the extraction boundary prevents this proof. Keep application Lean emission and watchdog agreement on
+   the Lean branch. Resume 3a only after owner review of the fix and
+   explicit integration direction.
+9. **WL-7 prerequisites.** After approval, reuse the isolated baseline
+   rustfmt and Clippy cleanup (`c01e7ec`) and unsigned subrange correction
+   with regression (`ebd26f6`) from `codex/fb-initializers` as separate
+   commits if still absent. The clean base fails `cargo fmt --all --check`
+   at `crates/stc-driver/src/cli/catalog.rs` lines 1652 and 1791.
+   The subrange correction is needed to trust unsigned boundary tests.
+   Do not import the rest of that branch.
+
+**Exit and evidence.** Record Q1–Q9 answers, any specification amendments,
+the reviewed transfer inventory, branch and baseline evidence, approval
+date, commit and green CI. Until then there is no implementation handoff.
+
+## Implementation phases after approval
+
+### 1. Establish the shared transfer contract
+
+**Goal and work.** Make every route auditable. Map source syntax through
+sema, HIR, lowering and storage. Include initialization, loops, results,
+arguments, PROGRAM connections, service I/O, references, strings, arrays,
+records and object copies. Classify each path as value conversion, checked
+identity, alias, structured copy or internal operation. Add the shared
+resolver and validator, first on ordinary assignment. Introduce checks
+alongside each migration so intermediate commits stay buildable.
+
+**Exit and evidence.** Retain a reviewed inventory with source locations,
+baseline failing witnesses and independent expected results. Typed assignment
+tests pass. Inject missing, reversed and incompatible transfers into HIR
+and verify release codegen rejects them. Land regressions with the repairs
+they exercise so no known failure is marked as a passing conversion.
+
+### 2. Repair call transfers
+
+**Goal and work.** Resolve input and output direction, overload viability,
+formal storage and copy-back for functions, static and dispatched methods,
+ordinary and standard FBs. Apply Q3–Q5. Cover omitted outputs, unassigned
+outputs, multiple targets, negation, target evaluation and callee traps.
+
+**Exit and evidence.** Both spellings of the example return −2. Test all
+scalar families and destination kinds, including same-width representation
+changes. Preserve neighboring bytes and bits on success and failure. Capture
+generated IR for width changes, native results and a two-output trap witness.
+Check exact direct output and exported library ABI controls.
+
+### 3. Repair PROGRAM connections and implicit value transfers
+
+**Goal and work.** Check configured inputs before invocation and outputs
+afterwards. Audit constant and dynamic initialization, defaults, returns,
+FOR start/end/step and increment, direct image values and mapped I/O.
+Keep protocol byte encoding and device routing outside ST conversions.
+
+**Exit and evidence.** Demonstrate both PROGRAM directions, initial and
+later scans, one successful and one failing boundary per path, rejection
+of input image writes, and stable image offsets. Compare local, global,
+field, element, direct, pointer and reference destinations with native
+results. Use the memory or file backend, without hardware.
+
+### 4. Enforce alias and aggregate semantics
+
+**Goal and work.** Repair same-type FB VAR_IN_OUT visibility and audit
+VAR_EXTERNAL, VAR_ACCESS, VAR_CONFIG, references, pointers, object handles,
+split storage, conformant arrays, fixed-capacity strings and aggregate
+assignments. Verify capacity, layout, lifetime, writability and required
+leaf conversions. Allow bulk copies only with established compatibility.
+
+**Exit and evidence.** Demonstrate the caller sees −2 through the FB alias
+and updates are visible during the call. Include a two-alias observation,
+write/read controls, capacity and overlapping-copy cases, and negative
+binding diagnostics with source spans. Demonstrate preservation of existing
+reference, object, retain and online-change behavior.
+
+### 5. Close remaining bypasses and run the matrix
+
+**Goal and work.** Make validation unconditional across migrated routes.
+Restrict unchecked stores, address passing and memory copies to reviewed
+internal operations. Generate cases from an independent expectations table,
+including explicit-only and invalid pairs, multiple widths and signedness,
+boundary and out-of-range values, nonzero seeds, constrained destinations,
+unaligned storage and sentinels. Use equivalent spellings as a second check.
+
+**Exit and evidence.** Account for every inventory row and every applicable
+type pair. Report exercised, forbidden and inapplicable cases separately.
+Check optimized and debug results, diagnostics, traps, source spans and
+unchanged neighboring storage. Demonstrate detection of a deliberately
+omitted conversion, missing range check and incompatible direct alias.
+
+### 6. Verify and hand off
+
+**Goal and work.** Check the agreed scalar property and document its scope.
+Run the existing Lean and compiler verification suites. Prepare a walkthrough
+covering assignment equivalence, a range trap, in-out visibility and a
+PROGRAM connection. Document diagnostics and which artifacts to rebuild.
+
+**Exit and evidence.** Retain proof and extraction evidence, matrix results,
+full CI and owner walkthrough approval before any PR. The owner merges.
+After separate approval, bring the fix to `codex/hir-lean-plan`, adapt its
+emitter to the resolved transfers and remove only exclusions supported by
+new agreement and native tests. Recheck the watchdog and earlier examples.
+No Lean application tooling is required to build the WL-7 fix.
+
+## Boundaries and workflow gates
+
+- No new ST syntax, conversion families, pointer arithmetic, scheduler or
+  fieldbus behavior, runtime migration, unrelated startup changes or
+  general proof of LLVM correctness. Existing supported operations remain
+  in scope even when their semantics require more than a numeric cast.
+- Each phase follows workflow §§4–7. Review the subagent's changes, run
+  applicable tests, docs, Markdown lint, traceability, host audit and diff
+  checks before push. Target 95% new line coverage and preserve the 85%
+  project gate. Record acceptance date, commit and full green CI per phase.
+  Wait during CI. Stop for owner review on new decisions, unmet gates,
+  unrelated or intermittent failures or two consecutive CI failures.
+- Follow §§8–10 for walkthrough, parent PR, owner merge and cleanup.
+  Do not advance Lean Phase 3a or change the WL-7 release schedule as a
+  side effect of approval.
+
+| Phase | Status | Accepted | Commit | CI |
+| --- | --- | --- | --- | --- |
+| 0 | Awaiting owner decisions | — | — | — |
+| 1 | Transfer contract | — | — | — |
+| 2 | Calls | — | — | — |
+| 3 | PROGRAM and implicit transfers | — | — | — |
+| 4 | Aliases and aggregates | — | — | — |
+| 5 | Enforcement and matrix | — | — | — |
+| 6 | Verification and handoff | — | — | — |
