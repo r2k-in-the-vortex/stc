@@ -347,6 +347,15 @@ hash, size, and target match. New roots are initialized exactly once. Removed ro
 quarantined and recorded as retired. Initializers apply only to new roots; changed initializers
 on preserved roots are ignored.
 
+For FB fields the manifest records the effective initializer selected for
+each leaf (D-131). If an existing instance keeps a field whose initializer
+changed, `STC-W-ONLINE-002` identifies that preserved root. A new instance of
+the same FB receives the new default during prepare. If its first cycle
+traps, rollback removes the candidate's fresh roots. Retrying preparation
+initializes those roots again. Restoring the previous generation does not
+promise to undo arbitrary ST writes to shared storage.
+See the [compiled swap regression](../../crates/stc-driver/tests/online_cli.rs).
+
 ### 8.2 Changes in v1
 
 | Change | Result |

@@ -66,7 +66,7 @@ new semantic questions before proceeding.
 | --- | --- | --- | --- | --- |
 | 0 | Accepted | 2026-12-21 | `c0b307e` | [50918086127](https://github.com/r2k-in-the-vortex/stc/actions/runs/50918086127) |
 | 1 | Accepted by automated gates | 2026-12-21 | `66135f0` | [50968567981](https://github.com/r2k-in-the-vortex/stc/actions/runs/50968567981) |
-| 2 | Lifecycle verification, ready | — | — | — |
+| 2 | Lifecycle verification, in progress | — | — | — |
 | Lean branch | Pending standalone verification and walkthrough | — | — | — |
 
 ## Phase 1 — initialize fresh instances
@@ -106,7 +106,7 @@ analysis suites passed 335 tests. The focused coverage run exercised 211 of
 - The Windows sandbox denied access to a control pipe and five watch
   tests missed startup or deployment. On the host, the execution,
   online CLI and state I/O suites passed serially with unchanged timeouts.
-  Phase 2 still needs the dedicated lifecycle scenarios below.
+  Phase 2 adds the dedicated lifecycle scenarios below.
 
 ## Phase 2 — verify restart and online change
 
@@ -118,6 +118,69 @@ metadata against actual values. Correct any discrepancies within scope.
 change and rollback. Demonstrate that preserved values survive and fresh
 leaves get their defaults once. Run full CI, update durable documentation
 and present a reproducible manual walkthrough for owner review.
+
+### Phase 2 walkthrough
+
+Run both compiled regressions from the repository root with Clang available.
+Set `STC_REQUIRE_CLANG=1` so a missing compiler fails the run.
+
+```powershell
+$env:STC_REQUIRE_CLANG = '1'
+cargo test --locked -p stc-driver --test state_io_cli --test online_cli fb_defaults_apply
+```
+
+For an independent restart check on Windows, run the following in PowerShell 7
+from the repository root. Use a fresh copy so retained state from earlier
+runs cannot influence the first observation.
+
+```powershell
+cargo build --locked -p stc-driver --bin stc
+cargo build --locked -p stc-runtime --target-dir target/test-runtime
+$stc = (Resolve-Path target/debug/stc.exe).Path
+$lib = (Resolve-Path target/test-runtime/debug/stc_runtime.lib).Path
+$dir = Join-Path (Resolve-Path target).Path ("restart-" + [guid]::NewGuid().ToString("N"))
+Copy-Item -Recurse crates/stc-driver/tests/fixtures/fb_restart $dir
+Push-Location $dir
+try {
+    function Invoke-RestartProbe {
+        & $stc run --runtime $lib @args
+        if ($LASTEXITCODE) { throw "Probe failed" }
+        $bytes = [IO.File]::ReadAllBytes("$dir/outputs.bin")
+        (0,4,8,12 | ForEach-Object { [BitConverter]::ToInt32($bytes, $_) }) -join ", "
+    }
+    Invoke-RestartProbe --cycles 2
+    Invoke-RestartProbe --cycles 1
+    (Get-Content main.st -Raw).Replace(':= 17;', ':= 71;').Replace(':= 14;', ':= 82;') |
+        Set-Content main.st -Encoding utf8NoBOM
+    Invoke-RestartProbe --cycles 1
+    Invoke-RestartProbe --cycles 1 --reset-retain
+    Invoke-RestartProbe --cycles 1
+} finally {
+    Pop-Location
+}
+```
+
+The [fixture](crates/stc-driver/tests/fixtures/fb_restart/main.st) records
+`(Total, Session)` on each side of the last call. Only Total is retained.
+
+| Run | Before | After |
+| --- | --- | --- |
+| Cold, second cycle | 18, 16 | 19, 18 |
+| Warm | 19, 14 | 20, 16 |
+| Warm after changing defaults to 71 and 82 | 20, 82 | 21, 84 |
+| Reset retained state | 71, 82 | 72, 84 |
+| Warm after reset | 72, 82 | 73, 84 |
+
+The [online regression](crates/stc-driver/tests/online_cli.rs) keeps the FB
+layout stable and adds another instance. Changing Y's default from 17 to 90
+changes its digest and emits `STC-W-ONLINE-002` only for the preserved Y.
+The old instance keeps `(Y, N) = (22, 4)`. The new one starts at `(90, 2)`.
+A forced division by zero after updating only fresh storage restores the
+old generation and removes the candidate's roots. After one old scan the
+values are `(26, 5)`. Retrying starts the candidate at `(90, 2)` again.
+After commit and one more scan the two instances hold `(37, 7)` and
+`(95, 4)`. This checks rollback of the candidate and its new storage.
+It makes no guarantee about undoing arbitrary writes to shared storage.
 
 ## Downstream integration — Lean branch only
 
