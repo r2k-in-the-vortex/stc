@@ -169,8 +169,10 @@ locals and outputs survive calls. Temporaries start fresh. Eligible blocks
 can use scalar helpers, closed enums with distinct tags, checked integer
 subranges, flat structures and CASE with inclusive ranges and fallthrough.
 The emitter excludes nested instances, methods, retention, direct I/O and
-storage whose defaults disagree with compiled startup. In particular,
-persistent fields must start at zero and zero must be valid for their types.
+storage whose defaults disagree with compiled startup. Persistent locals
+and outputs accept supported nonzero literals. A flat record inherits
+omitted member defaults, and an explicit zero or FALSE overrides a member
+default. A temporary record cannot rely on an omitted nonzero member default.
 The first trap ends the modeled trace. No rollback or scheduling is modeled.
 See the [motion example](../../examples/verification/motion/README.md).
 

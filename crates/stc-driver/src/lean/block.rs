@@ -599,20 +599,13 @@ pub(super) fn generate_fb(h: &HirCrate, id: DefId, qualified: &str) -> Check<Uni
         let name = root.name(h);
         let mut add = |member, path, ty, init| -> Check<String> {
             let scalar = scalar_base(h, ty, span)?;
-            // The deployment path zero-fills nested FB storage. A field
-            // initializer does not imply an instance startup store. Fresh
-            // VAR_TEMP locals do receive their explicit initializer.
+            // Every modeled call supplies all inputs. The remaining slots
+            // carry the instance defaults or fresh VAR_TEMP values.
             let (d, value) = if section == VarSectionKind::Input {
                 (String::new(), 0)
             } else {
                 init_scalar(h, ty, init, span)?
             };
-            if section != VarSectionKind::Temp && value != 0 {
-                return exclude(
-                    span,
-                    "nonzero FB field initializer is not applied by instance startup",
-                );
-            }
             slots.push(Slot {
                 root,
                 member,
@@ -641,15 +634,23 @@ pub(super) fn generate_fb(h: &HirCrate, id: DefId, qualified: &str) -> Check<Uni
                     .iter()
                     .find(|(id, _)| id == field)
                     .map(|(_, expr)| *expr);
-                if f.init.is_some() && expr.is_none() && section != VarSectionKind::Input {
+                // Match RootLeaf::fb_initializer per persistent leaf, including
+                // explicit zero overrides. Plain temporaries use local storage
+                // initialization, which does not inherit member defaults.
+                let expr = if section != VarSectionKind::Temp {
+                    expr.or(f.init)
+                } else if f.init.is_some() && expr.is_none() {
                     let (_, value) = init_scalar(h, f.ty, f.init, f.span)?;
                     if value != 0 {
                         return exclude(
                             f.span,
-                            "nonzero structure field default is not applied by instance startup",
+                            "nonzero structure field default is not applied to VAR_TEMP",
                         );
                     }
-                }
+                    None
+                } else {
+                    expr
+                };
                 let path = format!("{name}.{}", ident(h.interner.text(f.name)));
                 values.push(add(Some(*field), path, f.ty, expr)?);
             }

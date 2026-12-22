@@ -485,7 +485,7 @@ FUNCTION ReadSignal : BOOL
     ReadSignal := Signal;
 END_FUNCTION
 FUNCTION_BLOCK Monitor
-VAR_OUTPUT Flag : BOOL; END_VAR
+VAR_OUTPUT Flag : BOOL := TRUE; END_VAR
     Flag := ReadSignal();
 END_FUNCTION_BLOCK
 FUNCTION_BLOCK Nested
@@ -510,7 +510,7 @@ END_FUNCTION_BLOCK
     for key in [
         "MONITOR -> READSIGNAL: nonlocal",
         "NESTED excluded",
-        "STARTUP excluded",
+        "STARTUP eligible",
         "ALIASBLOCK excluded",
         "STANDALONE eligible",
     ] {
@@ -518,7 +518,9 @@ END_FUNCTION_BLOCK
     }
     p.invoke(&["emit-lean", "main.st"], true);
     let manifest = p.manifest();
-    assert_eq!(manifest["functions"].as_array().unwrap().len(), 1);
+    assert_eq!(manifest["functions"].as_array().unwrap().len(), 2);
+    let startup = fs::read_to_string(p.0.join("target/stc/lean/Generated/P_STARTUP.lean")).unwrap();
+    assert!(startup.contains("def init : State := ⟨(17 : Int)⟩"));
     p.invoke(&["emit-lean", "--pou", "Monitor", "main.st"], false);
     assert_eq!(p.manifest(), manifest);
 }
@@ -531,7 +533,7 @@ fn record_copies_named_calls_and_invalid_defaults() {
 TYPE
     State : (low := 0, high := 15);
     Packet : STRUCT mk : DINT; tag : BOOL; END_STRUCT;
-    BadPacket : STRUCT n : DINT := 5; END_STRUCT;
+    Seed : STRUCT n : DINT := 5; ready : BOOL := TRUE; END_STRUCT;
     Small : INT (1..20);
     Preset : DINT (0..20) := 4;
     Choice : (first, second) := second;
@@ -557,7 +559,17 @@ VAR_TEMP st : DINT; END_VAR
     st := i + 1;
 END_FUNCTION_BLOCK
 FUNCTION_BLOCK NonzeroField
-VAR data : BadPacket; END_VAR
+VAR_OUTPUT data : Seed; END_VAR
+VAR
+    partialSeed : Seed := (n := 0);
+    mode : Other := blue;
+    level : Preset := 7;
+    offset : DINT := -3;
+END_VAR
+    data.n := Diff(data.n, partialSeed.n);
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK TempDefault
+VAR_TEMP data : Seed; END_VAR
     data.n := 0;
 END_FUNCTION_BLOCK
 FUNCTION_BLOCK SmallDefault
@@ -582,7 +594,8 @@ END_FUNCTION_BLOCK
     for reason in [
         "nonzero enumeration default",
         "nonzero subrange default",
-        "nonzero structure field default",
+        "NONZEROFIELD eligible",
+        "nonzero structure field default is not applied to VAR_TEMP",
         "value outside closed enumeration",
         "default outside subrange",
     ] {
@@ -591,6 +604,17 @@ END_FUNCTION_BLOCK
     p.invoke(&["emit-lean", "--with-hir", "main.st"], true);
     let generated = p.0.join("target/stc/lean/Generated");
     assert!(generated.join("P_EMPTYSTATE.lean").exists());
+    let seeded = fs::read_to_string(generated.join("P_NONZEROFIELD.lean")).unwrap();
+    for key in [
+        "def init : State := ⟨⟨(5 : Int), true⟩, ⟨(0 : Int), true⟩",
+        "(7 : Int), (-3 : Int)⟩",
+        "⟨.int 32 true, 5⟩, ⟨.bool, 1⟩, ⟨.int 32 true, 0⟩, ⟨.bool, 1⟩",
+        "⟨.int 32 true, 7⟩, ⟨.int 32 true, -3⟩",
+        "Stc.Sem.boolPayload st.«partialSeed».«ready»",
+        "Generated.P_DIFF.run",
+    ] {
+        assert!(seeded.contains(key), "{key}: {seeded}");
+    }
     let copier = fs::read_to_string(generated.join("P_COPIER.lean")).unwrap();
     for key in [
         "def adapter0",
