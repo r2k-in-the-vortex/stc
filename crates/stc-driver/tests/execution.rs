@@ -475,6 +475,324 @@ fn snapshot_root<'a>(json: &'a stc_got::Json, key: &str) -> &'a stc_got::Json {
         .unwrap_or_else(|| panic!("snapshot root `{key}` is missing"))
 }
 
+fn check_fb_startup(name: &str, source: &str, expected: &[(&str, i32)]) {
+    let directory = TestDir::new(name);
+    build_executable_source(&directory, source, name);
+    let path = directory.path.join("snapshot.json");
+    let output = Command::new(exe_path(&directory.path, name))
+        .args(["--cycles", "1", "--snapshot"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let snapshot = read_snapshot(&path);
+    for (key, value) in expected {
+        let root = snapshot_root(&snapshot, &format!("_ROOT::{key}"));
+        assert_eq!(
+            snapshot_field(root, "value").as_str(),
+            Some(value.to_string().as_str()),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn fb_startup_follows_instance_lifetime() {
+    let source = r#"
+VAR_GLOBAL
+    GlobalCounter : Counter;
+    GlobalSum, FirstY, FirstN, FirstInput, FirstTemp, NextY, NextN, NextInput, NextTemp : DINT;
+    LocalSum, LocalAgain, OtherSum, PlainValue, DerivedValue, NestedValue, ArrayValue : DINT;
+END_VAR
+
+FUNCTION_BLOCK Counter
+VAR_INPUT PUBLIC
+    Delta : DINT := 2;
+END_VAR
+VAR_OUTPUT PUBLIC
+    Y : DINT := 17;
+    SeenY, SeenN, SeenInput, SeenTemp : DINT;
+END_VAR
+VAR
+    N : DINT := 14;
+END_VAR
+VAR_TEMP
+    T : DINT := 9;
+END_VAR
+    SeenY := Y;
+    SeenN := N;
+    SeenInput := Delta;
+    SeenTemp := T;
+    Y := Y + 1;
+    N := N + Delta;
+    T := 7;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK DerivedCounter EXTENDS Counter
+VAR
+    Bonus : DINT := 4;
+END_VAR
+    SUPER();
+    Y := Y + Bonus;
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK Pair
+VAR
+    Child : Counter;
+    Items : ARRAY [1..2] OF Counter;
+END_VAR
+VAR_OUTPUT
+    ChildValue, ItemValue : DINT;
+END_VAR
+    Child();
+    ChildValue := Child.SeenY + Child.SeenN;
+    ItemValue := Items[1].Y + Items[2].Y;
+END_FUNCTION_BLOCK
+
+FUNCTION LocalProbe : DINT
+VAR
+    LocalCounter : Counter;
+END_VAR
+    LocalCounter();
+    LocalProbe := LocalCounter.SeenY + LocalCounter.SeenN;
+END_FUNCTION
+
+PROGRAM Main
+VAR
+    Inst, Other : Counter;
+    Extended : DerivedCounter;
+    Grouped : Pair;
+    Plain : DINT := 23;
+END_VAR
+    PlainValue := Plain;
+    Inst();
+    FirstY := Inst.SeenY;
+    FirstN := Inst.SeenN;
+    FirstInput := Inst.SeenInput;
+    FirstTemp := Inst.SeenTemp;
+    Inst(Delta := 5);
+    NextY := Inst.SeenY;
+    NextN := Inst.SeenN;
+    NextInput := Inst.SeenInput;
+    NextTemp := Inst.SeenTemp;
+    Other();
+    OtherSum := Other.SeenY + Other.SeenN;
+    GlobalCounter();
+    GlobalSum := GlobalCounter.SeenY + GlobalCounter.SeenN;
+    LocalSum := LocalProbe();
+    LocalAgain := LocalProbe();
+    Extended();
+    DerivedValue := Extended.Y;
+    Grouped();
+    NestedValue := Grouped.ChildValue;
+    ArrayValue := Grouped.ItemValue;
+END_PROGRAM
+"#;
+    check_fb_startup(
+        "fb-fresh",
+        source,
+        &[
+            ("FIRSTY", 17),
+            ("FIRSTN", 14),
+            ("FIRSTINPUT", 2),
+            ("FIRSTTEMP", 9),
+            ("NEXTY", 18),
+            ("NEXTN", 16),
+            ("NEXTINPUT", 5),
+            ("NEXTTEMP", 9),
+            ("PLAINVALUE", 23),
+            ("GLOBALSUM", 31),
+            ("OTHERSUM", 31),
+            ("LOCALSUM", 31),
+            ("LOCALAGAIN", 31),
+            ("DERIVEDVALUE", 22),
+            ("NESTEDVALUE", 31),
+            ("ARRAYVALUE", 34),
+        ],
+    );
+}
+
+#[test]
+fn fb_startup_overrides_apply_per_field_including_explicit_zero() {
+    let source = r#"
+VAR_GLOBAL
+    ZeroY, ZeroZ, ConfigY, ConfigZ, PlainY, PlainZ : DINT;
+END_VAR
+FUNCTION_BLOCK Assigned
+VAR_OUTPUT
+    Y : DINT := 17;
+    Z : DINT := 14;
+END_VAR
+    Z := Z + 1;
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR
+    Partial : Assigned := (Y := 0);
+    Configured : Assigned := (Y := 45);
+    Unconfigured : Assigned := (Y := 45);
+END_VAR
+    ZeroY := Partial.Y;
+    ZeroZ := Partial.Z;
+    ConfigY := Configured.Y;
+    ConfigZ := Configured.Z;
+    PlainY := Unconfigured.Y;
+    PlainZ := Unconfigured.Z;
+END_PROGRAM
+CONFIGURATION C
+RESOURCE R ON CPU
+    PROGRAM unit : Main;
+END_RESOURCE
+VAR_CONFIG
+    unit.Configured.Y : DINT := 0;
+    unit.Configured.Z : DINT := 37;
+END_VAR
+END_CONFIGURATION
+"#;
+    check_fb_startup(
+        "fb-override",
+        source,
+        &[
+            ("ZEROY", 0),
+            ("ZEROZ", 14),
+            ("CONFIGY", 0),
+            ("CONFIGZ", 37),
+            ("PLAINY", 45),
+            ("PLAINZ", 14),
+        ],
+    );
+}
+
+#[test]
+fn fb_startup_keeps_nested_field_paths_and_array_defaults() {
+    let source = r#"
+VAR_GLOBAL
+    FirstY, FirstZ, SecondY, SecondZ, OverrideY, OmittedZ, LastY, LocalValue : DINT;
+END_VAR
+FUNCTION_BLOCK Foo
+VAR_OUTPUT
+    Y : DINT := 3;
+    Z : DINT := 4;
+END_VAR
+    Z := Z + 1;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK Box
+VAR_OUTPUT
+    A, B : Foo;
+END_VAR
+    A();
+END_FUNCTION_BLOCK
+FUNCTION LocalBox : DINT
+VAR
+    S : Box := (A.Y := 0, B.Y := 6);
+END_VAR
+    LocalBox := S.A.Y + S.A.Z + S.B.Y + S.B.Z;
+END_FUNCTION
+PROGRAM Main
+VAR
+    Sample : Box := (A.Y := 7, A.Z := 8, B.Y := 2);
+    Items : ARRAY [3..4] OF Foo := [(Y := 11)];
+END_VAR
+    FirstY := Sample.A.Y;
+    FirstZ := Sample.A.Z;
+    SecondY := Sample.B.Y;
+    SecondZ := Sample.B.Z;
+    OverrideY := Items[3].Y;
+    OmittedZ := Items[3].Z;
+    LastY := Items[4].Y;
+    LocalValue := LocalBox();
+END_PROGRAM
+"#;
+    check_fb_startup(
+        "fb-paths",
+        source,
+        &[
+            ("FIRSTY", 7),
+            ("FIRSTZ", 8),
+            ("SECONDY", 2),
+            ("SECONDZ", 4),
+            ("OVERRIDEY", 11),
+            ("OMITTEDZ", 4),
+            ("LASTY", 3),
+            ("LOCALVALUE", 14),
+        ],
+    );
+}
+
+#[test]
+fn fb_startup_preserves_typed_defaults_in_persistent_and_stack_storage() {
+    let source = r#"
+TYPE
+  Level : USINT (0..200);
+  Mode : (Idle := 0, Active := 10);
+  Options : STRUCT
+    Scale : DINT := 7;
+    Extra : DINT := 8;
+  END_STRUCT;
+END_TYPE
+FUNCTION_BLOCK Typed
+VAR_OUTPUT
+  Enabled : BOOL := TRUE;
+  Setting : Level := 128;
+  State : Mode := Active;
+  Text : STRING[10] := 'READY';
+  Weight : ARRAY [1..3] OF DINT := [12, 13, 14];
+  Config : Options := (Extra := 6);
+END_VAR
+  Enabled := FALSE;
+END_FUNCTION_BLOCK
+VAR_GLOBAL Checks, LocalChecks : DINT; END_VAR
+FUNCTION LocalProbe : DINT
+VAR Tmp : Typed; END_VAR
+    LocalProbe := 0;
+    IF (Tmp.Weight[3] = 14) AND (Tmp.Config.Extra = 6) AND (Tmp.Config.Scale = 7)
+        AND Tmp.Enabled AND (Tmp.State = Active) AND (Tmp.Text = 'READY') AND (Tmp.Setting = 128) THEN
+        LocalProbe := 1;
+    END_IF;
+END_FUNCTION
+PROGRAM Main
+VAR Inst : Typed; END_VAR
+    LocalChecks := LocalProbe();
+    IF (Inst.Weight[3] = 14) AND (Inst.Config.Extra = 6) AND (Inst.Config.Scale = 7)
+        AND Inst.Enabled AND (Inst.State = Active) AND (Inst.Text = 'READY') AND (Inst.Setting = 128) THEN
+        Checks := 1;
+    END_IF;
+END_PROGRAM
+"#;
+    check_fb_startup("fb-typed", source, &[("CHECKS", 1), ("LOCALCHECKS", 1)]);
+}
+
+#[test]
+fn fb_startup_initializes_the_function_result_before_the_body_runs() {
+    let source = r#"
+FUNCTION_BLOCK Assigned
+VAR_OUTPUT PUBLIC
+    Y : DINT := 17;
+    Z : DINT := 14;
+END_VAR
+    Z := Z + 1;
+END_FUNCTION_BLOCK
+FUNCTION Make : Assigned
+    Make.Y := Make.Y + 1;
+END_FUNCTION
+VAR_GLOBAL
+    ResultY, ResultZ : DINT;
+END_VAR
+PROGRAM Main
+VAR
+    Inst : Assigned;
+END_VAR
+    Inst := Make();
+    ResultY := Inst.Y;
+    ResultZ := Inst.Z;
+END_PROGRAM
+"#;
+    check_fb_startup("fb-result", source, &[("RESULTY", 18), ("RESULTZ", 14)]);
+}
+
 #[test]
 fn snapshot_records_global_roots() {
     let directory = TestDir::new("snapshot-globals");

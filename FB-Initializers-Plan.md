@@ -56,7 +56,7 @@ contracts in D-032, D-102, D-131 and D-147.
 
 **Exit and evidence.** The [D-131 amendment](specification/Decisions.md)
 records the initialization contract. No owner questions remain open.
-Phase 1 begins after Phase 0 CI passes.
+Phase 0 passed CI before implementation began.
 Use the workflow's per-phase handoff, review, checks and CI gates. Report
 new semantic questions before proceeding.
 
@@ -64,8 +64,8 @@ new semantic questions before proceeding.
 
 | Phase | Status | Acceptance date | Commit | CI |
 | --- | --- | --- | --- | --- |
-| 0 | Owner approved Q1–Q4, pending CI | — | — | Pending |
-| 1 | Fresh instances, pending Phase 0 | — | — | — |
+| 0 | Accepted | 2026-12-21 | `c0b307e` | [50918086127](https://github.com/r2k-in-the-vortex/stc/actions/runs/50918086127) |
+| 1 | Fresh instances, in progress | — | — | — |
 | 2 | Lifecycle verification, pending Phase 1 | — | — | — |
 | Lean branch | Pending standalone verification and walkthrough | — | — | — |
 
@@ -81,6 +81,27 @@ for the table, independent instances, nested and inherited fields, arrays,
 explicit overrides where legal and input replacement. Check generated IR,
 run affected compiler suites and demonstrate a passing full CI run.
 No intermediate delivery may overwrite a preserved root.
+
+### Phase 1 evidence
+
+- The compiler selects the effective initializer for each storage leaf.
+  The manifest and startup stores share that selection. Persistent writes
+  stay inside the existing cold-start or new-root guard. Stack storage
+  receives its own defaults after object records are wired.
+- [Executable regressions](crates/stc-driver/tests/execution.rs) cover the
+  baseline table, independent instances, inheritance, arrays, nested
+  assignments, partial overrides, explicit zero and function results.
+  Before the fix the first output and the omitted sibling both read zero.
+  They now read 17 and 14 respectively. The test also checks the second
+  invocation and a supplied input.
+- [Metadata](crates/stc-codegen/tests/module_artifacts.rs) tracks only the
+  effective value for each FB leaf. [IR checks](crates/stc-codegen/tests/place_lowering.rs)
+  verify both stack and persistent range checks for USINT 128 in 0..200.
+  The branch reuses the signedness correction from `hir-lean-plan`.
+- The Windows sandbox denied access to a control pipe and five watch
+  tests missed startup or deployment. On the host, the execution,
+  online CLI and state I/O suites passed serially with unchanged timeouts.
+  Phase 2 still needs the dedicated lifecycle scenarios below.
 
 ## Phase 2 — verify restart and online change
 
