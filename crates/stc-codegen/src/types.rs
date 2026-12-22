@@ -24,8 +24,8 @@ use stc_got::{
     FieldLayout, GotId, Identity, IdentityKind, Layout, Target, normalize_ident, normalize_package,
 };
 use stc_hir::{
-    ArgDirection, ArrayTy, DefId, DefKind, EnumValueHir, FieldId, HirCrate, RetainPolicy,
-    StringKind, StringTy, Ty, TyId,
+    ArgDirection, ArrayTy, DefId, DefKind, EnumValueHir, ExprId, ExprKindHir, FieldId, HirCrate,
+    RetainPolicy, StringKind, StringTy, Ty, TyId,
 };
 use stc_span::{FileId, Span};
 
@@ -403,6 +403,28 @@ pub enum RootSegment {
     },
 }
 
+/// VAR_CONFIG values indexed by instance, PROGRAM field and remaining path.
+/// Resolve an exact leaf before a partial aggregate on one of its ancestors.
+pub(crate) type FieldOverrides = BTreeMap<Vec<RootSegment>, ExprId>;
+
+pub(crate) fn config_overrides(
+    plan: &crate::config::Plan,
+) -> BTreeMap<(stc_hir::Symbol, FieldId), FieldOverrides> {
+    let mut overrides = BTreeMap::new();
+    for init in &plan.config_inits {
+        if let Some((root, fields)) = init.fields.split_first()
+            && let Some(value) = init.init
+        {
+            let path = fields.iter().copied().map(RootSegment::Field).collect();
+            overrides
+                .entry((init.instance, *root))
+                .or_insert_with(FieldOverrides::new)
+                .insert(path, value);
+        }
+    }
+    overrides
+}
+
 /// One persistent leaf root.
 #[derive(Clone, Debug)]
 pub struct RootLeaf {
@@ -427,6 +449,55 @@ pub struct RootLeaf {
 }
 
 impl RootLeaf {
+    /// Resolve the initializer of one stored FB leaf (D-131). Keep this
+    /// decision common to GOT fingerprints, masked startup and stack storage.
+    /// An explicit zero is an expression, distinct from an omitted field.
+    pub(crate) fn fb_initializer(
+        &self,
+        hir: &HirCrate,
+        declaration: Option<ExprId>,
+        config: Option<&FieldOverrides>,
+    ) -> Option<ExprId> {
+        if let Some(inits) = config {
+            for depth in (0..=self.segments.len()).rev() {
+                let (path, rest) = self.segments.split_at(depth);
+                if let Some(&expr) = inits.get(path)
+                    && let Some(value) = project_initializer(hir, expr, rest)
+                {
+                    return Some(value);
+                }
+            }
+        }
+        if let Some(value) = declaration.and_then(|e| project_initializer(hir, e, &self.segments)) {
+            return Some(value);
+        }
+        // A class owns separate storage. Its constructor and defaults
+        // are outside FB initialization, including when an FB owns it.
+        let mut value = None;
+        let mut inside_fb = false;
+        for (index, segment) in self.segments.iter().enumerate() {
+            let RootSegment::Field(id) = segment else {
+                continue;
+            };
+            let field = hir.field(*id);
+            match hir.defs[field.owner.index()].kind {
+                DefKind::Class { .. } => {
+                    value = None;
+                    inside_fb = false;
+                    continue;
+                }
+                DefKind::FunctionBlock { .. } => inside_fb = true,
+                _ => {}
+            }
+            if value.is_none()
+                && let Some(init) = field.init
+            {
+                value = project_initializer(hir, init, &self.segments[index + 1..]);
+            }
+        }
+        if inside_fb { value } else { None }
+    }
+
     /// Returns the field segment chain as HIR field IDs (elements excluded).
     pub fn fields(&self) -> impl Iterator<Item = FieldId> + '_ {
         self.segments.iter().filter_map(|segment| match segment {
@@ -439,6 +510,26 @@ impl RootLeaf {
     #[must_use]
     pub const fn is_class_handle(&self) -> bool {
         self.class_handle.is_some()
+    }
+}
+
+/// Follow only the explicitly supplied parts of a constant aggregate.
+fn project_initializer(hir: &HirCrate, expr: ExprId, path: &[RootSegment]) -> Option<ExprId> {
+    let Some((segment, rest)) = path.split_first() else {
+        return Some(expr);
+    };
+    match (&hir.expr(expr).kind, segment) {
+        // Separate dotted assignments may have a common parent. Choose
+        // the last matching leaf, not just the last matching parent.
+        (ExprKindHir::StructInit { fields }, RootSegment::Field(id)) => fields
+            .iter()
+            .rev()
+            .filter(|(f, _)| f == id)
+            .find_map(|(_, value)| project_initializer(hir, *value, rest)),
+        (ExprKindHir::ArrayInit { elements }, RootSegment::Element { index, .. }) => {
+            project_initializer(hir, *elements.get(usize::try_from(*index).ok()?)?, rest)
+        }
+        _ => None,
     }
 }
 
@@ -466,6 +557,12 @@ pub struct StoragePlan {
     pub leaves: Vec<RootLeaf>,
     /// Every class/FB instance in declaration order.
     pub objects: Vec<ObjectInstance>,
+}
+
+impl StoragePlan {
+    pub(crate) fn contains_fb(&self) -> bool {
+        self.objects.iter().any(|object| !object.class)
+    }
 }
 
 /// The class-handle projection of a class value or an array of class values.

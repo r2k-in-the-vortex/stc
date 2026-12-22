@@ -1008,6 +1008,7 @@ impl Context<'_> {
                     fields: Vec::new(),
                 });
             }
+            let contains_fb = plan.contains_fb();
             for leaf in &plan.leaves {
                 let leaf_segments = self.segment_text(&leaf.segments)?;
                 let leaf_path = join_root_path(&path, &leaf_segments);
@@ -1039,13 +1040,21 @@ impl Context<'_> {
                 }
                 let key = global_root_key(&def_package, &leaf_path)
                     .map_err(|error| map_error(error, Some(def.span)))?;
-                let (initializer, init_digest) = self.leaf_initializer(
-                    leaf.ty,
-                    *init,
-                    def.span,
-                    leaf.segments.is_empty(),
-                    &leaf_path,
-                )?;
+                let (initializer, init_digest) = if contains_fb {
+                    self.initializer(
+                        leaf.ty,
+                        leaf.fb_initializer(self.hir, *init, None),
+                        def.span,
+                    )?
+                } else {
+                    self.leaf_initializer(
+                        leaf.ty,
+                        *init,
+                        def.span,
+                        leaf.segments.is_empty(),
+                        &leaf_path,
+                    )?
+                };
                 let symbol = leaf
                     .segments
                     .is_empty()
@@ -1131,7 +1140,7 @@ impl Context<'_> {
         objects: &mut Vec<ObjectBinding>,
     ) -> Result<(), ModuleError> {
         let configuration = self.configuration_name();
-        let overrides = config_overrides(self.plan);
+        let overrides = crate::types::config_overrides(self.plan);
         for instance in &self.plan.instances {
             let DefKind::Program { fields, .. } = &self.hir.defs[instance.program.index()].kind
             else {
@@ -1171,8 +1180,9 @@ impl Context<'_> {
                 }
                 let root_path = format!("{program_path}.{field_name}");
                 let source = self.source_location(&package, data.span);
-                let override_init = overrides
-                    .get(&(instance.name, field))
+                let configured = overrides.get(&(instance.name, field));
+                let override_init = configured
+                    .and_then(|values| values.get(&[][..]))
                     .copied()
                     .or(data.init);
                 if let Some(_address) = &data.at {
@@ -1216,6 +1226,7 @@ impl Context<'_> {
                     .types
                     .storage_plan(data.ty, data.retain)
                     .map_err(|error| ModuleError::from(error.with_span(data.span)))?;
+                let contains_fb = plan.contains_fb();
                 for leaf in &plan.leaves {
                     let leaf_segments = self.segment_text(&leaf.segments)?;
                     let leaf_path = join_root_path(&root_path, &leaf_segments);
@@ -1256,13 +1267,21 @@ impl Context<'_> {
                     let top_level = leaf.segments.is_empty();
                     let key = field_root_key(&package, &leaf_path, &instance_path)
                         .map_err(|error| map_error(error, Some(data.span)))?;
-                    let (initializer, init_digest) = self.leaf_initializer(
-                        leaf.ty,
-                        override_init,
-                        data.span,
-                        top_level,
-                        &leaf_path,
-                    )?;
+                    let (initializer, init_digest) = if contains_fb {
+                        self.initializer(
+                            leaf.ty,
+                            leaf.fb_initializer(self.hir, data.init, configured),
+                            data.span,
+                        )?
+                    } else {
+                        self.leaf_initializer(
+                            leaf.ty,
+                            override_init,
+                            data.span,
+                            top_level,
+                            &leaf_path,
+                        )?
+                    };
                     catalog.roots.push(RootDecl {
                         identity: Identity::new(
                             IdentityKind::DataRoot,
@@ -2181,18 +2200,6 @@ fn prefixed_segments(field: FieldId, segments: &[RootSegment]) -> Vec<RootSegmen
     full.push(RootSegment::Field(field));
     full.extend_from_slice(segments);
     full
-}
-
-fn config_overrides(plan: &Plan) -> BTreeMap<(Symbol, FieldId), ExprId> {
-    let mut overrides = BTreeMap::new();
-    for init in &plan.config_inits {
-        if init.fields.len() == 1
-            && let Some(value) = init.init
-        {
-            overrides.insert((init.instance, init.fields[0]), value);
-        }
-    }
-    overrides
 }
 
 fn instance_path(configuration: &str, resource: &str, instance: &str) -> String {

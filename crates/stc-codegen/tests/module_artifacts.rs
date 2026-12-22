@@ -156,6 +156,63 @@ fn find_global(hir: &stc_hir::HirCrate, name: &str) -> DefId {
 }
 
 #[test]
+fn fb_initializer_metadata_tracks_only_effective_values() {
+    let source = r#"
+FUNCTION_BLOCK Assigned
+VAR_OUTPUT Y : DINT := 17; Z : DINT := 14; END_VAR
+    Z := Z + 1;
+END_FUNCTION_BLOCK
+VAR_GLOBAL G : Assigned; END_VAR
+PROGRAM Main
+VAR
+    Inst : Assigned := (Y := 1, Z := 14);
+    Other : Assigned := (Y := 0);
+END_VAR
+    Inst();
+END_PROGRAM
+CONFIGURATION C
+RESOURCE R ON CPU
+    PROGRAM unit : Main;
+END_RESOURCE
+VAR_CONFIG
+    unit.Inst.Y : DINT := 0;
+END_VAR
+END_CONFIGURATION
+"#;
+    let digests = |source: &str| {
+        let module = project_source(source, "defaults");
+        [
+            "G.Y",
+            "G.Z",
+            "MAIN.INST.Y",
+            "MAIN.INST.Z",
+            "MAIN.OTHER.Y",
+            "MAIN.OTHER.Z",
+        ]
+        .map(|path| {
+            let key = format!("_ROOT::{path}");
+            let leaf = module
+                .manifest
+                .roots
+                .iter()
+                .find(|r| r.key.split('#').next() == Some(&key))
+                .unwrap();
+            assert_eq!(leaf.initializer, InitializerKind::Constant, "{key}");
+            leaf.initializer_digest.unwrap()
+        })
+    };
+    let before = digests(source);
+    assert_eq!(before[2], before[4]); // Explicit zero via either override.
+    assert_ne!(before[0], before[2]);
+    assert_eq!(before[1], before[5]);
+    let after = digests(&source.replace("Z : DINT := 14", "Z : DINT := 32"));
+    assert_ne!(before[1], after[1]);
+    assert_eq!(after[1], after[5]);
+    assert_eq!(before[3], after[3]); // The instance supplied Z explicitly.
+    assert_eq!(before[0], after[0]);
+}
+
+#[test]
 fn projects_the_m4_root_catalog_and_canonical_slots() {
     let artifacts = project_source(SOURCE, "catalog");
     let hir = common::clean_hir(SOURCE);
