@@ -4,7 +4,7 @@ Let an engineer prove properties of selected ST functions, function blocks (FBs)
 and single-task programs while the rest of the application continues to build
 normally. Each phase ends with a runnable industrial example and a checked proof.
 
-## Status — Phases 1a and 1b accepted, Phase 2 implemented, awaiting acceptance
+## Status — Phases 1a, 1b and 2 accepted, Phase 3 proposed
 
 This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
 with the branch and delivery exceptions below. The owner answered Q1–Q8 on
@@ -12,6 +12,7 @@ with the branch and delivery exceptions below. The owner answered Q1–Q8 on
 The owner accepted Phase 1a on 2026-12-20 and directed separate follow-up
 on the Intel macOS download failure. The owner approved Phase 1b Q1–Q4 and
 accepted Phase 1b on 2026-12-20 with the existing initializer restriction.
+The owner accepted Phase 2 including the initializer integration on 2026-12-22.
 Acceptance does not authorize a PR, merge or change to the release target.
 
 ## Phase 0 — close owner questions and lock scope
@@ -233,8 +234,8 @@ unrelated failure. Record the failure even if a rerun passes.
 | 0 | Accepted | 2026-12-16 | `fdb429e` | [49957575672](https://github.com/r2k-in-the-vortex/stc/actions/runs/49957575672) | Owner approval 2026-12-16, D-293–296 |
 | 1a | Accepted by owner, CI exception below | 2026-12-20 | `39595cc` | [50694527256](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256) | [Walkthrough](examples/verification/scaling/README.md) and owner acceptance |
 | 1b | Accepted by owner with D-067 unchanged | 2026-12-20 | `1777ca8` | [50712668155](https://github.com/r2k-in-the-vortex/stc/actions/runs/50712668155) | [Sensor walkthrough](examples/verification/sensor/README.md), D-297 amendment |
-| 2 | Implemented, owner waived macOS smoke gate | — | `31553ed` | [50857208474](https://github.com/r2k-in-the-vortex/stc/actions/runs/50857208474) | [Motion walkthrough](examples/verification/motion/README.md), D-298 |
-| 3 | Scan extension | — | — | — | — |
+| 2 | Accepted by owner | 2026-12-22 | `2efe5f5` | [50989013291](https://github.com/r2k-in-the-vortex/stc/actions/runs/50989013291) | [Motion walkthrough](examples/verification/motion/README.md), D-298 and initializer integration |
+| 3 | Proposed split, awaiting owner approval | — | — | — | Q1–Q5 below |
 | 4 | Collections extension | — | — | — | — |
 | 5 | Numerical extension | — | — | — | — |
 | 6 | Control extension | — | — | — | — |
@@ -505,32 +506,101 @@ and split between application specifications and optional compiler agreement.
   inheritance of a negative member and an explicit false override.
 - On 2026-12-21 the owner waived the macOS ARM64 VS Code smoke job for
   Phase 2 completion. GitHub could not allocate a runner. The other 44
-  jobs passed, including Lean and coverage. No rerun is required.
+  [jobs at `31553ed`](https://github.com/r2k-in-the-vortex/stc/actions/runs/50857208474) passed, including Lean and coverage. No rerun is required.
 - Initializer integration accepted 2026-12-21. Eligibility `65a66d7` and
   dispenser proofs `2efe5f5` passed [all 45 CI jobs](https://github.com/r2k-in-the-vortex/stc/actions/runs/50989013291),
   including Lean, coverage and macOS smoke. The [integration record](FB-Initializers-Plan.md)
   lists the local checks.
-- Phase 2 owner acceptance is pending. Phase 3 remains out of scope.
+- The owner accepted Phase 2 on 2026-12-22. Phase 3 requires separate approval.
 
 ### 3. Composition and single-task scans
 
 **Goal.** Verify collaborating FBs and a deterministic single-task PROGRAM
 while keeping device drivers outside the model.
 
-**Work.** Allocate separate state for each nested instance. Sequence input
-writes, calls and output copies, preserving omitted inputs and accounting for
-skipped and repeated invocations. Compose transitions into a scan over an
-explicit input image, persistent state and output image. Add versioned models
-for R_TRIG, F_TRIG, SR, RS, counters and timers. Pass timestamps explicitly
-and state resolution, rollover and scan-gap assumptions in theorems.
+**Proposed sequence, pending owner approval.** Keep the Phase 3 exit above.
+Each increment has its own walkthrough, CI and acceptance. Start only 3a
+after approval. Revisit the detailed scan and clock contracts before 3b and
+3c respectively. Keep the existing CLI, pinned core Lean, transitive
+eligibility, default specification and optional compiler checks throughout.
 
-**Communication watchdog.** Reproduce the coverage report above. Keep the
-driver outside the verified subset. Prove that stale sequence numbers cannot
-postpone timeout and that recovery requires
-the configured number of fresh updates. Mutate freshness detection to accept
-duplicates. Show the difference between a bound in calls and elapsed time.
-A scan bound needs a call schedule. A time bound also needs clock and scan-gap
-assumptions.
+#### Phase 3 owner questions and recommendations
+
+1. **Delivery boundary.** Split into 3a ordinary FB composition, 3b single-task
+   PROGRAM scans and untimed standard blocks, then 3c timers and elapsed time.
+   This lets a user prove a multi-instance controller without modeling a PLC
+   scheduler or a clock.
+2. **Which calls qualify in 3a?** Allow acyclic, statically named child
+   instances in persistent VAR sections using the Phase 2 data subset.
+   Support named and positional inputs where legal, omitted inputs, reading
+   child outputs, and output copies to distinct simple writable scalar targets
+   including legal BOOL negation. Allow conditional and repeated calls.
+   Exclude dynamic dispatch, aliasing, VAR_IN_OUT, direct child field writes,
+   temporary instances, recursion, globals, hardware access and standard FBs
+   in 3a. Reject unsupported dependencies with the full path.
+3. **Where does input memory live?** Keep the existing fully supplied root
+   `step` API. Store each child's input values alongside its own persistent
+   state in the parent. Seed omitted inputs from compiled startup, including
+   declared defaults. Preserve them across calls. A skipped call changes
+   nothing in that instance. A second call sees the first call's changes.
+   Match [LLVM call order](crates/stc-codegen/src/oop.rs#L126) using one
+   resolved call description for both backends. Evaluate and store each
+   supplied input in HIR order, invoke once, then copy and negate outputs
+   in order. Stop at the first trap without promising rollback.
+4. **Watchdog requirement.** Use two independent channels. Each starts in
+   alarm with no previous sequence. A received first sample or a strictly
+   increasing DINT sequence is fresh. Missing, duplicate and older samples
+   leave the last accepted sequence unchanged. Assume one sender session
+   without wrap or restart. Two consecutive fresh calls clear the alarm.
+   Any stale call breaks recovery. From healthy operation the third
+   consecutive stale call raises the alarm, and fresh data on that third
+   call prevents timeout. Count invocations of that channel only.
+5. **Evidence.** Prove the independent application contract for arbitrary
+   finite histories, including channel isolation. Require optional scalar
+   HIR agreement for the composed showcase, including child startup and
+   input memory. Compare compiled traces separately. Agreement alone
+   does not establish LLVM correctness. Keep these checks in CI and require
+   owner review of the engineering contract.
+
+#### 3a. Compose ordinary instances
+
+**Work.** Extend instance layout, dependency discovery, call lowering and
+the optional reference representation. Build a two-channel monitor from
+two instances of one watchdog type. Keep the driver separate, as in the
+coverage report above. Include a caller that depends on the excluded driver.
+
+**Exit and evidence.** Check Q4 and Q5. Exercise the same instance twice,
+skip one channel, test defaults before first use and after input omission,
+and compare output copies, negation, argument order and trap priority with
+compiled ST. Test a deeper nested call and transitive exclusion. Mutate
+freshness to accept duplicates. After sequences 1 and 2 clear the alarm,
+three more copies of 2 must raise it. Show the mutant stays healthy in
+both generated Lean and compiled ST.
+
+#### 3b. Lift calls to scans
+
+**Work.** Model one deterministic PROGRAM invocation with an explicit
+input image, persistent state and output image. Add versioned R_TRIG,
+F_TRIG, SR, RS, CTU, CTD and CTUD models. Keep I/O drivers and concurrent
+tasks outside the boundary.
+
+**Exit and evidence.** Compare compiled scans and standard block boundary
+traces. Prove the watchdog bound in scans when called once per scan.
+Show a skipped call invalidates that inference and repeated calls can
+advance the counter twice. Reproduce the mixed-project coverage report.
+
+#### 3c. Establish elapsed-time bounds
+
+**Work.** Model TON, TOF and TP against the [compiled standard blocks](crates/stc-codegen/src/stdlib.rs).
+Supply a timestamp per timer invocation. One timestamp per scan would
+require an additional runtime guarantee. Specify resolution, rollover,
+monotonicity and maximum sampling gap before proving a timed watchdog.
+
+**Exit and evidence.** Compare controlled clock traces at, before and
+after expiry. Prove timeout and recovery under explicit sampling assumptions.
+Show why unbounded gaps preclude a wall-clock deadline even if the call
+bound holds. Keep proofs of the sampled logic separate from claims about
+the driver or scheduler.
 
 ### 4. Collections and verified refactoring
 
