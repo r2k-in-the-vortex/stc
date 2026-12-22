@@ -88,12 +88,38 @@ def compare(directory, sources):
     return checks
 
 
+def dispenser(directory, sources):
+    # Read the instance before any call, then pause mid-batch and over-request.
+    checks = ["open Generated.P_DISPENSER in", "example : (do", "  let mut st := init"]
+    roots, statements = [], []
+    samples = [(None, 6), (True, 4), (False, 4), (True, 2), (True, 0), (True, 0)]
+    for index, (request, remaining) in enumerate(samples):
+        if request is not None:
+            statements.append(f"fb(Dispense := {request});")
+            checks.append(f"  st ← step st ⟨{str(request).lower()}⟩")
+        roots.append(f"Y{index} : DINT;")
+        statements.append(f"Y{index} := fb.Remaining;")
+        checks.append(f"  if (outputs st).Remaining != {remaining} then throw .range")
+    body = "\n".join(["VAR_GLOBAL", *roots, "END_VAR", "PROGRAM Main VAR fb : Dispenser; END_VAR",
+                      *statements, "END_PROGRAM"])
+    observed = compile_and_run(directory, body, sources=sources)
+    for index, (_, remaining) in enumerate(samples):
+        if int(observed[f"_ROOT::Y{index}"]) != remaining:
+            raise RuntimeError(f"dispenser mismatch at Y{index}, expected {remaining}")
+    checks.append("  return st) = Except.ok ⟨0, 2⟩ := by rfl")
+    return checks
+
+
 def recorder(directory, sources):
     # A record input, retained record output, a reinitialized temporary and
     # inclusive CASE endpoints. The subrange crosses the USINT sign bit.
     statements, checks, roots = [], ["open Generated.P_RECORDER in", "example : (do",
                                       "  let mut st := init"], []
-    expected = []
+    # Explicit FALSE overrides TRUE while the omitted signed member inherits -7.
+    roots.extend(["Y0 : DINT;", "Y1 : BOOL;"])
+    statements.extend(["Y0 := fb.Saved.Code;", "Y1 := fb.Saved.Active;"])
+    checks.append("  if st.Saved.Code != -7 || st.Saved.Active then throw .range")
+    expected = [-7, False]
     for code, raw, saved, active, count in [
         (1, 0, 2, True, 8), (3, 127, 6, True, 16), (5, 128, 10, True, 24),
         (6, 200, 10, True, 32), (8, 129, 10, False, 40), (0, 1, 10, False, 41),
@@ -130,6 +156,8 @@ def proofs():
         ("Cylinder", "initial implements all_histories reachable_valid interlocked completion "
                      "latched progress bounded_return exact_deadline"),
         ("Drive", "implements interlocked reversal reversal_off"),
+        ("Dispenser", "initial implements all_histories"),
+        ("MotionCheck.Meter", "startup agreement histories"),
         ("MotionCheck.Axis", "startup agreement histories"),
         ("MotionCheck.Motor", "startup agreement histories"),
     ]:
@@ -145,17 +173,19 @@ def main():
         directory = Path(tmp)
         text = (PROJECT / "main.st").read_text(encoding="utf-8")
         mutants = directory / "mutations.st"
-        changed = text.split("END_TYPE", 1)[1].replace("BLOCK Cylinder", "BLOCK LateCylinder")
+        controllers = text.split("END_TYPE", 1)[1].split("FUNCTION_BLOCK Dispenser", 1)[0]
+        changed = controllers.replace("BLOCK Cylinder", "BLOCK LateCylinder")
         changed = changed.replace("BLOCK ReversingDrive", "BLOCK BadDrive")
         changed = changed.replace(">= 99 THEN\n                    Mode := RetractAlarm",
                                   ">= 100 THEN\n                    Mode := RetractAlarm")
         mutants.write_text(changed.replace(" OR (Forward AND Reverse)", ""), encoding="utf-8")
         sources = [PROJECT / "main.st", PROJECT / "probes.st", mutants]
         checks = compare(directory, sources) + recorder(directory, sources)
+        checks += dispenser(directory, sources)
         run(STC, "emit-lean", "--with-hir", *sources)
         run("lake", "--wfail", "build", "Generated")
         imports = [f"import Generated.P_{name}" for name in
-                   ["CYLINDER", "LATECYLINDER", "REVERSINGDRIVE", "BADDRIVE", "RECORDER"]]
+                   ["CYLINDER", "LATECYLINDER", "REVERSINGDRIVE", "BADDRIVE", "RECORDER", "DISPENSER"]]
         subprocess.run(["lake", "env", "lean", "--stdin"], cwd=PROJECT, check=True,
                        input="\n".join(imports + checks) + "\n", text=True, encoding="utf-8")
 

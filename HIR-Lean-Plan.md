@@ -493,10 +493,16 @@ and split between application specifications and optional compiler agreement.
   compares repeated compiled calls, both mutations and representation probes.
 - LLVM subrange checks now respect signedness. A USINT range ending at 200
   accepts 127, 128 and 200 and traps on 201.
-- A compiled startup probe read zero for persistent FB fields initialized
-  to 17 and 14. The emitter excludes incompatible defaults under Q2.
-  Deployment initialization remains separate. Explicit nonzero temporary
-  initializers are supported and tested on successive calls.
+- The original startup probe read zero instead of 17 and 14. The
+  [initializer fix](FB-Initializers-Plan.md) at `4745201` merged here as
+  `fad2c65`. Admit explicit scalar defaults and persistent record members
+  per leaf, with explicit overrides taking precedence even when zero.
+  Keep unsupported expressions, mismatched type defaults, incompatible
+  temporaries and dependents of ineligible helpers excluded.
+- The dispenser starts with six units and uses two per request. Prove its
+  remaining stock for every input history, check optional HIR agreement,
+  and compare compiled output before and after calls. The recorder checks
+  inheritance of a negative member and an explicit false override.
 - On 2026-12-21 the owner waived the macOS ARM64 VS Code smoke job for
   Phase 2 completion. GitHub could not allocate a runner. The other 44
   jobs passed, including Lean and coverage. No rerun is required.

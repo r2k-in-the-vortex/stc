@@ -53,6 +53,33 @@ theorem histories (xs : List Inputs) :
     (by intros; trivial) trivial xs
 end Motor
 
+namespace Meter
+open Generated.P_DISPENSER Dispenser
+abbrev Instance := Generated.P_DISPENSER.State
+def unit : Stc.Hir.HirUnit := ⟨[], helpers, hir, hir.span⟩
+def store (st : Instance) := (encode st ⟨false⟩).drop 1
+def refStep (slots : Slots) (i : Inputs) := call unit ((encode init i).take 1) slots
+
+theorem startup : Generated.P_DISPENSER.initial = encode (stock 3) ⟨false⟩ := by rfl
+
+theorem agreement (n : Nat) (h : n ≤ 3) (i : Inputs) :
+    refStep (store (stock n)) i = some ((Generated.P_DISPENSER.step (stock n) i).map store) := by
+  obtain ⟨b⟩ := i
+  have casesN : n = 0 ∨ n = 1 ∨ n = 2 ∨ n = 3 := by omega
+  rcases casesN with rfl | rfl | rfl | rfl <;> cases b <;> rfl
+
+theorem histories (xs : List Inputs) :
+    referenceTrace refStep (Generated.P_DISPENSER.initial.drop 1) xs =
+      some ((trace Generated.P_DISPENSER.step init xs).map store) := by
+  apply trace_agreement (refStep := refStep) (step := Generated.P_DISPENSER.step)
+    (s := init) store (P := fun s => ∃ n ≤ 3, s = stock n) _ _ ⟨3, by decide, rfl⟩ xs
+  · rintro _ i ⟨n,h,rfl⟩
+    exact agreement n h i
+  · rintro _ i next ⟨n,h,rfl⟩ he
+    rw [implements n h i] at he
+    exact ⟨_, Nat.le_trans (Nat.sub_le _ _) h, (Except.ok.inj he).symm⟩
+end Meter
+
 private def advance (unit : Stc.Hir.HirUnit) : Nat → State → State
   | 0, c => c
   | n+1, c => match step unit c with

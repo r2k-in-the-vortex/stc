@@ -79,3 +79,18 @@ END_VAR
         ReverseCmd := Reverse;
     END_IF;
 END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK Dispenser
+VAR_INPUT
+    Dispense : BOOL;
+END_VAR
+VAR_OUTPUT
+    Remaining : DINT := 6;
+END_VAR
+VAR
+    Dose : DINT := 2;
+END_VAR
+    IF Dispense AND Remaining >= Dose THEN
+        Remaining := Remaining - Dose;
+    END_IF;
+END_FUNCTION_BLOCK

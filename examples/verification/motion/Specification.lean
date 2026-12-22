@@ -1,5 +1,6 @@
 /- Default application proofs. Optional compiler agreement is in Agreement.lean. -/
 import Contract
+import Generated.P_DISPENSER
 
 namespace Cylinder
 
@@ -139,3 +140,33 @@ theorem reversal_off (s : State) (i : Inputs)
     grind
 
 end Drive
+
+namespace Dispenser
+open Generated.P_DISPENSER Stc.Application
+
+-- Count whole doses mathematically. Natural subtraction saturates at zero.
+def stock (n : Nat) : State := ⟨Int.ofNat (2 * n), 2⟩
+
+theorem initial : init = stock 3 := by rfl
+
+theorem implements (n : Nat) (h : n ≤ 3) (i : Inputs) :
+    step (stock n) i = .ok (stock (n - i.Dispense.toNat)) := by
+  obtain ⟨b⟩ := i
+  have casesN : n = 0 ∨ n = 1 ∨ n = 2 ∨ n = 3 := by omega
+  rcases casesN with rfl | rfl | rfl | rfl <;> cases b <;> rfl
+
+theorem all_histories (xs : List Inputs) :
+    trace step init xs = .ok (stock (3 - xs.countP Inputs.Dispense)) := by
+  rw [initial]
+  suffices ∀ n : Nat, n ≤ 3 →
+      trace step (stock n) xs = .ok (stock (n - xs.countP Inputs.Dispense)) from this 3 (by decide)
+  induction xs with
+  | nil => intro n _; rfl
+  | cons i xs ih =>
+    intro n hn
+    rw [trace, implements n hn i]
+    change trace step (stock _) xs = _
+    rw [ih _ (by omega), List.countP_cons]
+    cases i.Dispense <;> simp [Nat.sub_sub, Nat.add_comm]
+
+end Dispenser

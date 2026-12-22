@@ -1,8 +1,8 @@
 TYPE
     Band : USINT (0..200);
     Sample : STRUCT
-        Code : DINT;
-        Active : BOOL;
+        Code : DINT := -7;
+        Active : BOOL := TRUE;
     END_STRUCT;
 END_TYPE
 
@@ -17,7 +17,7 @@ VAR_INPUT
     Raw : USINT;
 END_VAR
 VAR_OUTPUT
-    Saved : Sample;
+    Saved : Sample := (Active := FALSE);
     Level : Band;
     Count : DINT;
 END_VAR

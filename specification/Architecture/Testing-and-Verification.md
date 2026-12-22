@@ -658,7 +658,9 @@ over repeated calls. Optional agreement relates the generated step to a
 scalar HIR program on valid states. The interpreter sees an explicit list
 of slots for a single instance. [Trace induction](../../lean/Stc/Trace.lean)
 lifts this relation through successive calls. CI also exercises compiled
-instances, including a delayed alarm and a missing interlock.
+instances, including a delayed alarm and a missing interlock. It checks the
+dispenser before its first call and through depletion, and verifies that a
+partial record initializer overrides only the named member.
 
 ### 5.2 Lean project
 
