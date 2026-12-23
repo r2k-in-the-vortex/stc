@@ -3,7 +3,7 @@
 ## Status and delivery
 
 Owner approved Q1–Q9 as recommended on 2026-12-22 and authorized Phase 1.
-See D-300 and D-301. Phase 0 awaits CI. Later implementation phases remain
+See D-300 and D-301. Phase 1 in progress. Later implementation phases remain
 separate. The Lean branch stays on hold.
 
 - Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
@@ -61,7 +61,12 @@ then ran one cycle with a snapshot. These observations predate the fix.
 
 The eight targets were global, PROGRAM local, record member, array element,
 reference and pointer dereferences, and mapped %Q and %M variables. The
-programs are temporary diagnostics under `target/value-transfer-baseline`.
+original snapshots are local diagnostics under `target/value-transfer-baseline`.
+The [assignment control](crates/stc-driver/tests/fixtures/value_transfer/assignment.st)
+retains all eight destinations and a function result. To reproduce FB
+copy-back with the same seeds, add the Source block above and replace each
+`dst := N;` in Main with `fb(Y => dst);` using a local `fb : Source;`.
+For FUNCTION copy-back, use an INT output set to −2 and bind the same targets.
 The ST example above uses a PROGRAM local to isolate this issue from the
 separate FB startup bug.
 
@@ -72,11 +77,101 @@ and returned −25536 instead of trapping. Reproduce these as permanent
 tests on this branch. Do not infer a universal conversion rule from a
 passing comparison between two compiler paths.
 
+### Additional baseline witnesses
+
+Each block below is a standalone source. Build one cycle with a snapshot
+and inspect the named globals. These are reproduction cases for the later
+repairs. Their expected values come from the approved contract.
+
+Method output. Expect TestWide = −2.
+
+```st
+CLASS Sender
+METHOD PUBLIC Emit : BOOL
+VAR_OUTPUT Y : INT; END_VAR
+    Y := -2;
+    Emit := TRUE;
+END_METHOD
+END_CLASS
+VAR_GLOBAL TestWide : DINT := 65536; END_VAR
+PROGRAM Main
+VAR obj : Sender; ok : BOOL; END_VAR
+    ok := obj.Emit(Y => TestWide);
+END_PROGRAM
+```
+
+PROGRAM connections. Expect TestInput = TestOutput = −2.
+
+```st
+VAR_GLOBAL
+  Seed : INT := -2;
+  TestInput : DINT;
+  TestOutput : DINT := 65536;
+END_VAR
+PROGRAM Main
+VAR_INPUT V : DINT := 65536; END_VAR
+VAR_OUTPUT Y : INT; END_VAR
+  TestInput := V;
+  Y := -2;
+END_PROGRAM
+CONFIGURATION C
+RESOURCE R ON Cpu
+  PROGRAM inst : Main (V := Seed, Y => TestOutput);
+END_RESOURCE
+END_CONFIGURATION
+```
+
+Constrained output. Expect RANGE before writing 11.
+
+```st
+TYPE Small : DINT (0..10); END_TYPE
+VAR_GLOBAL TestSmall : Small; END_VAR
+FUNCTION Send : BOOL
+VAR_OUTPUT V : DINT; END_VAR
+  V := 11;
+  Send := TRUE;
+END_FUNCTION
+PROGRAM Main
+VAR ok : BOOL; END_VAR
+  ok := Send(V => TestSmall);
+END_PROGRAM
+```
+
+Mismatched writable alias. Expect a compile-time diagnostic.
+
+```st
+VAR_GLOBAL TestWide : DINT := 65536; END_VAR
+FUNCTION SetValue : BOOL
+VAR_IN_OUT V : INT; END_VAR
+  V := -2;
+  SetValue := TRUE;
+END_FUNCTION
+PROGRAM Main
+VAR ok : BOOL; END_VAR
+  ok := SetValue(V := TestWide);
+END_PROGRAM
+```
+
+Exact FB alias. Expect TestWide = −2.
+
+```st
+VAR_GLOBAL TestWide : DINT := 65536; END_VAR
+FUNCTION_BLOCK SetValue
+VAR_IN_OUT V : DINT; END_VAR
+  V := -2;
+
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR fb : SetValue; END_VAR
+  fb(V := TestWide);
+END_PROGRAM
+```
+
 ## Where to enforce the contract
 
 | Boundary | Current code and proposed obligation |
 | --- | --- |
-| Legality | [Assignment classification](crates/stc-sema/src/types.rs#L2372) and [coercion](crates/stc-sema/src/check.rs#L5266) resolve the permitted conversion once. Distinguish exact, implicit, explicit-only and forbidden. |
+| Legality | [Assignment classification](crates/stc-hir/src/transfer.rs) and [coercion](crates/stc-sema/src/check.rs#L5266) resolve the permitted conversion once. Distinguish exact, implicit, explicit-only and forbidden. |
 | Value expressions | [Assignment](crates/stc-sema/src/check.rs#L480) already coerces the RHS. Audit [initializers](crates/stc-sema/src/consteval.rs#L1468), results, defaults, FOR values and call inputs for equivalent checking. |
 | Outputs | [Argument checking](crates/stc-sema/src/check.rs#L3659) can accept a pair without recording a conversion. Carry a typed copy-back operation through HIR. [FBs](crates/stc-codegen/src/oop.rs#L126) write a returned value. [Functions and methods](crates/stc-codegen/src/call.rs#L449) can pass the destination address. Both need the same semantic check. |
 | PROGRAM connections | [Sema](crates/stc-sema/src/check.rs#L6287) and [both transfer directions](crates/stc-codegen/src/unit.rs#L2207) must use the actual source and destination, which swap roles for outputs. |
@@ -170,11 +265,34 @@ D-147 and D-211 and the [calling convention](specification/Architecture/Architec
 the reviewed transfer inventory, branch and baseline evidence, approval
 date, commit and green CI. Until then there is no implementation handoff.
 
+**CI interruption (2026-12-22).** GitHub cancelled the
+[macOS ARM64 release package](https://github.com/r2k-in-the-vortex/stc/actions/runs/51178489345/job/158066599374)
+before a hosted runner acquired the job. All other jobs passed on the
+first attempt (44 passed, zero steps on the cancelled job). Under workflow
+§7 the owner waived only that runner shortage for Phase 0 and directed
+Phase 1 to proceed. No waiver applies to Phase 1.
+
 ### Reviewed transfer inventory
 
-Names refer to the WL-7 baseline. Each row names its semantic entry,
+The following links locate the WL-7 baseline paths by source file. Follow
+the named routines after line numbers move.
+
+- Sema uses [assignment and calls](crates/stc-sema/src/check.rs),
+  [declarations](crates/stc-sema/src/types.rs) and
+  [initializers](crates/stc-sema/src/consteval.rs).
+- [HIR nodes](crates/stc-hir/src/hir.rs) describe value operands and places.
+  The [transfer policy](crates/stc-hir/src/transfer.rs) is shared with sema.
+- Codegen uses [statements](crates/stc-codegen/src/stmt.rs),
+  [expressions](crates/stc-codegen/src/expr.rs), [calls](crates/stc-codegen/src/call.rs),
+  [objects](crates/stc-codegen/src/oop.rs), [standard blocks](crates/stc-codegen/src/stdlib.rs),
+  [instances](crates/stc-codegen/src/unit.rs) and [I/O](crates/stc-codegen/src/config.rs).
+  [Places](crates/stc-codegen/src/place.rs) and [references](crates/stc-codegen/src/reference.rs)
+  reach the [IR builder](crates/stc-codegen/src/ir.rs).
+
+Each row names its semantic entry,
 HIR transfer or storage boundary, backend path and primary regression.
-Phase 1 will record the enforcement status for each route.
+Phase 1 enforces the ordinary assignment row. Subsequent rows name the phase
+responsible for their migration and dedicated enforcement.
 
 | Route | Sema and HIR | Lowering and destination | Witness or gate | Phase |
 | --- | --- | --- | --- | --- |
@@ -296,8 +414,8 @@ No Lean application tooling is required to build the WL-7 fix.
 
 | Phase | Status | Accepted | Commit | CI |
 | --- | --- | --- | --- | --- |
-| 0 | Q1–Q9 approved 2026-12-22, CI pending | — | — | — |
-| 1 | Transfer contract | — | — | — |
+| 0 | Accepted with owner waiver | 2026-12-22 | `938f0ec` | [51178489345](https://github.com/r2k-in-the-vortex/stc/actions/runs/51178489345) |
+| 1 | Transfer contract in progress | — | — | — |
 | 2 | Calls | — | — | — |
 | 3 | PROGRAM and implicit transfers | — | — | — |
 | 4 | Aliases and aggregates | — | — | — |

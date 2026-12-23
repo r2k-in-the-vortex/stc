@@ -151,6 +151,23 @@ in a file, not just the first.
 Defined in [AST](../AST/AST.md). Codegen consumes only HIR. A HIR body is a list of statements and
 expressions with resolved places, callees, and explicit casts.
 
+#### Ordinary value transfers (D-300)
+
+The [HIR conversion policy](../../crates/stc-hir/src/transfer.rs) classifies
+a source value for a destination type. Semantic analysis adapts eligible
+literals and inserts casts for implicit conversions. The resulting value
+must be assignable without a further conversion. Exact compatibility here
+can include a subrange used as its base. It does not authorize writable
+aliasing or remove the destination's storage checks.
+
+Structural validation remains available for diagnostic recovery. Both
+artifact projection and full builds enter the stricter
+`HirCrate::check_codegen_invariants` gate before emission, including in
+release mode. An unresolved ordinary assignment or inconsistent cast is
+an internal compiler error. This check concerns ordinary assignments.
+Call outputs, PROGRAM connections and writable alias compatibility have
+separate transfer semantics under D-300 and D-301.
+
 ## 4. Code generation
 
 > **M4.5 status (2026-10-25):** §4.1–§4.12 are implemented for the elementary scalar subset, and
