@@ -668,9 +668,9 @@ impl Analyzer<'_> {
         let value = self.check_expr(ctx, &rhs, None);
         let src_ty = self.hir.expr(value).ty;
         if dst_ty != self.hir.types.error() && src_ty != self.hir.types.error() {
-            let destination_ok = self.is_reference_like(dst_ty);
-            let source_ok = self.is_reference_like(src_ty)
-                || self.is_class_like(src_ty)
+            let destination_ok = self.hir.is_reference_like(dst_ty);
+            let source_ok = self.hir.is_reference_like(src_ty)
+                || self.hir.is_class_like(src_ty)
                 || matches!(self.hir.types.get(src_ty), Ty::Null);
             if !destination_ok || !source_ok {
                 self.error(
@@ -679,7 +679,7 @@ impl Analyzer<'_> {
                     span,
                 );
             } else if !self.attempt_related(dst_ty, src_ty) {
-                let code = if self.is_class_like(dst_ty) && self.is_class_like(src_ty) {
+                let code = if self.hir.is_class_like(dst_ty) && self.hir.is_class_like(src_ty) {
                     crate::codes::OOP_ASSIGN_TARGET
                 } else {
                     crate::codes::REF_ATTEMPT
@@ -1105,14 +1105,15 @@ impl Analyzer<'_> {
 
     fn is_reference_assignment_pair(&self, dst: TyId, src: TyId) -> bool {
         if matches!(self.hir.types.get(src), Ty::Null) {
-            return self.is_reference_like(dst);
+            return self.hir.is_reference_like(dst);
         }
-        self.is_reference_like(dst) && (self.is_reference_like(src) || self.is_class_like(src))
+        self.hir.is_reference_like(dst)
+            && (self.hir.is_reference_like(src) || self.hir.is_class_like(src))
     }
 
     fn attempt_related(&self, dst: TyId, src: TyId) -> bool {
         if matches!(self.hir.types.get(src), Ty::Null) {
-            return self.is_reference_like(dst);
+            return self.hir.is_reference_like(dst);
         }
         // `REF_TO` class/FB → interface uses the referenced object's
         // descriptor; an object that does not satisfy the interface fails the
@@ -1127,15 +1128,15 @@ impl Analyzer<'_> {
         }
         match (self.hir.types.get(dst), self.hir.types.get(src)) {
             (Ty::Ref(dst), Ty::Ref(src)) => {
-                self.is_reference_like(dst.target)
-                    && self.is_reference_like(src.target)
-                    && (self.is_subtype(dst.target, src.target)
-                        || self.is_subtype(src.target, dst.target))
+                self.hir.is_reference_like(dst.target)
+                    && self.hir.is_reference_like(src.target)
+                    && (self.hir.is_subtype(dst.target, src.target)
+                        || self.hir.is_subtype(src.target, dst.target))
             }
             _ => {
-                self.is_reference_like(dst)
-                    && self.is_class_like(src)
-                    && (self.is_subtype(dst, src) || self.is_subtype(src, dst))
+                self.hir.is_reference_like(dst)
+                    && self.hir.is_class_like(src)
+                    && (self.hir.is_subtype(dst, src) || self.hir.is_subtype(src, dst))
             }
         }
     }
@@ -3373,7 +3374,7 @@ impl Analyzer<'_> {
         };
         let operand = self.check_expr(ctx, &expr, Some(from));
         let operand_ty = self.hir.expr(operand).ty;
-        if !self.can_convert(to, operand_ty) {
+        if !self.hir.can_convert(to, operand_ty) {
             self.error(
                 crate::codes::CONV_NONE,
                 format!(
@@ -5291,7 +5292,7 @@ impl Analyzer<'_> {
         if self.adapt_literal(id, target) {
             return id;
         }
-        match self.assignability(target, ty) {
+        match self.hir.assignability(target, ty) {
             Conv::Exact => id,
             Conv::Implicit => self.hir.alloc_expr(
                 ExprKindHir::Cast {
@@ -5410,7 +5411,7 @@ impl Analyzer<'_> {
                 value: *value,
             },
             (ConstValue::Null, _)
-                if self.is_class_like(target)
+                if self.hir.is_class_like(target)
                     || matches!(self.hir.types.get(target), Ty::Ref(_)) =>
             {
                 ConstValue::Null
@@ -5501,7 +5502,7 @@ impl Analyzer<'_> {
                 Some(current) => {
                     let current_ty = self.hir.types.intern(Ty::Named(current));
                     let owner_ty = self.hir.types.intern(Ty::Named(owner));
-                    self.is_subtype(owner_ty, current_ty)
+                    self.hir.is_subtype(owner_ty, current_ty)
                 }
                 None => false,
             },

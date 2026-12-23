@@ -57,6 +57,10 @@ pub fn assert_clean(source: &str) -> Analysis {
         "unexpected errors for:\n{source}\n{errors:#?}"
     );
     analysis
+        .hir
+        .check_codegen_invariants()
+        .unwrap_or_else(|message| panic!("codegen invariant for {source}: {message}"));
+    analysis
 }
 
 pub fn codes(sink: &DiagnosticSink) -> Vec<&'static str> {

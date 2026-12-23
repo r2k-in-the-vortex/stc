@@ -1387,3 +1387,114 @@ END_PROGRAM
         codes::TYPE_ASSIGN,
     );
 }
+
+#[test]
+fn assignment_normalization_preserves_the_destination_contract() {
+    use stc_hir::{CastKind, ExprKindHir, StmtKindHir};
+    let hir = assert_clean(
+        r#"
+TYPE Band : DINT (0..10); END_TYPE
+PROGRAM P
+VAR
+    small : INT;
+    wide : DINT;
+    measured : REAL;
+    level : Band;
+    ready : BOOL;
+END_VAR
+    wide := small;
+    measured := wide;
+    level := wide;
+    wide := level;
+    small := BOOL_TO_INT(ready);
+    wide := 7;
+END_PROGRAM
+"#,
+    )
+    .hir;
+    let kinds: Vec<_> = hir
+        .stmts
+        .iter()
+        .map(|stmt| {
+            let StmtKindHir::Assign { place, value } = stmt.kind else {
+                panic!("assignment expected")
+            };
+            if let ExprKindHir::Cast { to, kind, .. } = hir.expr(value).kind {
+                assert_eq!(to, hir.expr(place).ty);
+                Some(kind)
+            } else {
+                None
+            }
+        })
+        .collect();
+    // A constrained value used as its base and a fitted literal need
+    // no cast. The opposite subrange direction must remain checked.
+    assert_eq!(
+        kinds,
+        [
+            Some(CastKind::Implicit),
+            Some(CastKind::Implicit),
+            Some(CastKind::Implicit),
+            None,
+            Some(CastKind::Explicit),
+            None
+        ]
+    );
+}
+
+#[test]
+fn assignment_recovery_stays_structural_only() {
+    let (analysis, _) = assert_error(
+        "PROGRAM P VAR n : DINT; flag : BOOL; END_VAR n := flag; END_PROGRAM",
+        codes::TYPE_ASSIGN,
+    );
+    assert!(analysis.hir.check_codegen_invariants().is_err());
+}
+
+#[test]
+fn codegen_rejects_forged_storage_types_and_cast_kinds() {
+    use stc_hir::{CastKind, ExprKindHir, StmtKindHir};
+    let source = "PROGRAM P VAR n : INT; flag : BOOL; END_VAR n := BOOL_TO_INT(flag); END_PROGRAM";
+    for fault in [
+        "destination",
+        "source",
+        "implicit",
+        "cycle",
+        "not-place",
+        "error-value",
+    ] {
+        let mut hir = assert_clean(source).hir;
+        let StmtKindHir::Assign { place, value } = hir.stmts[0].kind else {
+            panic!()
+        };
+        let ExprKindHir::Cast { operand, .. } = hir.expr(value).kind else {
+            panic!()
+        };
+        match fault {
+            "destination" => hir.exprs[place.index()].ty = hir.types.bool(),
+            "source" => hir.exprs[operand.index()].ty = hir.types.int(true, 16),
+            "implicit" => {
+                let ExprKindHir::Cast { kind, .. } = &mut hir.exprs[value.index()].kind else {
+                    panic!()
+                };
+                *kind = CastKind::Implicit;
+            }
+            "cycle" => {
+                let ExprKindHir::Cast { operand, .. } = &mut hir.exprs[value.index()].kind else {
+                    panic!()
+                };
+                *operand = value;
+            }
+            "not-place" => {
+                hir.stmts[0].kind = StmtKindHir::Assign {
+                    place: value,
+                    value,
+                }
+            }
+            "error-value" => hir.exprs[operand.index()].kind = ExprKindHir::Error,
+            _ => unreachable!(),
+        }
+        hir.check_invariants().unwrap();
+        assert!(hir.check_codegen_invariants().is_err(), "{fault}");
+    }
+}

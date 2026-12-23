@@ -913,7 +913,7 @@ impl Analyzer<'_> {
         };
         let (source_ty, value) = self.eval_const_expr(&value_expr, Some(from), ns)?;
         let _ = expected;
-        if !self.can_convert(to, source_ty) {
+        if !self.hir.can_convert(to, source_ty) {
             self.error(
                 crate::codes::CONV_NONE,
                 format!(
@@ -1476,7 +1476,7 @@ impl Analyzer<'_> {
             Initializer::Expr(expr) => {
                 if let Expr::RefValue(reference) = expr {
                     if reference.is_null() {
-                        let ty = if self.is_class_like(expected)
+                        let ty = if self.hir.is_class_like(expected)
                             || matches!(self.hir.types.get(expected), Ty::Ref(_))
                             || self.is_pointer_ty(expected)
                         {

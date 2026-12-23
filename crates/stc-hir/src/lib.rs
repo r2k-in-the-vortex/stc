@@ -11,6 +11,7 @@ mod dump;
 mod hir;
 mod id;
 mod interner;
+mod transfer;
 mod ty;
 
 pub use core_dump::{
@@ -28,6 +29,7 @@ pub use hir::{
 };
 pub use id::{BodyId, DefId, ExprId, FieldId, LocalId, PackageId, ParamId, StdFnId, StmtId, TyId};
 pub use interner::{Interner, Symbol};
+pub use transfer::Conversion;
 pub use ty::{
     ArrayBoundTy, ArrayTy, CharTy, DateTy, GenericKind, IntTy, PtrTy, RealTy, RefTy, StringKind,
     StringTy, TimeTy, Ty, TyArena,
