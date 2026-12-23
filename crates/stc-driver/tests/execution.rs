@@ -476,6 +476,43 @@ fn snapshot_root<'a>(json: &'a stc_got::Json, key: &str) -> &'a stc_got::Json {
 }
 
 #[test]
+fn assignment_widens_before_writing_each_destination() {
+    let directory = TestDir::new("assignment");
+    let source = include_str!("fixtures/value_transfer/assignment.st");
+    build_executable_source(&directory, source, "assignment");
+    let path = directory.path.join("snapshot.json");
+    let output = Command::new(exe_path(&directory.path, "assignment"))
+        .args(["--cycles", "1", "--snapshot"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let snapshot = read_snapshot(&path);
+    for suffix in [
+        "RESULT",
+        "GLOBAL",
+        "LOCAL",
+        "RECORD",
+        "ARRAY",
+        "REFERENCE",
+        "POINTER",
+        "IMAGE",
+        "MEMORY",
+    ] {
+        let root = snapshot_root(&snapshot, &format!("_ROOT::TEST{suffix}"));
+        assert_eq!(
+            snapshot_field(root, "value").as_str(),
+            Some("-2"),
+            "{suffix}"
+        );
+    }
+}
+
+#[test]
 fn snapshot_records_global_roots() {
     let directory = TestDir::new("snapshot-globals");
     build_executable_source(&directory, SNAPSHOT_GLOBALS, "snapshot-globals");

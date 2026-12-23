@@ -497,8 +497,8 @@ pub fn generate(hir: &HirCrate, options: &Options<'_>) -> Result<Output, Vec<Cod
             "statement coverage is only available in a test build",
         )]);
     }
-    hir.check_invariants()
-        .map_err(|message| vec![CodegenError::internal(message)])?;
+    // module::project validates the complete HIR before lowering. Certificates
+    // are self-contained and can be checked without traversing the HIR graph.
     crate::certificate::verify_certificates(&hir.certificates).map_err(|failures| {
         failures
             .into_iter()
@@ -531,10 +531,16 @@ fn project_errors(errors: Vec<ModuleError>) -> Vec<CodegenError> {
     // carried in `ModuleArtifacts::diagnostics` on success.
     errors
         .into_iter()
-        .map(|error| CodegenError::Unsupported {
-            code: error.code,
-            message: error.message,
-            span: error.span.unwrap_or_else(|| Span::empty(FileId::new(0), 0)),
+        .map(|error| {
+            if error.code == codes::CODEGEN_INTERNAL {
+                CodegenError::internal(error.message)
+            } else {
+                CodegenError::Unsupported {
+                    code: error.code,
+                    message: error.message,
+                    span: error.span.unwrap_or_else(|| Span::empty(FileId::new(0), 0)),
+                }
+            }
         })
         .collect()
 }
