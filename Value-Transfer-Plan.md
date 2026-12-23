@@ -3,7 +3,7 @@
 ## Status and delivery
 
 Owner approved Q1–Q9 as recommended on 2026-12-22 and authorized Phase 1.
-See D-300 and D-301. Phase 1 awaits CI review. Later implementation phases remain
+See D-300 and D-301. Phase 1 accepted. Phase 2 in progress. Later implementation phases remain
 separate. The Lean branch stays on hold.
 
 - Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
@@ -339,6 +339,7 @@ GitHub marked the run failed after cancelling the ARM64
 [macOS tests](https://github.com/r2k-in-the-vortex/stc/actions/runs/51214460814/job/158189027178)
 and [VS Code smoke test](https://github.com/r2k-in-the-vortex/stc/actions/runs/51214460814/job/158189308982).
 Neither job acquired a hosted runner. Both ran zero steps.
+The owner waived these two runner shortages for Phase 1 on 2026-12-22.
 
 ### 2. Repair call transfers
 
@@ -428,8 +429,8 @@ No Lean application tooling is required to build the WL-7 fix.
 | Phase | Status | Accepted | Commit | CI |
 | --- | --- | --- | --- | --- |
 | 0 | Accepted with owner waiver | 2026-12-22 | `938f0ec` | [51178489345](https://github.com/r2k-in-the-vortex/stc/actions/runs/51178489345) |
-| 1 | Pending CI review | — | `709bb10` | [51214460814](https://github.com/r2k-in-the-vortex/stc/actions/runs/51214460814) |
-| 2 | Calls | — | — | — |
+| 1 | Accepted with owner waiver | 2026-12-22 | `709bb10` | [51214460814](https://github.com/r2k-in-the-vortex/stc/actions/runs/51214460814) |
+| 2 | Calls in progress | — | — | — |
 | 3 | PROGRAM and implicit transfers | — | — | — |
 | 4 | Aliases and aggregates | — | — | — |
 | 5 | Enforcement and matrix | — | — | — |
