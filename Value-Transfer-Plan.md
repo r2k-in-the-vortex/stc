@@ -3,7 +3,7 @@
 ## Status and delivery
 
 Owner approved Q1–Q9 as recommended on 2026-12-22 and authorized Phase 1.
-See D-300 and D-301. Phase 1 in progress. Later implementation phases remain
+See D-300 and D-301. Phase 1 awaits CI review. Later implementation phases remain
 separate. The Lean branch stays on hold.
 
 - Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
@@ -327,6 +327,19 @@ tests pass. Inject missing, reversed and incompatible transfers into HIR
 and verify release codegen rejects them. Land regressions with the repairs
 they exercise so no known failure is marked as a passing conversion.
 
+**Phase 1 evidence.** Semantic analysis and HIR now share the conversion
+policy for ordinary assignment. Tests inject malformed transfers and verify
+that projection and LLVM emission reject them, including in a release build.
+The native `value_transfer/assignment.st` control checks that `INT#-2` reaches
+`DINT` destinations as `-2` across local, global, field, array, pointer,
+reference, mapped I/O and function result paths. Call outputs remain in Phase 2.
+
+At `709bb10`, 43 jobs passed including Lean proofs and Rust coverage.
+GitHub marked the run failed after cancelling the ARM64
+[macOS tests](https://github.com/r2k-in-the-vortex/stc/actions/runs/51214460814/job/158189027178)
+and [VS Code smoke test](https://github.com/r2k-in-the-vortex/stc/actions/runs/51214460814/job/158189308982).
+Neither job acquired a hosted runner. Both ran zero steps.
+
 ### 2. Repair call transfers
 
 **Goal and work.** Resolve input and output direction, overload viability,
@@ -415,7 +428,7 @@ No Lean application tooling is required to build the WL-7 fix.
 | Phase | Status | Accepted | Commit | CI |
 | --- | --- | --- | --- | --- |
 | 0 | Accepted with owner waiver | 2026-12-22 | `938f0ec` | [51178489345](https://github.com/r2k-in-the-vortex/stc/actions/runs/51178489345) |
-| 1 | Transfer contract in progress | — | — | — |
+| 1 | Pending CI review | — | `709bb10` | [51214460814](https://github.com/r2k-in-the-vortex/stc/actions/runs/51214460814) |
 | 2 | Calls | — | — | — |
 | 3 | PROGRAM and implicit transfers | — | — | — |
 | 4 | Aliases and aggregates | — | — | — |
