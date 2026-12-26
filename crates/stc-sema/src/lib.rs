@@ -350,6 +350,18 @@ impl<'a> Analyzer<'a> {
         self.resolve_initializers();
         self.check_bodies();
         self.check_configurations();
+        // Definite assignment depends on bodies declared after the caller
+        // and on all concrete implementations of dispatched methods.
+        if !self.diags.has_errors() {
+            for expr in &self.hir.exprs {
+                if let stc_hir::ExprKindHir::Call { callee, args } = &expr.kind
+                    && let Err((index, reason)) = self.hir.check_call_transfers(callee, args)
+                {
+                    let span = index.map_or(expr.span, |i| args[i].span);
+                    self.diags.error(codes::CALL_ARGUMENT, reason, span);
+                }
+            }
+        }
         self.hir.entry_configuration = self.entry_configuration;
     }
 

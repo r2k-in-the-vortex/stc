@@ -3576,7 +3576,7 @@ impl Analyzer<'_> {
 
     fn finish_call(
         &mut self,
-        _ctx: &mut BodyCtx,
+        ctx: &mut BodyCtx,
         callee: CalleeHir,
         formals: &[FormalInfo],
         bindings: &[Option<usize>],
@@ -3604,6 +3604,8 @@ impl Analyzer<'_> {
                         continue;
                     };
                     if formal.direction == ArgDirection::InOut {
+                        self.check_place_writable(value_id, prepared.span);
+                        self.check_forbidden_control(ctx, value_id, prepared.span);
                         if !self.is_place_expr(value_id) {
                             self.error(
                                 crate::codes::CALL_ARGUMENT,
@@ -3612,7 +3614,7 @@ impl Analyzer<'_> {
                             );
                         }
                         if let Some(value_ty) = prepared.value_ty
-                            && self.can_assign(formal.ty, value_ty) == Conv::No
+                            && !self.hir.alias_compatible(formal.ty, value_ty)
                         {
                             self.error(
                                 crate::codes::TYPE_MISMATCH,
@@ -3657,7 +3659,10 @@ impl Analyzer<'_> {
                         continue;
                     };
                     if let Some(target_ty) = prepared.target_ty
-                        && self.can_assign(target_ty, formal.ty) == Conv::No
+                        && matches!(
+                            self.can_assign(target_ty, formal.ty),
+                            Conv::Explicit | Conv::No
+                        )
                     {
                         self.error(
                             crate::codes::TYPE_MISMATCH,
@@ -3773,6 +3778,8 @@ impl Analyzer<'_> {
             };
         };
         let target_id = self.check_place(ctx, target, span);
+        self.check_place_writable(target_id, span);
+        self.check_forbidden_control(ctx, target_id, span);
         let target_ty = self.hir.expr(target_id).ty;
         PreparedArg {
             kind: PreparedKind::Output(name),
@@ -3980,8 +3987,12 @@ impl Analyzer<'_> {
                     used[formal_index] = true;
                     bindings[index] = Some(formal_index);
                     let target_ty = arg.target_ty?;
-                    if self.can_assign(target_ty, formals[formal_index].ty) == Conv::No {
-                        return None;
+                    let source_ty = formals[formal_index].ty;
+                    match self.can_assign(target_ty, source_ty) {
+                        Conv::Exact | Conv::Implicit => {
+                            score += usize::from(target_ty != source_ty)
+                        }
+                        Conv::Explicit | Conv::No => return None,
                     }
                     if arg.negated && formals[formal_index].ty != self.hir.types.bool() {
                         return None;
@@ -4000,10 +4011,10 @@ impl Analyzer<'_> {
 
     fn score_input(&self, formal: &FormalInfo, arg: &PreparedArg) -> Option<usize> {
         let ty = arg.value_ty?;
-        if formal.direction == ArgDirection::InOut
-            && !arg.value.is_some_and(|id| self.is_place_expr(id))
-        {
-            return None;
+        if formal.direction == ArgDirection::InOut {
+            return (arg.value.is_some_and(|id| self.is_place_expr(id))
+                && self.hir.alias_compatible(formal.ty, ty))
+            .then_some(usize::from(formal.ty != ty));
         }
         match self.can_assign(formal.ty, ty) {
             Conv::Exact => Some(0),

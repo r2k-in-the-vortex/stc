@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod call_transfer;
 mod core_dump;
 mod dump;
 mod hir;
@@ -14,6 +15,7 @@ mod interner;
 mod transfer;
 mod ty;
 
+pub use call_transfer::OutputTransfer;
 pub use core_dump::{
     CORE_DUMP_FORMAT, CORE_DUMP_FORMAT_VERSION, CORE_DUMP_PROFILE, CORE_DUMP_SEMANTICS_VERSION,
     CoreDumpSummary, dump_core_hir, verify_core_dump,

@@ -344,7 +344,7 @@ impl HirCrate {
         }
     }
 
-    fn implements_interface(&self, def: DefId, interface: DefId) -> bool {
+    pub(crate) fn implements_interface(&self, def: DefId, interface: DefId) -> bool {
         let mut visited = BTreeSet::new();
         let mut stack = vec![def];
         while let Some(next) = stack.pop() {
@@ -388,7 +388,7 @@ impl HirCrate {
     /// require fully resolved assignments and are mandatory in release.
     ///
     /// # Errors
-    /// Returns the first structural or assignment transfer violation.
+    /// Returns the first structural, assignment or call transfer violation.
     pub fn check_codegen_invariants(&self) -> Result<(), String> {
         self.check_invariants()?;
         for (_, ty) in self.types.iter() {
@@ -404,10 +404,16 @@ impl HirCrate {
                     .map_err(|reason| format!("assignment {index}: {reason}"))?;
             }
         }
+        for (index, expr) in self.exprs.iter().enumerate() {
+            if let ExprKindHir::Call { callee, args } = &expr.kind {
+                self.check_call_transfers(callee, args)
+                    .map_err(|(_, reason)| format!("call {index}: {reason}"))?;
+            }
+        }
         Ok(())
     }
 
-    fn check_assignment(&self, place: ExprId, mut value: ExprId) -> Result<(), &'static str> {
+    fn check_assignment(&self, place: ExprId, value: ExprId) -> Result<(), &'static str> {
         let destination = self.expr(place);
         let ExprKindHir::Place(target) = &destination.kind else {
             return Err("destination is not a place");
@@ -415,12 +421,20 @@ impl HirCrate {
         if self.place_type(target) != Some(destination.ty) {
             return Err("destination type disagrees with storage");
         }
+        self.check_value_transfer(destination.ty, value)
+    }
+
+    pub(crate) fn check_value_transfer(
+        &self,
+        dst: TyId,
+        mut value: ExprId,
+    ) -> Result<(), &'static str> {
         // The outer transfer has already been resolved. Any conversion
         // required by the matrix must now be explicit in the HIR.
-        if self.assignability(destination.ty, self.expr(value).ty) != Conversion::Exact {
+        if self.assignability(dst, self.expr(value).ty) != Conversion::Exact {
             return Err("missing or incompatible value conversion");
         }
-        if destination.ty == self.types.error() {
+        if dst == self.types.error() {
             return Err("unresolved destination");
         }
         for _ in 0..self.exprs.len() {
@@ -453,7 +467,7 @@ impl HirCrate {
         Err("cyclic cast")
     }
 
-    fn place_type(&self, place: &PlaceHir) -> Option<TyId> {
+    pub(crate) fn place_type(&self, place: &PlaceHir) -> Option<TyId> {
         Some(match place {
             PlaceHir::Local(id) => self.local(*id).ty,
             PlaceHir::Param(id) => self.param(*id).ty,
