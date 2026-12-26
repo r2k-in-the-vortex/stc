@@ -3,8 +3,8 @@
 ## Status and delivery
 
 Owner approved Q1–Q9 as recommended on 2026-12-22 and authorized Phase 1.
-See D-300 and D-301. Phase 1 accepted. Phase 2 in progress. Later implementation phases remain
-separate. The Lean branch stays on hold.
+See D-300 and D-301. Phases 1 and 2 accepted with owner waivers.
+Later implementation phases remain separate. The Lean branch stays on hold.
 
 - Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
   fetch, `origin/WL-7` was one commit behind (`3b565c7`). No base changes.
@@ -375,6 +375,14 @@ storage, definite assignment and overload selection. The
 [projection tests](crates/stc-codegen/tests/module_artifacts.rs) inject
 invalid bindings. Phase 4 still owns FB alias visibility and split storage.
 
+**Acceptance.** On 2026-12-26 all 44 jobs that started passed at
+`1f07e37`, including Lean proofs, Rust coverage, macOS tests and both
+macOS editor smoke jobs. GitHub marked the run failed because the
+[macOS ARM64 release package](https://github.com/r2k-in-the-vortex/stc/actions/runs/51990001862/job/160745879433)
+never acquired a hosted runner and ran zero steps. The owner waived this
+capacity cancellation for Phase 2. The package itself remains unverified
+on that platform for this run.
+
 ### 3. Repair PROGRAM connections and implicit value transfers
 
 **Goal and work.** Check configured inputs before invocation and outputs
@@ -451,7 +459,7 @@ No Lean application tooling is required to build the WL-7 fix.
 | --- | --- | --- | --- | --- |
 | 0 | Accepted with owner waiver | 2026-12-22 | `938f0ec` | [51178489345](https://github.com/r2k-in-the-vortex/stc/actions/runs/51178489345) |
 | 1 | Accepted with owner waiver | 2026-12-22 | `709bb10` | [51214460814](https://github.com/r2k-in-the-vortex/stc/actions/runs/51214460814) |
-| 2 | Calls in progress | — | — | — |
+| 2 | Accepted with owner waiver | 2026-12-26 | `1f07e37` | [51990001862](https://github.com/r2k-in-the-vortex/stc/actions/runs/51990001862) |
 | 3 | PROGRAM and implicit transfers | — | — | — |
 | 4 | Aliases and aggregates | — | — | — |
 | 5 | Enforcement and matrix | — | — | — |
