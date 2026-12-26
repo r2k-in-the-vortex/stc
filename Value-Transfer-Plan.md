@@ -354,6 +354,27 @@ changes. Preserve neighboring bytes and bits on success and failure. Capture
 generated IR for width changes, native results and a two-output trap witness.
 Check exact direct output and exported library ABI controls.
 
+**Implementation and regression evidence.** The new
+[call checks](crates/stc-hir/src/call_transfer.rs) validate resolved bindings
+after body checking and again before projection. Converted function and
+method outputs need a definite value across all reachable implementations.
+A direct binding retains the caller address. For converted scalar outputs
+the caller captures the address once and supplies formal-typed storage.
+[Copy-back](crates/stc-codegen/src/output.rs) uses the assignment conversion
+and destination checks. ABI and artifact formats are unchanged.
+
+The [native regressions](crates/stc-driver/tests/execution.rs) named
+`call_outputs_*` cover the original 131070 result, eight destinations,
+dispatched methods, FB retention, standard FBs, neighboring storage, callee
+failure and copy order. The ordered case binds C, B, A. C commits −2,
+B traps on 40000 into INT and A remains untouched. A second variant
+checks 11 into DINT (0..10). The debug and optimized scalar matrix
+includes all 18 same-family widening pairs and DINT to REAL.
+[Semantic tests](crates/stc-sema/tests/call_transfer.rs) cover ambiguous
+storage, definite assignment and overload selection. The
+[projection tests](crates/stc-codegen/tests/module_artifacts.rs) inject
+invalid bindings. Phase 4 still owns FB alias visibility and split storage.
+
 ### 3. Repair PROGRAM connections and implicit value transfers
 
 **Goal and work.** Check configured inputs before invocation and outputs

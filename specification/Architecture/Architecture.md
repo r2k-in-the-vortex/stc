@@ -164,9 +164,9 @@ Structural validation remains available for diagnostic recovery. Both
 artifact projection and full builds enter the stricter
 `HirCrate::check_codegen_invariants` gate before emission, including in
 release mode. An unresolved ordinary assignment or inconsistent cast is
-an internal compiler error. This check concerns ordinary assignments.
-Call outputs, PROGRAM connections and writable alias compatibility have
-separate transfer semantics under D-300 and D-301.
+an internal compiler error. The same gate checks resolved call bindings
+against their formal parameters or FB fields, including conversion direction,
+destination constraints and writable alias compatibility (D-300 and D-301).
 
 ## 4. Code generation
 
@@ -331,8 +331,29 @@ storage and must not retain the pointer beyond the call.
   `void @stc_m_Class_Method(ptr %handle, ptr %descriptor, ...)`.
 - Class/FB constructors are not separate user-visible functions; prepare/init allocates roots and
   applies declared initializers for new fields only.
-- Function calls with output parameters (`=>`) pass references to the destination; input
-  parameters are passed by value unless declared `VAR_IN_OUT`.
+- Inputs are passed by value unless declared `VAR_IN_OUT`. Output bindings
+  (`=>`) use the assignment policy from formal to actual. An explicit-only
+  conversion requires a separate explicit conversion in ST. Overload
+  selection prefers exact bindings over implicit conversions.
+- Functions and methods retain pointer parameters for outputs. Compatible
+  addressable destinations bind directly. When a scalar conversion or
+  additional range check is needed, the caller captures the destination
+  once and supplies a temporary of the formal type. Every possible callee
+  must define that output before use and on every successful return.
+  The compiler conservatively rejects unproven paths, including unknown
+  implementations and definitions that depend on a loop running.
+- Evaluate explicit input expressions in source order, then prepare
+  function and method destination addresses in formal order. FBs evaluate
+  the receiver once and read retained fields after the body. Copy results
+  back in source binding order, applying legal Boolean negation and checking
+  the destination before storage. A callee trap skips pending copies.
+  A conversion trap preserves the failing destination and stops later copies.
+  Earlier writes and direct aliases remain visible.
+- Reject statically evident overlap between converted outputs and other
+  writable bindings. The caller remains responsible for runtime aliasing.
+  Rebuild affected callers when upgrading the compiler, changing the set
+  of dispatch targets or changing definite assignment in a callee. The
+  existing ABI carries no output-assignment guarantee for old callers.
 - When a call omits an input parameter that declares a default, codegen materializes the
   parameter's default expression at the call site; sema rejects a call that omits an input with
   no default.
