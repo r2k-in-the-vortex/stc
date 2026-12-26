@@ -1576,7 +1576,7 @@ impl Lowerer<'_> {
 
     // ---- casts ------------------------------------------------------------
 
-    fn cast_value(
+    pub(crate) fn cast_value(
         &mut self,
         f: &mut Function,
         value: Value,

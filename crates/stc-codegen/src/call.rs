@@ -15,7 +15,7 @@ use crate::types::TypeCategory;
 use crate::unit::Lowerer;
 
 struct DeferredCopy {
-    target: ExprId,
+    address: Option<crate::output::OutputAddress>,
     temp: Value,
     ty: TyId,
 }
@@ -182,8 +182,7 @@ impl Lowerer<'_> {
             }
         }
 
-        let mut deferred: Vec<DeferredCopy> = Vec::new();
-        let mut negated_targets: Vec<ExprId> = Vec::new();
+        let mut deferred = BTreeMap::new();
         for param in params {
             let data = self.hir.param(*param).clone();
             let facts = self.types.facts(data.ty)?.clone();
@@ -322,27 +321,13 @@ impl Lowerer<'_> {
                                 ));
                             }
                         }
-                        if arg.negated {
-                            negated_targets.push(place_expr);
-                        }
                         continue;
                     }
-                    let (pointer, copy) = self.prepare_indirect_argument(
-                        f,
-                        info,
-                        place,
-                        data.ty,
-                        data.direction == ArgDirection::InOut,
-                        span,
-                    )?;
+                    let (pointer, copy) =
+                        self.prepare_indirect_argument(f, info, arg, place, data.ty, span)?;
                     call_args.push(pointer);
                     if let Some(copy) = copy {
-                        deferred.push(copy);
-                    }
-                    if arg.negated
-                        && let Some(target) = place
-                    {
-                        negated_targets.push(target);
+                        deferred.insert(*param, copy);
                     }
                 }
             }
@@ -396,21 +381,30 @@ impl Lowerer<'_> {
             }
         };
 
-        for copy in deferred {
+        // ABI order controls the call, source order controls observable copy-back.
+        for arg in args {
+            let Some(copy) = arg.formal.and_then(|id| deferred.remove(&id)) else {
+                continue;
+            };
             let facts = self.types.facts(copy.ty)?.clone();
-            let storage = facts.llvm_storage.clone();
-            let raw = f.load(storage, &copy.temp, None);
-            if let Some(kind) = facts.scalar() {
-                let value = storage_to_value(f, &raw, kind);
-                self.check_subrange(f, copy.ty, &value, span)?;
-                self.write_place(f, info, copy.target, value)?;
-            } else {
-                let path = self.place_path(copy.target, span)?;
+            let raw = f.load(facts.llvm_storage.clone(), &copy.temp, None);
+            if arg.direction == ArgDirection::InOut {
+                if let Some(addr) = copy.address {
+                    self.write_leaf(f, &addr.pointer, copy.ty, raw)?;
+                    continue;
+                }
+                let target = arg
+                    .value
+                    .ok_or_else(|| CodegenError::internal("missing alias target"))?;
+                let path = self.place_path(target, span)?;
                 self.write_aggregate_place(f, info, &path, raw)?;
+                continue;
             }
-        }
-        for target in negated_targets {
-            self.apply_output_negation(f, info, target, span)?;
+            let value = match facts.scalar() {
+                Some(kind) => storage_to_value(f, &raw, kind),
+                None => raw,
+            };
+            self.commit_output(f, info, arg, value, copy.address.as_ref())?;
         }
 
         if discard {
@@ -450,11 +444,12 @@ impl Lowerer<'_> {
         &mut self,
         f: &mut Function,
         info: &BodyInfo,
+        arg: &ArgHir,
         target: Option<ExprId>,
         ty: TyId,
-        initialize: bool,
         span: Span,
     ) -> Res<(Value, Option<DeferredCopy>)> {
+        let initialize = arg.direction == ArgDirection::InOut;
         let facts = self.types.facts(ty)?.clone();
         let storage = facts.llvm_storage.clone();
         let Some(target) = target else {
@@ -462,28 +457,60 @@ impl Lowerer<'_> {
             f.store(&Value::zero(storage), &temp, None);
             return Ok((temp, None));
         };
+        let transfer = self.hir.output_transfer(arg);
+        if let Some(kind) = facts.scalar() {
+            let addr = self.output_address(f, info, target)?;
+            let direct = initialize || transfer.is_some_and(|t| t.direct);
+            if direct && addr.addressable() {
+                let pointer = addr.pointer.pointer.clone();
+                // Negation is a post-call operation on the original address.
+                let copy = arg.negated.then(|| DeferredCopy {
+                    temp: pointer.clone(),
+                    address: Some(addr),
+                    ty,
+                });
+                return Ok((pointer, copy));
+            }
+            let temp = f.alloca(storage);
+            // Exact packed outputs may go unwritten. Only seed these with
+            // their own value, never reverse-convert a destination.
+            if initialize || self.hir.expr(target).ty == ty {
+                let value = self.read_output(f, &addr, span)?;
+                let raw = to_storage(f, &value, kind);
+                f.store(&raw, &temp, None);
+            }
+            return Ok((
+                temp.clone(),
+                Some(DeferredCopy {
+                    address: Some(addr),
+                    temp,
+                    ty,
+                }),
+            ));
+        }
+        if transfer.is_some_and(|t| !t.direct) {
+            let temp = f.alloca(storage);
+            return Ok((
+                temp.clone(),
+                Some(DeferredCopy {
+                    address: None,
+                    temp,
+                    ty,
+                }),
+            ));
+        }
         let Some(path) = self.collect_place(target) else {
             if let Some(pointer) = self.pointer_place_address(f, info, target)? {
                 return Ok((pointer, None));
             }
             return Err(CodegenError::unsupported(
                 codes::CODEGEN_UNSUPPORTED,
-                "an output or `VAR_IN_OUT` target must be a place".into(),
+                "an output or VAR_IN_OUT target must be a place".into(),
                 span,
             ));
         };
         if let Some(resolved) = self.resolve_place_pointer(f, info, &path)? {
-            if resolved.direct.is_none() {
-                return Ok((resolved.pointer, None));
-            }
-            let temp = f.alloca(storage.clone());
-            if initialize {
-                let value = self.read_place(f, info, target)?;
-                self.store_value_as_storage(f, &temp, ty, value)?;
-            } else {
-                f.store(&Value::zero(storage), &temp, None);
-            }
-            return Ok((temp.clone(), Some(DeferredCopy { target, temp, ty })));
+            return Ok((resolved.pointer, None));
         }
         if facts.is_object() {
             return Err(CodegenError::unsupported(
@@ -498,42 +525,14 @@ impl Lowerer<'_> {
             let value = self.read_aggregate_place(f, info, &path)?;
             f.store(&value, &temp, None);
         }
-        Ok((temp.clone(), Some(DeferredCopy { target, temp, ty })))
-    }
-
-    pub(crate) fn apply_output_negation(
-        &mut self,
-        f: &mut Function,
-        info: &BodyInfo,
-        target: ExprId,
-        span: Span,
-    ) -> Res<()> {
-        let value = self.read_place(f, info, target)?;
-        let ty = self.hir.expr(target).ty;
-        let facts = self.types.facts(ty)?.clone();
-        let Some(kind) = facts.scalar() else {
-            return Err(CodegenError::unsupported(
-                codes::CODEGEN_UNSUPPORTED,
-                "`NOT =>` requires a scalar output".into(),
-                span,
-            ));
-        };
-        let negated = if kind == crate::layout::ScalarKind::Bool {
-            f.binop("xor", &value, &Value::bool(true))
-        } else if matches!(
-            kind,
-            crate::layout::ScalarKind::Int { .. } | crate::layout::ScalarKind::Char { .. }
-        ) {
-            let bits = crate::expr::value_bits(kind);
-            f.binop("xor", &value, &Value::int(bits, -1))
-        } else {
-            return Err(CodegenError::unsupported(
-                codes::CODEGEN_UNSUPPORTED,
-                "`NOT =>` requires an integer or BOOL output".into(),
-                span,
-            ));
-        };
-        self.write_place(f, info, target, negated)
+        Ok((
+            temp.clone(),
+            Some(DeferredCopy {
+                address: None,
+                temp,
+                ty,
+            }),
+        ))
     }
 }
 

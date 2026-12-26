@@ -1322,3 +1322,34 @@ fn manifest_format_two_projects_type_metadata_and_aggregate_shapes() {
         stc_got::Manifest::decode_json(&artifacts.manifest_json).expect("JSON manifest round trip");
     assert_eq!(&parsed, manifest);
 }
+
+#[test]
+fn malformed_call_transfers_never_reach_projection() {
+    use stc_hir::{ArgDirection, ExprKindHir};
+    let source = "FUNCTION Send : BOOL VAR_INPUT A : INT; END_VAR VAR_OUTPUT V : INT; END_VAR
+    V := A; Send := TRUE; END_FUNCTION
+    PROGRAM Main VAR x : DINT; ok : BOOL; END_VAR ok := Send(A := 1, V => x); END_PROGRAM";
+    for fault in ["direction", "formal", "destination", "negation", "input"] {
+        let mut hir = common::clean_hir(source);
+        let args = hir
+            .exprs
+            .iter_mut()
+            .find_map(|e| match &mut e.kind {
+                ExprKindHir::Call { args, .. } => Some(args),
+                _ => None,
+            })
+            .unwrap();
+        match fault {
+            "direction" => args[1].direction = ArgDirection::Input,
+            "formal" => args[1].formal = args[0].formal,
+            "destination" => args[1].target = args[0].value,
+            "negation" => args[1].negated = true,
+            "input" => args[0].value = args[1].target,
+            _ => unreachable!(),
+        }
+        let mut module = module_options(source, "transfer");
+        module.release = true;
+        let errors = project(&hir, &["transfer.st".to_owned()], &module).expect_err(fault);
+        assert_eq!(errors[0].code, stc_codegen::codes::CODEGEN_INTERNAL);
+    }
+}

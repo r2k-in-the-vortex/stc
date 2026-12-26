@@ -133,15 +133,23 @@ impl Lowerer<'_> {
         args: &[ArgHir],
         span: Span,
     ) -> Res<Option<Value>> {
-        let Some(path) = self.collect_place(instance) else {
-            return Err(CodegenError::unsupported(
-                codes::CODEGEN_UNSUPPORTED,
-                "an FB instance must be a place".into(),
-                span,
-            ));
-        };
         let record = self.object_receiver(f, info, instance, span)?;
         let table = Self::object_table_pointer(f, &record);
+        // Use the captured record for every field. Re-walking the caller's
+        // path would evaluate an indexed receiver again for each argument.
+        let mut receiver = info.clone();
+        receiver.handle = Some(record.clone());
+        receiver.fields = Some(crate::expr::FieldAccess {
+            pointer: table.clone(),
+            ordinals: self.object_ordinals_for(def)?,
+            direct: std::collections::BTreeMap::new(),
+        });
+        let path = PlacePath {
+            base: crate::place::PlaceBase::This(def),
+            steps: Vec::new(),
+            ty: self.hir.expr(instance).ty,
+            span,
+        };
         for arg in args {
             if !matches!(arg.direction, ArgDirection::Input | ArgDirection::InOut) {
                 continue;
@@ -154,7 +162,7 @@ impl Lowerer<'_> {
                 .ok_or_else(|| CodegenError::internal("FB input argument has no value"))?;
             let value = self.lower_expr(f, info, value_expr)?;
             let field_path = self.field_path(&path, field, span);
-            self.write_object_field(f, info, &field_path, value)?;
+            self.write_object_field(f, &receiver, &field_path, value)?;
         }
         let body = base.unwrap_or(def);
         let slot = self.function_slot(FunctionTarget::FbBody(body))?;
@@ -169,14 +177,21 @@ impl Lowerer<'_> {
                 .field
                 .ok_or_else(|| CodegenError::internal("FB output argument has no field"))?;
             let field_path = self.field_path(&path, field, span);
-            let value = self.read_object_field(f, info, &field_path)?;
+            let value = self.read_object_field(f, &receiver, &field_path)?;
             let Some(target) = arg.target else {
                 continue;
             };
-            self.write_place(f, info, target, value)?;
-            if arg.negated {
-                self.apply_output_negation(f, info, target, span)?;
-            }
+            let address = if self
+                .types
+                .facts(self.hir.expr(target).ty)?
+                .scalar()
+                .is_some()
+            {
+                Some(self.output_address(f, info, target)?)
+            } else {
+                None
+            };
+            self.commit_output(f, info, arg, value, address.as_ref())?;
         }
         Ok(None)
     }
