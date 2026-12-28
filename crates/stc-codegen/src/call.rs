@@ -389,10 +389,6 @@ impl Lowerer<'_> {
             let facts = self.types.facts(copy.ty)?.clone();
             let raw = f.load(facts.llvm_storage.clone(), &copy.temp, None);
             if arg.direction == ArgDirection::InOut {
-                if let Some(addr) = copy.address {
-                    self.write_leaf(f, &addr.pointer, copy.ty, raw)?;
-                    continue;
-                }
                 let target = arg
                     .value
                     .ok_or_else(|| CodegenError::internal("missing alias target"))?;
@@ -459,8 +455,11 @@ impl Lowerer<'_> {
         };
         let transfer = self.hir.output_transfer(arg);
         if let Some(kind) = facts.scalar() {
+            if initialize {
+                return Ok((self.alias_address(f, info, target)?, None));
+            }
             let addr = self.output_address(f, info, target)?;
-            let direct = initialize || transfer.is_some_and(|t| t.direct);
+            let direct = transfer.is_some_and(|t| t.direct);
             if direct && addr.addressable() {
                 let pointer = addr.pointer.pointer.clone();
                 // Negation is a post-call operation on the original address.
@@ -474,7 +473,7 @@ impl Lowerer<'_> {
             let temp = f.alloca(storage);
             // Exact packed outputs may go unwritten. Only seed these with
             // their own value, never reverse-convert a destination.
-            if initialize || self.hir.expr(target).ty == ty {
+            if self.hir.expr(target).ty == ty {
                 let value = self.read_output(f, &addr, span)?;
                 let raw = to_storage(f, &value, kind);
                 f.store(&raw, &temp, None);

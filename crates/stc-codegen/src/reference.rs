@@ -566,6 +566,9 @@ impl Lowerer<'_> {
         let ordinals = self.object_ordinals_for(def)?;
         let destination_table = Self::object_table_pointer(f, destination);
         let source_table = Self::object_table_pointer(f, source);
+        // Distinct records may share storage. Snapshot all source leaves before
+        // the first write, just as for a materialized aggregate assignment.
+        let mut values = Vec::with_capacity(layout.leaves.len());
         for leaf in &layout.leaves {
             let source_pointer = Self::table_entry(f, &source_table, &ordinals, &leaf.segments);
             let value = self.read_leaf(
@@ -576,6 +579,9 @@ impl Lowerer<'_> {
                 },
                 leaf.ty,
             )?;
+            values.push(value);
+        }
+        for (leaf, value) in layout.leaves.iter().zip(values) {
             let destination_pointer =
                 Self::table_entry(f, &destination_table, &ordinals, &leaf.segments);
             self.write_leaf(

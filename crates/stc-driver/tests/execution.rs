@@ -4097,3 +4097,57 @@ END_PROGRAM
         );
     }
 }
+
+#[test]
+fn mapped_inout_and_aggregate_snapshots() {
+    let source = r#"
+TYPE Pair : STRUCT X : DINT; Y : DINT; END_STRUCT; END_TYPE
+VAR_GLOBAL
+  Image AT %MW0 : INT; Observed : INT;
+  Readback : INT; Total : DINT; TextLength : DINT;
+END_VAR
+FUNCTION Change : INT
+VAR_IN_OUT A : INT; B : INT; END_VAR
+  A := -2;
+  Observed := Image;
+  Change := B;
+END_FUNCTION
+FUNCTION CopyPair : DINT
+VAR_IN_OUT Dest : Pair; END_VAR
+VAR_INPUT Src : Pair; END_VAR
+  Dest.X := Src.Y;
+  Dest.Y := Src.X;
+  CopyPair := Dest.X * 10 + Dest.Y;
+END_FUNCTION
+FUNCTION RunPair : DINT
+VAR P : Pair; END_VAR
+  P.X := 1;
+  P.Y := 2;
+  RunPair := CopyPair(P, P);
+END_FUNCTION
+PROGRAM Main
+VAR Wide : STRING[8]; Narrow : STRING[4]; END_VAR
+  Image := 7;
+  Readback := Change(Image, Image);
+  Total := RunPair();
+  Wide := 'abcd';
+  Narrow := Wide;
+  TextLength := LEN(Narrow);
+END_PROGRAM
+"#;
+    for release in [false, true] {
+        let (snap, _) = run_transfer("mapped_alias", source, false, release);
+        check_transfer(
+            &snap,
+            &[
+                ("OBSERVED", "-2"),
+                ("READBACK", "-2"),
+                ("TOTAL", "21"),
+                ("TEXTLENGTH", "4"),
+            ],
+        );
+    }
+    let overflow = source.replace("Wide := 'abcd';", "Wide := 'abcde';");
+    let (snap, _) = run_transfer("capacity", &overflow, true, false);
+    check_transfer(&snap, &[("TEXTLENGTH", "0")]);
+}
