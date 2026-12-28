@@ -168,6 +168,34 @@ an internal compiler error. The same gate checks resolved call bindings
 against their formal parameters or FB fields, including conversion direction,
 destination constraints and writable alias compatibility (D-300 and D-301).
 
+#### PROGRAM connections and implicit transfers
+
+A resource connects a PROGRAM instance through declared ports (D-303).
+The PROGRAM side must name a `VAR_INPUT` for `:=` or a `VAR_OUTPUT` for `=>`.
+A selected field, element or bit inherits the direction of its root.
+Globals may supply or receive values on the external side. An internal
+`VAR`, global or `VAR_IN_OUT` cannot stand in for a port.
+
+A PROGRAM connection keeps its syntactic sides in HIR. For `V := Seed`,
+`Seed` is the value and `V` is the destination. For `Y => Sink`, `Y` is the
+value and `Sink` is the destination. Semantic analysis inserts conversions
+only on the value side. Both validation and lowering use `BindingHir::value`
+and `BindingHir::destination`. Each scan transfers inputs before invoking
+the PROGRAM and outputs after successful return. Conversion failure leaves
+the failing destination unchanged.
+
+The same release gate validates declaration initializers, parameter defaults,
+configuration initializers and all three `FOR` operands. Result assignments
+use the ordinary assignment path. The loop control is writable integer
+storage. Its increment uses checked addition followed by the destination
+check. A written literal prefix fixes the source type (D-302). Untyped
+literals retain contextual typing. For example, `BYTE := WORD#1` needs an
+explicit conversion even though the value fits.
+
+Cold initialization stores Boolean expressions in byte storage before
+copying leaves. Direct and mapped I/O retain the declared image offsets.
+The conversion acts on the ST value and never changes device routing.
+
 ## 4. Code generation
 
 > **M4.5 status (2026-10-25):** §4.1–§4.12 are implemented for the elementary scalar subset, and

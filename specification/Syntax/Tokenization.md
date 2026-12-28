@@ -224,8 +224,9 @@ POINTER ADR SIZEOF
   not a lexical error. The lexer records the raw digits and an arbitrary-precision value where
   needed; the analyzer performs range checking.
 - `STC-LEX-024`: `TRUE`, `FALSE`, `BOOL#TRUE`, `BOOL#FALSE`, `BOOL#0`, and `BOOL#1` are boolean
-  literals. Other integer literals are not booleans; the analyzer applies the normal conversion
-  rules.
+  literals. Untyped `0` and `1` can take a contextual Boolean type. A written type prefix fixes
+  the source type for conversion and overload selection, so `INT#1` cannot implicitly become
+  a Boolean (D-302).
 
 ### 5.2 Single-byte and double-byte strings
 

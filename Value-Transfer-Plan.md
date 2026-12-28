@@ -4,7 +4,7 @@
 
 Owner approved Q1–Q9 as recommended on 2026-12-22 and authorized Phase 1.
 See D-300 and D-301. Phases 1 and 2 accepted with owner waivers.
-Later implementation phases remain separate. The Lean branch stays on hold.
+Phase 3 in progress. Later implementation phases remain separate. The Lean branch stays on hold.
 
 - Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
   fetch, `origin/WL-7` was one commit behind (`3b565c7`). No base changes.
@@ -396,6 +396,37 @@ of input image writes, and stable image offsets. Compare local, global,
 field, element, direct, pointer and reference destinations with native
 results. Use the memory or file backend, without hardware.
 
+**Implementation and local evidence.** Both directions now place a cast on
+the read side in [HIR](crates/stc-hir/src/program_transfer.rs). The
+[release gate](crates/stc-hir/src/implicit_transfer.rs) checks explicit
+initializers, defaults and loop operands. A unary `FOR` operand previously
+reached LLVM at DINT width even with an INT control variable. The regression
+now checks the conversion before the loop. Increment overflow still traps.
+
+The owner confirmed the typed-literal rule on 2026-12-26 (D-302).
+`WORD#1` requires explicit narrowing to BYTE. Untyped `0` and `1` still
+work as Boolean literals. The date regression checks both rejection of
+implicit LDATE narrowing and the day count after `LDATE_TO_DATE`.
+
+[Native tests](crates/stc-driver/tests/execution.rs) check −2 and −1 on
+successive scans in debug and optimized builds. An input RANGE trap leaves
+the invocation count at zero. An output RANGE trap leaves it at one and
+preserves the destination. The same suite covers return, default, startup,
+loop and image transfers alongside the eight assignment destinations.
+Direct and mapped probes with `%IB4` and `%QW3` retained offsets of 32 and
+48 bits and image sizes of 5 and 8 bytes, respectively. No hardware required.
+
+**Owner decision, 2026-12-27 (D-303).** IEC 61131-3:2013 §6.6.4 Table 47 lists
+PROGRAM inputs, outputs and in-outs. §6.8.1 Table 62 features 8a–9b and
+Figure 28 describe resource connections to PROGRAM inputs and from outputs.
+Feature 10g covers internal variables through access paths. Annex A separates
+`Prog_Cnxn` from ST `Invocation`. The grammar uses a symbolic variable on
+the PROGRAM side. The root must be a declared `VAR_INPUT` for `:=` or
+`VAR_OUTPUT` for `=>`. Nested selectors inherit that direction. Earlier
+builds also accepted internal variables and globals in that position.
+Move such connections to declared ports. Globals remain valid on the
+external side of a connection.
+
 ### 4. Enforce alias and aggregate semantics
 
 **Goal and work.** Repair same-type FB VAR_IN_OUT visibility and audit
@@ -460,7 +491,7 @@ No Lean application tooling is required to build the WL-7 fix.
 | 0 | Accepted with owner waiver | 2026-12-22 | `938f0ec` | [51178489345](https://github.com/r2k-in-the-vortex/stc/actions/runs/51178489345) |
 | 1 | Accepted with owner waiver | 2026-12-22 | `709bb10` | [51214460814](https://github.com/r2k-in-the-vortex/stc/actions/runs/51214460814) |
 | 2 | Accepted with owner waiver | 2026-12-26 | `1f07e37` | [51990001862](https://github.com/r2k-in-the-vortex/stc/actions/runs/51990001862) |
-| 3 | PROGRAM and implicit transfers | — | — | — |
+| 3 | PROGRAM and implicit transfers in progress | — | — | — |
 | 4 | Aliases and aggregates | — | — | — |
 | 5 | Enforcement and matrix | — | — | — |
 | 6 | Verification and handoff | — | — | — |
