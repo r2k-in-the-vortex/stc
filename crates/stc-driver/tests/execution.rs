@@ -561,6 +561,22 @@ fn assert_widening(source: &str, name: &str) {
 }
 
 fn run_transfer(name: &str, source: &str, trap: bool, release: bool) -> (stc_got::Json, String) {
+    transfer_scans(
+        name,
+        source,
+        if trap { Some("RANGE") } else { None },
+        release,
+        1,
+    )
+}
+
+fn transfer_scans(
+    name: &str,
+    source: &str,
+    trap: Option<&str>,
+    release: bool,
+    cycles: u32,
+) -> (stc_got::Json, String) {
     let dir = TestDir::new(name);
     let file = dir.write_source(name, source);
     let runtime = runtime_artifact();
@@ -584,19 +600,19 @@ fn run_transfer(name: &str, source: &str, trap: bool, release: bool) -> (stc_got
     );
     let path = dir.path.join("snapshot.json");
     let output = Command::new(exe_path(&dir.path, name))
-        .args(["--cycles", "1", "--snapshot"])
+        .args(["--cycles", &cycles.to_string(), "--snapshot"])
         .arg(&path)
         .output()
         .unwrap();
     assert_eq!(
         output.status.code(),
-        Some(if trap { 4 } else { 0 }),
+        Some(if trap.is_some() { 4 } else { 0 }),
         "{name} {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    if trap {
+    if let Some(reason) = trap {
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("RANGE"),
+            String::from_utf8_lossy(&output.stderr).contains(reason),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -821,6 +837,179 @@ END_PROGRAM";
             ("NEIGHBOR", "12345"),
             ("PACKED", "161"),
         ],
+    );
+}
+
+#[test]
+fn program_connections_convert_on_first_and_later_scans() {
+    let source = r"
+VAR_GLOBAL
+    Seed : INT := -2;
+    FirstInput, LastInput, FirstOutput : DINT;
+    LastOutput : DINT := 65536;
+    Runs : DINT;
+END_VAR
+PROGRAM Main
+VAR_INPUT V : DINT := 65536; END_VAR
+VAR_OUTPUT Y : INT; END_VAR
+    Runs := Runs + 1;
+    LastInput := V;
+    IF Runs = 1 THEN FirstInput := V; ELSE FirstOutput := LastOutput; END_IF;
+    Y := Seed;
+    Seed := Seed + 1;
+END_PROGRAM
+CONFIGURATION C
+RESOURCE R ON Cpu
+    PROGRAM inst : Main (V := Seed, Y => LastOutput);
+END_RESOURCE
+END_CONFIGURATION";
+    for release in [false, true] {
+        let (snap, ir) = transfer_scans("connections", source, None, release, 2);
+        check_transfer(
+            &snap,
+            &[
+                ("RUNS", "2"),
+                ("FIRSTINPUT", "-2"),
+                ("LASTINPUT", "-1"),
+                ("FIRSTOUTPUT", "-2"),
+                ("LASTOUTPUT", "-1"),
+            ],
+        );
+        if !release {
+            assert!(ir.matches("sext i16").count() >= 2);
+        }
+    }
+}
+
+#[test]
+fn program_connection_traps_bracket_the_invocation() {
+    let source = r"
+VAR_GLOBAL Seed : DINT := 40000; Runs : DINT; Saved : INT := 7; END_VAR
+PROGRAM Main
+VAR_INPUT V : INT; END_VAR
+VAR_OUTPUT Y : DINT; END_VAR
+    Runs := Runs + 1;
+    Y := Seed;
+END_PROGRAM
+CONFIGURATION C
+RESOURCE R ON Cpu
+    PROGRAM inst : Main (V := Seed, Y => Saved);
+END_RESOURCE
+END_CONFIGURATION";
+    let (before, _) = run_transfer("input_range", source, true, false);
+    check_transfer(&before, &[("RUNS", "0"), ("SAVED", "7")]);
+    let (after, _) = run_transfer(
+        "output_range",
+        &source.replace("V := Seed", "V := 2"),
+        true,
+        false,
+    );
+    check_transfer(&after, &[("RUNS", "1"), ("SAVED", "7")]);
+}
+
+#[test]
+fn implicit_transfers_use_declared_storage() {
+    let source = r"
+VAR_GLOBAL
+    Seed : DINT := 2;
+    Total, Answer, Bits, ReadBack : DINT;
+    Enabled : BOOL := TRUE;
+END_VAR
+FUNCTION Widen : DINT
+VAR_INPUT N : INT := -2; END_VAR
+    Widen := N;
+END_FUNCTION
+PROGRAM Main
+VAR I : INT; Flag : BOOL := TRUE; WordOut AT %QW2 : WORD; END_VAR
+    IF Flag AND Enabled THEN Answer := Widen(); END_IF;
+    FOR I := -Seed TO Seed BY 2 DO Total := Total + 1; END_FOR;
+    %QB3 := BYTE#16#A0;
+    %QX3.0 := TRUE;
+    Bits := BYTE_TO_DINT(%QB3);
+    WordOut := %QB3;
+    ReadBack := WORD_TO_DINT(%QW2);
+END_PROGRAM";
+    let (snap, _) = run_transfer("implicit", source, false, false);
+    check_transfer(
+        &snap,
+        &[
+            ("ANSWER", "-2"),
+            ("TOTAL", "3"),
+            ("BITS", "161"),
+            ("READBACK", "161"),
+        ],
+    );
+    let (snap, _) = run_transfer(
+        "loop_range",
+        &source.replace("Seed : DINT := 2", "Seed : DINT := 40000"),
+        true,
+        false,
+    );
+    check_transfer(&snap, &[("TOTAL", "0")]);
+}
+
+#[test]
+fn implicit_transfers_trap_before_invalid_writes() {
+    let source = r"
+VAR_GLOBAL Saved : DINT := 7; Wide : DINT := 40000; END_VAR
+FUNCTION Narrow : INT
+VAR_INPUT N : DINT; END_VAR
+    Narrow := N;
+END_FUNCTION
+PROGRAM Main
+VAR I : INT; END_VAR
+    Saved := Narrow(Wide);
+END_PROGRAM";
+    for (name, stmt, trap) in [
+        ("result_range", "Saved := Narrow(Wide);", "RANGE"),
+        (
+            "end_range",
+            "FOR I := 0 TO Wide DO Saved := 9; END_FOR;",
+            "RANGE",
+        ),
+        (
+            "increment_overflow",
+            "FOR I := 32767 TO 32767 DO Saved := 9; END_FOR;",
+            "OVERFLOW",
+        ),
+    ] {
+        let (snap, _) = transfer_scans(
+            name,
+            &source.replace("Saved := Narrow(Wide);", stmt),
+            Some(trap),
+            false,
+            1,
+        );
+        check_transfer(
+            &snap,
+            &[("SAVED", if trap == "OVERFLOW" { "9" } else { "7" })],
+        );
+    }
+}
+
+#[test]
+fn program_connections_preserve_direct_image_neighbors() {
+    let source = r"
+VAR_GLOBAL Observed, Neighbor, Memory : DINT; END_VAR
+PROGRAM Main
+VAR_INPUT V : WORD; END_VAR
+VAR_OUTPUT Y : BYTE; END_VAR
+    Observed := WORD_TO_DINT(V);
+    Neighbor := BYTE_TO_DINT(%MB4);
+    Memory := WORD_TO_DINT(%MW1);
+    %MB0 := BYTE#16#FF;
+    %MB4 := BYTE#16#A5;
+    Y := BYTE#16#FE;
+END_PROGRAM
+CONFIGURATION C
+RESOURCE R ON Cpu
+    PROGRAM inst : Main (V := %MB0, Y => %MW1);
+END_RESOURCE
+END_CONFIGURATION";
+    let (snap, _) = transfer_scans("image_connections", source, None, false, 2);
+    check_transfer(
+        &snap,
+        &[("OBSERVED", "255"), ("NEIGHBOR", "165"), ("MEMORY", "254")],
     );
 }
 

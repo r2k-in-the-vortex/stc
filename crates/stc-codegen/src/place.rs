@@ -2533,12 +2533,12 @@ impl Lowerer<'_> {
                         path.span,
                     ));
                 };
+                self.check_subrange(f, path.ty, &value, path.span)?;
                 if let Some(address) = &resolved.direct {
                     Self::reject_input_write(address, path.span)?;
                     let bit = direct_bit(address, kind)?;
                     return self.write_direct_pointer(f, &resolved.pointer, kind, value, bit);
                 }
-                self.check_subrange(f, path.ty, &value, path.span)?;
                 Self::write_scalar(f, &resolved.pointer, kind, &value);
                 return Ok(());
             }

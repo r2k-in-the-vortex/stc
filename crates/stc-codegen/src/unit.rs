@@ -1947,7 +1947,7 @@ impl Lowerer<'_> {
             let storage = self.types.llvm_storage(ty)?;
             let value = self.lower_expr(f, info, init)?;
             let temp = f.alloca(storage.clone());
-            f.store(&value, &temp, None);
+            self.store_value_as_storage(f, &temp, ty, value)?;
             let leaves = self
                 .types
                 .root_leaves(ty, &name, retain)
@@ -2008,7 +2008,7 @@ impl Lowerer<'_> {
                 let storage = self.types.llvm_storage(data.ty)?;
                 let value = self.lower_expr(f, info, init)?;
                 let temp = f.alloca(storage.clone());
-                f.store(&value, &temp, None);
+                self.store_value_as_storage(f, &temp, data.ty, value)?;
                 let leaves = self
                     .types
                     .root_leaves(data.ty, &field_name, data.retain)
@@ -2205,15 +2205,15 @@ impl Lowerer<'_> {
             direct,
         });
         for binding in instance.bindings.iter().filter(|binding| !binding.output) {
-            let value = self.lower_expr(f, &local, binding.source)?;
-            self.write_place(f, &local, binding.target, value)?;
+            let value = self.lower_expr(f, &local, binding.value())?;
+            self.write_place(f, &local, binding.destination(), value)?;
         }
         let slot = self.function_slot(FunctionTarget::ProgramBody(instance.program))?;
         let body = Self::slot_storage(f, &local, slot);
         f.call_ptr(IrType::Void, &body, &[field_pointer]);
         for binding in instance.bindings.iter().filter(|binding| binding.output) {
-            let value = self.lower_expr(f, &local, binding.target)?;
-            self.write_place(f, &local, binding.source, value)?;
+            let value = self.lower_expr(f, &local, binding.value())?;
+            self.write_place(f, &local, binding.destination(), value)?;
         }
         Ok(())
     }

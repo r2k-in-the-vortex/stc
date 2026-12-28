@@ -541,6 +541,7 @@ impl Lowerer<'_> {
         if let PlaceHir::Direct(address) = place {
             Self::reject_input_write(&address, expr.span)?;
             let kind = self.types.scalar_kind(expr.ty, expr.span)?;
+            self.check_subrange(f, expr.ty, &value, expr.span)?;
             let pointer = self.image_service_pointer(f, info, &address, kind)?;
             let bit = Self::direct_bit(&address, kind)?;
             return self.write_direct_pointer(f, &pointer, kind, value, bit);
