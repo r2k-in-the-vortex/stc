@@ -372,7 +372,7 @@ impl Analyzer<'_> {
             }
             if declared != self.hir.types.error()
                 && actual_ty != self.hir.types.error()
-                && self.can_assign(declared, actual_ty) == Conv::No
+                && declared != actual_ty
             {
                 self.error(
                     crate::codes::TYPE_MISMATCH,
@@ -383,6 +383,9 @@ impl Analyzer<'_> {
                     ),
                     span,
                 );
+            }
+            if !access.is_read_only() {
+                self.check_place_writable(place, span);
             }
             entries.push(stc_hir::VarAccessHir {
                 name: name_symbol,
@@ -405,7 +408,18 @@ impl Analyzer<'_> {
         ns: DefId,
     ) -> Option<ExprId> {
         let mut ctx = BodyCtx::namespace(ns);
-        Some(self.check_expr(&mut ctx, expr, expected))
+        let value = self.check_expr(&mut ctx, expr, expected);
+        Some(if let Some(ty) = expected {
+            self.coerce_expr_to(
+                value,
+                ty,
+                false,
+                expr.token_span(),
+                crate::codes::TYPE_MISMATCH,
+            )
+        } else {
+            value
+        })
     }
 
     fn check_stmt_list(&mut self, ctx: &mut BodyCtx, list: &StmtList) -> Vec<StmtId> {
@@ -1031,93 +1045,47 @@ impl Analyzer<'_> {
         id
     }
 
-    fn check_place_writable(&mut self, place: ExprId, span: Span) {
-        let ty = self.hir.expr(place).ty;
-        let _ = ty;
-        if let Some(root) = self.place_root(place)
-            && root != place
-            && let ExprKindHir::Place(PlaceHir::Global(def)) = &self.hir.expr(root).kind
+    fn write_restriction(&self, place: ExprId) -> Option<stc_hir::WriteRestriction> {
+        // Qualifiers on transient declarations and external views are
+        // available during resolution only. Stop at a dereference because
+        // writing through a handle does not rebind it.
+        let mut root = place;
+        while let ExprKindHir::Place(
+            PlaceHir::Field { base, .. }
+            | PlaceHir::Index { base, .. }
+            | PlaceHir::BitField { base, .. },
+        ) = self.hir.expr(root).kind
         {
-            let info = match &self.hir.defs[def.index()].kind {
-                DefKind::Global { constant, at, .. } => Some((*constant, at.clone())),
-                _ => None,
-            };
-            if let Some((constant, at)) = info {
-                if constant {
-                    self.error(
-                        crate::codes::TYPE_ASSIGN,
-                        "cannot assign through a `CONSTANT` variable",
-                        span,
-                    );
-                }
-                if at
-                    .as_ref()
-                    .is_some_and(|address| matches!(address.area, Some(stc_hir::DirectArea::Input)))
-                {
-                    self.error(
-                        crate::codes::IO_INPUT_WRITE,
-                        "`%I` inputs are read-only",
-                        span,
-                    );
-                }
-            }
+            root = base;
         }
-        match &self.hir.expr(place).kind {
-            ExprKindHir::Place(PlaceHir::Global(def)) => {
-                let info = match &self.hir.defs[def.index()].kind {
-                    DefKind::Global { constant, at, .. } => Some((*constant, at.clone())),
-                    _ => None,
-                };
-                if let Some((constant, at)) = info {
-                    if constant {
-                        self.error(
-                            crate::codes::TYPE_ASSIGN,
-                            "cannot assign to a `CONSTANT` variable",
-                            span,
-                        );
-                    }
-                    if at.as_ref().is_some_and(|address| {
-                        matches!(address.area, Some(stc_hir::DirectArea::Input))
-                    }) {
-                        self.error(
-                            crate::codes::IO_INPUT_WRITE,
-                            "`%I` inputs are read-only",
-                            span,
-                        );
-                    }
-                }
+        let constant = match self.hir.expr(root).kind {
+            ExprKindHir::Place(PlaceHir::Local(id)) => {
+                self.declaration_is_constant(crate::DeclId::Local(id))
             }
-            ExprKindHir::Place(PlaceHir::Field { field, .. }) => {
-                let data = self.hir.field(*field).clone();
-                if data.constant {
-                    self.error(
-                        crate::codes::TYPE_ASSIGN,
-                        "cannot assign to a `CONSTANT` field",
-                        span,
-                    );
-                }
-                if data
-                    .at
-                    .as_ref()
-                    .is_some_and(|address| matches!(address.area, Some(stc_hir::DirectArea::Input)))
-                {
-                    self.error(
-                        crate::codes::IO_INPUT_WRITE,
-                        "`%I` inputs are read-only",
-                        span,
-                    );
-                }
+            ExprKindHir::Place(PlaceHir::Param(id)) => {
+                self.declaration_is_constant(crate::DeclId::Param(id))
             }
-            ExprKindHir::Place(PlaceHir::Direct(address)) => {
-                if matches!(address.area, Some(stc_hir::DirectArea::Input)) {
-                    self.error(
-                        crate::codes::IO_INPUT_WRITE,
-                        "`%I` inputs are read-only",
-                        span,
-                    );
-                }
-            }
-            _ => {}
+            _ => self.constant_externals.contains(&root),
+        };
+        if constant {
+            return Some(stc_hir::WriteRestriction::Constant);
+        }
+        self.hir.write_restriction(place)
+    }
+
+    fn check_place_writable(&mut self, place: ExprId, span: Span) {
+        match self.write_restriction(place) {
+            Some(stc_hir::WriteRestriction::Input) => self.error(
+                crate::codes::IO_INPUT_WRITE,
+                "`%I` inputs are read-only",
+                span,
+            ),
+            Some(stc_hir::WriteRestriction::Constant) => self.error(
+                crate::codes::TYPE_ASSIGN,
+                "cannot assign to a `CONSTANT` variable",
+                span,
+            ),
+            None => {}
         }
     }
 
@@ -2031,16 +1999,10 @@ impl Analyzer<'_> {
             );
             return self.alloc_error_expr(span);
         }
-        let root = self.place_root(target_id).unwrap_or(target_id);
-        if let ExprKindHir::Place(PlaceHir::Global(def)) = &self.hir.expr(root).kind
-            && matches!(
-                &self.hir.defs[def.index()].kind,
-                DefKind::Global { constant: true, .. }
-            )
-        {
+        if self.write_restriction(target_id).is_some() {
             self.error(
                 crate::codes::REF_RULE,
-                "`REF` cannot target a `CONSTANT` variable",
+                "`REF` cannot target read-only storage",
                 span,
             );
         }
@@ -2093,6 +2055,14 @@ impl Analyzer<'_> {
             self.error(
                 crate::codes::REF_RULE,
                 format!("`ADR` target must be contiguous storage, found {problem}"),
+                span,
+            );
+            return self.alloc_error_expr(span);
+        }
+        if self.write_restriction(target).is_some() {
+            self.error(
+                crate::codes::REF_RULE,
+                "`ADR` cannot target read-only storage",
                 span,
             );
             return self.alloc_error_expr(span);
@@ -2164,9 +2134,7 @@ impl Analyzer<'_> {
     }
 
     fn declaration_is_constant(&self, id: crate::DeclId) -> bool {
-        self.decl_sites
-            .iter()
-            .any(|site| site.id == id && site.constant)
+        self.constant_declarations.contains(&id)
     }
 
     /// Returns `true` when a place's root is persistent host storage.
@@ -2583,6 +2551,11 @@ impl Analyzer<'_> {
                 let expr = self
                     .hir
                     .alloc_expr(ExprKindHir::Place(place), ty, first.token_span());
+                if local_data.external_target.is_some()
+                    && self.declaration_is_constant(crate::DeclId::Local(local))
+                {
+                    self.constant_externals.insert(expr);
+                }
                 self.record(path.syntax(), crate::Res::Local(local));
                 self.project_value(ctx, expr, ty, rest, span)
             }
@@ -6134,7 +6107,7 @@ impl Analyzer<'_> {
             }
             if declared != self.hir.types.error()
                 && actual_ty != self.hir.types.error()
-                && self.can_assign(declared, actual_ty) == Conv::No
+                && declared != actual_ty
             {
                 self.error(
                     crate::codes::TYPE_MISMATCH,
@@ -6145,6 +6118,9 @@ impl Analyzer<'_> {
                     ),
                     span,
                 );
+            }
+            if !access.is_read_only() {
+                self.check_place_writable(place, span);
             }
             entries.push(stc_hir::VarAccessHir {
                 name: name_symbol,
@@ -6219,7 +6195,8 @@ impl Analyzer<'_> {
                 .type_ref()
                 .map(|type_ref| self.resolve_type_ref(&type_ref, site.ns))
                 .unwrap_or(ty);
-            if self.can_assign(declared, ty) == Conv::No {
+            if declared != ty && declared != self.hir.types.error() && ty != self.hir.types.error()
+            {
                 self.error(
                     crate::codes::TYPE_MISMATCH,
                     format!(
@@ -6245,6 +6222,18 @@ impl Analyzer<'_> {
             let init_expr = instance_init
                 .initializer_node()
                 .and_then(|initializer| self.lower_initializer(&initializer, declared, site.def));
+            if init_expr.is_some()
+                && (self.hir.field_write_restriction(&fields).is_some()
+                    || at
+                        .as_ref()
+                        .is_some_and(|a| a.area == Some(stc_hir::DirectArea::Input)))
+            {
+                self.error(
+                    crate::codes::TYPE_ASSIGN,
+                    "`VAR_CONFIG` cannot initialize read-only storage",
+                    span,
+                );
+            }
             entries.push(stc_hir::ConfigInitHir {
                 program,
                 instance,

@@ -3402,21 +3402,49 @@ impl Lowerer<'_> {
         Ok(f.load(storage, &temp, None))
     }
 
+    /// Preserve source order across interleaved dotted paths. Zero the outer
+    /// aggregate once so a later sibling does not erase an earlier leaf.
+    pub(crate) fn initializer_leaves(
+        &self,
+        fields: &[(FieldId, ExprId)],
+    ) -> Vec<(Vec<RootSegment>, ExprId)> {
+        let mut work = fields
+            .iter()
+            .rev()
+            .map(|(field, id)| (vec![RootSegment::Field(*field)], *id))
+            .collect::<Vec<_>>();
+        let mut leaves = Vec::new();
+        while let Some((path, id)) = work.pop() {
+            if let ExprKindHir::StructInit { fields } = &self.hir.expr(id).kind {
+                for (field, value) in fields.iter().rev() {
+                    let mut child = path.clone();
+                    child.push(RootSegment::Field(*field));
+                    work.push((child, *value));
+                }
+            } else {
+                leaves.push((path, id));
+            }
+        }
+        leaves
+    }
+
     /// Builds a struct initializer value.
     pub(crate) fn build_struct_init(
         &mut self,
         f: &mut Function,
         ty: TyId,
-        fields: &[(FieldId, ExprId)],
+        fields: &[(Vec<RootSegment>, ExprId)],
         supplied: &[Value],
-        _span: Span,
     ) -> Res<Value> {
         let storage = self.types.llvm_storage(ty)?;
         let temp = f.alloca(storage.clone());
         f.store(&Value::zero(storage.clone()), &temp, None);
-        for ((field, _), value) in fields.iter().zip(supplied.iter()) {
+        for ((path, _), value) in fields.iter().zip(supplied.iter()) {
+            let Some(RootSegment::Field(field)) = path.last() else {
+                return Err(CodegenError::internal("missing initializer field"));
+            };
             let field_ty = self.hir.field(*field).ty;
-            let slot = self.aggregate_pointer(f, ty, &temp, &[RootSegment::Field(*field)])?;
+            let slot = self.aggregate_pointer(f, ty, &temp, path)?;
             self.store_value_as_storage(f, &slot, field_ty, value.clone())?;
         }
         Ok(f.load(storage, &temp, None))

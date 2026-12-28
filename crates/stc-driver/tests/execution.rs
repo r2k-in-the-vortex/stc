@@ -4151,3 +4151,27 @@ END_PROGRAM
     let (snap, _) = run_transfer("capacity", &overflow, true, false);
     check_transfer(&snap, &[("TEXTLENGTH", "0")]);
 }
+
+#[test]
+fn dotted_initializers_preserve_sibling_fields() {
+    let source = r#"
+TYPE
+  Pair : STRUCT X : DINT; Y : DINT; END_STRUCT;
+  Wrapper : STRUCT Inner : Pair; Z : DINT; END_STRUCT;
+END_TYPE
+VAR_GLOBAL
+  G : Wrapper := (Inner.X := INT#-2, Z := 5, Inner.Y := 3);
+  Persistent : DINT; Automatic : DINT;
+END_VAR
+FUNCTION GetLocal : DINT
+VAR L : Wrapper := (Inner.X := INT#-2, Z := 5, Inner.Y := 3); END_VAR
+  GetLocal := L.Inner.X * 100 + L.Inner.Y * 10 + L.Z;
+END_FUNCTION
+PROGRAM Main
+  Persistent := G.Inner.X * 100 + G.Inner.Y * 10 + G.Z;
+  Automatic := GetLocal();
+END_PROGRAM
+"#;
+    let (snap, _) = run_transfer("dotted", source, false, false);
+    check_transfer(&snap, &[("PERSISTENT", "-165"), ("AUTOMATIC", "-165")]);
+}

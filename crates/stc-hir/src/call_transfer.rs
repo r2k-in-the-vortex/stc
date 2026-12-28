@@ -8,6 +8,15 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+/// Why a storage path cannot be used as a writable alias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteRestriction {
+    /// The path passes through a constant declaration.
+    Constant,
+    /// The path refers to the input process image.
+    Input,
+}
+
 /// Type-level plan for an output binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputTransfer {
@@ -84,7 +93,61 @@ impl HirCrate {
         })
     }
 
-    pub(crate) fn writable_type(&self, mut id: ExprId) -> Option<TyId> {
+    /// Check a path of fields, including constant ancestors of the leaf.
+    #[must_use]
+    pub fn field_write_restriction(&self, fields: &[crate::FieldId]) -> Option<WriteRestriction> {
+        fields.iter().find_map(|id| {
+            let field = self.field(*id);
+            if field.constant {
+                Some(WriteRestriction::Constant)
+            } else if field
+                .at
+                .as_ref()
+                .is_some_and(|a| a.area == Some(DirectArea::Input))
+            {
+                Some(WriteRestriction::Input)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Walk projections without crossing a dereference. Rebinding a handle
+    /// and writing through it affect different storage.
+    #[must_use]
+    pub fn write_restriction(&self, mut id: ExprId) -> Option<WriteRestriction> {
+        for _ in 0..self.exprs.len() {
+            if self
+                .address(id)
+                .is_some_and(|a| a.area == Some(DirectArea::Input))
+            {
+                return Some(WriteRestriction::Input);
+            }
+            let ExprKindHir::Place(place) = &self.expr(id).kind else {
+                return None;
+            };
+            match place {
+                PlaceHir::Global(def)
+                    if matches!(self.def(*def).kind, DefKind::Global { constant: true, .. }) =>
+                {
+                    return Some(WriteRestriction::Constant);
+                }
+                PlaceHir::Field { field, .. } if self.field(*field).constant => {
+                    return Some(WriteRestriction::Constant);
+                }
+                PlaceHir::InstanceField { fields, .. } => {
+                    return self.field_write_restriction(fields);
+                }
+                PlaceHir::Field { base, .. }
+                | PlaceHir::Index { base, .. }
+                | PlaceHir::BitField { base, .. } => id = *base,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    pub(crate) fn storage_type(&self, mut id: ExprId) -> Option<TyId> {
         let ty = self.expr(id).ty;
         if ty == self.types.error() {
             return None;
@@ -93,20 +156,10 @@ impl HirCrate {
             let ExprKindHir::Place(place) = &self.expr(id).kind else {
                 return None;
             };
-            if self.place_type(place) != Some(self.expr(id).ty)
-                || self
-                    .address(id)
-                    .is_some_and(|a| a.area == Some(DirectArea::Input))
-            {
+            if self.place_type(place) != Some(self.expr(id).ty) {
                 return None;
             }
             match place {
-                PlaceHir::Global(def)
-                    if matches!(self.def(*def).kind, DefKind::Global { constant: true, .. }) =>
-                {
-                    return None;
-                }
-                PlaceHir::Field { field, .. } if self.field(*field).constant => return None,
                 PlaceHir::Field { base, .. }
                 | PlaceHir::Index { base, .. }
                 | PlaceHir::BitField { base, .. } => id = *base,
@@ -114,6 +167,13 @@ impl HirCrate {
             }
         }
         None
+    }
+
+    pub(crate) fn writable_type(&self, id: ExprId) -> Option<TyId> {
+        if self.write_restriction(id).is_some() {
+            return None;
+        }
+        self.storage_type(id)
     }
 
     /// Verify the resolved call after all potential method bodies are known.

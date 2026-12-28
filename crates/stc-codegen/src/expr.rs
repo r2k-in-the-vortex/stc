@@ -251,8 +251,8 @@ impl Lowerer<'_> {
             }
             ExprKindHir::StructInit { fields } => {
                 tasks.push(Task::Apply(id));
-                for (_, field) in fields.iter().rev() {
-                    tasks.push(Task::Eval(*field));
+                for (_, field) in self.initializer_leaves(&fields).into_iter().rev() {
+                    tasks.push(Task::Eval(field));
                 }
             }
             ExprKindHir::Error => {
@@ -368,8 +368,9 @@ impl Lowerer<'_> {
                 values.push(value);
             }
             ExprKindHir::StructInit { fields } => {
-                let supplied = values.split_off(values.len() - fields.len());
-                let value = self.build_struct_init(f, expr.ty, &fields, &supplied, expr.span)?;
+                let leaves = self.initializer_leaves(&fields);
+                let supplied = values.split_off(values.len() - leaves.len());
+                let value = self.build_struct_init(f, expr.ty, &leaves, &supplied)?;
                 values.push(value);
             }
             ExprKindHir::Call { callee, args } => {

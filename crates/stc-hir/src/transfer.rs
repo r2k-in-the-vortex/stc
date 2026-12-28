@@ -22,7 +22,7 @@ pub enum Conversion {
 }
 
 impl Conversion {
-    // The existing descriptor and subrange rules accept an inner
+    // The existing subrange rules accept an inner
     // conversion when the underlying types are compatible.
     fn nested(self, nested: bool) -> Self {
         if nested && self != Self::No {
@@ -42,7 +42,7 @@ impl HirCrate {
     #[must_use]
     pub fn assignability(&self, mut dst: TyId, mut src: TyId) -> Conversion {
         // Each step descends one source type. Avoid recursion on deeply
-        // nested references and reject malformed cycles in release builds.
+        // nested subranges and reject malformed cycles in release builds.
         let mut nested = false;
         for _ in 0..self.types.len() {
             if dst == src || src == self.types.error() || dst == self.types.error() {
@@ -54,14 +54,20 @@ impl HirCrate {
             }
             match (self.types.get(dst), self.types.get(src)) {
                 (Ty::Ref(d), Ty::Ref(s)) => {
-                    dst = d.target;
-                    src = s.target;
-                    nested = true;
+                    // The pointee stays in place. Only an object upcast can
+                    // change its static type without a value conversion.
+                    return if self.is_subtype(d.target, s.target) {
+                        Conversion::Implicit
+                    } else {
+                        Conversion::No
+                    };
                 }
-                (Ty::Array(d), Ty::Array(s)) if d.conformant => {
-                    dst = d.element;
-                    src = s.element;
-                    nested = true;
+                (Ty::Array(d), Ty::Array(_)) if d.conformant => {
+                    return if self.alias_compatible(dst, src) {
+                        Conversion::Implicit
+                    } else {
+                        Conversion::No
+                    };
                 }
                 (_, Ty::Named(def)) => {
                     let DefKind::Subrange { base, .. } = self.defs[def.index()].kind else {
@@ -401,7 +407,9 @@ impl HirCrate {
         self.check_program_transfers()?;
         self.check_implicit_transfers()?;
         for (index, stmt) in self.stmts.iter().enumerate() {
-            if let StmtKindHir::Assign { place, value } = stmt.kind {
+            if let StmtKindHir::Assign { place, value } | StmtKindHir::RefAssign { place, value } =
+                stmt.kind
+            {
                 self.check_assignment(place, value)
                     .map_err(|reason| format!("assignment {index}: {reason}"))?;
             }
@@ -417,10 +425,10 @@ impl HirCrate {
 
     fn check_assignment(&self, place: ExprId, value: ExprId) -> Result<(), &'static str> {
         let destination = self.expr(place);
-        let ExprKindHir::Place(target) = &destination.kind else {
+        let ExprKindHir::Place(_) = &destination.kind else {
             return Err("destination is not a place");
         };
-        if self.place_type(target) != Some(destination.ty) {
+        if self.writable_type(place) != Some(destination.ty) {
             return Err("destination type disagrees with storage");
         }
         self.check_value_transfer(destination.ty, value)
@@ -481,8 +489,15 @@ impl HirCrate {
                 DefKind::Function { result, .. } | DefKind::Method { result, .. } => result?,
                 _ => return None,
             },
-            PlaceHir::Field { field, .. } => self.field(*field).ty,
-            PlaceHir::InstanceField { fields, .. } => self.field(*fields.last()?).ty,
+            PlaceHir::Field { base, field } => {
+                let Ty::Named(owner) = self.types.get(self.expr(*base).ty) else {
+                    return None;
+                };
+                self.field_path_type(*owner, &[*field])?
+            }
+            PlaceHir::InstanceField {
+                program, fields, ..
+            } => self.field_path_type(*program, fields)?,
             PlaceHir::This(id) => {
                 return self
                     .types
@@ -555,6 +570,8 @@ mod tests {
         let wide = t.string(StringKind::Dbcs, 10);
         let ref_int = t.intern(Ty::Ref(RefTy { target: int }));
         let ref_flag = t.intern(Ty::Ref(RefTy { target: flag }));
+        let dint = t.int(true, 32);
+        let ref_dint = t.intern(Ty::Ref(RefTy { target: dint }));
         let array = |element, conformant| {
             Ty::Array(ArrayTy {
                 element,
@@ -565,6 +582,12 @@ mod tests {
         let fixed = t.intern(array(int, false));
         let flags = t.intern(array(flag, false));
         let open = t.intern(array(int, true));
+        let dints = t.intern(array(dint, false));
+        let matrix = t.intern(Ty::Array(ArrayTy {
+            element: int,
+            bounds: vec![ArrayBoundTy { lower: 1, upper: 2 }; 2],
+            conformant: false,
+        }));
         for (dst, src, expected) in [
             (wide, text, Conversion::Explicit),
             (
@@ -580,6 +603,9 @@ mod tests {
             (ref_int, t.null(), Conversion::Implicit),
             (int, t.null(), Conversion::No),
             (ref_flag, ref_int, Conversion::No),
+            (ref_dint, ref_int, Conversion::No),
+            (open, matrix, Conversion::No),
+            (open, dints, Conversion::No),
             (open, fixed, Conversion::Implicit),
             (fixed, open, Conversion::No),
             (open, flags, Conversion::No),

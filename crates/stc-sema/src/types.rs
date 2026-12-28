@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use stc_hir::{
     ArgDirection, ArrayBoundTy, ArrayTy, CharTy, ConstValue, DateTy, DefId, DefKind, EnumValueHir,
-    FieldHir, FieldId, IntTy, LocalId, RealTy, RetainPolicy, StringKind, StringTy, Symbol, TimeTy,
-    Ty, TyId, VarSectionKind, Visibility,
+    FieldHir, FieldId, LocalId, RealTy, RetainPolicy, StringKind, StringTy, Symbol, TimeTy, Ty,
+    TyId, VarSectionKind, Visibility,
 };
 use stc_span::Span;
 use stc_syntax::SyntaxKind;
@@ -826,9 +826,21 @@ impl Analyzer<'_> {
                     }
                 }
             };
+            if site.constant {
+                self.constant_declarations.insert(site.id);
+            }
             self.set_decl_type(site.id, ty);
             let owner_kind = self.decl_owner_kind(site);
             self.check_decl_rules(site, ty, owner_kind);
+        }
+        // VAR_EXTERNAL may refer to a global declared later in another POU.
+        for site in &sites {
+            if let DeclId::Local(local) = site.id
+                && site.section == VarSectionKind::External
+            {
+                self.current_package = self.decl_package(site.id);
+                self.bind_external(site, local);
+            }
         }
     }
 
@@ -984,39 +996,41 @@ impl Analyzer<'_> {
                 );
             }
         }
-        if site.section == VarSectionKind::External
-            && let DeclId::Local(local) = site.id
-        {
-            let name = self.hir.locals[local.index()].name;
-            let scope = self.decl_scope(site.id, site.ns);
-            match self.lookup_scope(scope, name) {
-                Lookup::Entries(defs) => {
-                    let globals: Vec<DefId> = defs
-                        .into_iter()
-                        .filter(|def| {
-                            matches!(&self.hir.defs[def.index()].kind, DefKind::Global { .. })
-                        })
-                        .collect();
-                    if let Some(global) = globals.first() {
-                        self.hir.locals[local.index()].external_target = Some(*global);
-                        let global_ty = match &self.hir.defs[global.index()].kind {
-                            DefKind::Global { ty, .. } => *ty,
-                            _ => self.hir.types.error(),
-                        };
-                        if self.can_assign(ty, global_ty) == Conv::No {
-                            let name = self.symbol_text(name).to_string();
-                            self.error(
-                                crate::codes::TYPE_MISMATCH,
-                                format!("`VAR_EXTERNAL {name}` does not match the global's type"),
-                                site.name_span,
-                            );
-                        }
-                    } else {
-                        self.external_not_found(name, site.name_span);
-                    }
-                }
-                _ => self.external_not_found(name, site.name_span),
-            }
+    }
+
+    fn bind_external(&mut self, site: &crate::DeclSite, local: LocalId) {
+        let ty = self.hir.local(local).ty;
+        let name = self.hir.local(local).name;
+        let scope = self.decl_scope(site.id, site.ns);
+        let Lookup::Entries(defs) = self.lookup_scope(scope, name) else {
+            self.external_not_found(name, site.name_span);
+            return;
+        };
+        let Some((global, global_ty, constant)) =
+            defs.into_iter()
+                .find_map(|def| match self.hir.def(def).kind {
+                    DefKind::Global { ty, constant, .. } => Some((def, ty, constant)),
+                    _ => None,
+                })
+        else {
+            self.external_not_found(name, site.name_span);
+            return;
+        };
+        self.hir.locals[local.index()].external_target = Some(global);
+        if constant && !site.constant {
+            self.error(
+                crate::codes::TYPE_ASSIGN,
+                "a CONSTANT global requires VAR_EXTERNAL CONSTANT",
+                site.name_span,
+            );
+        }
+        if ty != global_ty && ty != self.hir.types.error() && global_ty != self.hir.types.error() {
+            let name = self.symbol_text(name).to_string();
+            self.error(
+                crate::codes::TYPE_MISMATCH,
+                format!("`VAR_EXTERNAL {name}` does not match the global's type"),
+                site.name_span,
+            );
         }
     }
 
@@ -2328,18 +2342,7 @@ impl Analyzer<'_> {
     }
 
     pub(crate) fn expected_direct_size(&self, ty: TyId) -> Option<stc_lexer::DirectSize> {
-        match self.hir.types.get(ty) {
-            Ty::Bool => Some(stc_lexer::DirectSize::Bit),
-            Ty::Int(IntTy { width, .. }) => Some(size_for_width(*width)),
-            Ty::BitString(width) => Some(size_for_width(*width)),
-            Ty::Real(RealTy::Real) => Some(stc_lexer::DirectSize::Dword),
-            Ty::Real(RealTy::LReal) => Some(stc_lexer::DirectSize::Lword),
-            Ty::Char(CharTy::Char) => Some(stc_lexer::DirectSize::Byte),
-            Ty::Char(CharTy::WChar) => Some(stc_lexer::DirectSize::Word),
-            Ty::Char(CharTy::UChar) => Some(stc_lexer::DirectSize::Dword),
-            Ty::Time(_) | Ty::Date(_) => Some(stc_lexer::DirectSize::Lword),
-            _ => None,
-        }
+        self.hir.direct_width(ty).map(size_for_width)
     }
 }
 
@@ -2426,6 +2429,7 @@ fn direct_bit_range(address: &stc_hir::DirectAddress) -> Option<(stc_hir::Direct
 
 fn size_for_width(width: u8) -> stc_lexer::DirectSize {
     match width {
+        1 => stc_lexer::DirectSize::Bit,
         8 => stc_lexer::DirectSize::Byte,
         16 => stc_lexer::DirectSize::Word,
         32 => stc_lexer::DirectSize::Dword,

@@ -89,7 +89,7 @@ pub(crate) struct TypeSite {
 }
 
 /// One declared variable name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DeclId {
     Global(DefId),
     Field(FieldId),
@@ -229,6 +229,9 @@ pub(crate) struct Analyzer<'a> {
     pub entry_configuration: Option<DefId>,
     // Only untyped literal expressions can acquire a contextual type.
     contextual_literals: BTreeSet<ExprId>,
+    constant_declarations: BTreeSet<DeclId>,
+    // A CONSTANT external can give a mutable global a read-only local view.
+    constant_externals: BTreeSet<ExprId>,
     pub const_globals: BTreeMap<DefId, ConstValue>,
     pub const_in_progress: BTreeSet<DefId>,
 }
@@ -314,6 +317,8 @@ impl<'a> Analyzer<'a> {
             std_fbs: BTreeMap::new(),
             entry_configuration: None,
             contextual_literals: BTreeSet::new(),
+            constant_declarations: BTreeSet::new(),
+            constant_externals: BTreeSet::new(),
             const_globals: BTreeMap::new(),
             const_in_progress: BTreeSet::new(),
         };
