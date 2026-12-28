@@ -227,6 +227,8 @@ pub(crate) struct Analyzer<'a> {
     pub std_fns: BTreeMap<Symbol, Vec<StdFnId>>,
     pub std_fbs: BTreeMap<Symbol, DefId>,
     pub entry_configuration: Option<DefId>,
+    // Only untyped literal expressions can acquire a contextual type.
+    contextual_literals: BTreeSet<ExprId>,
     pub const_globals: BTreeMap<DefId, ConstValue>,
     pub const_in_progress: BTreeSet<DefId>,
 }
@@ -311,6 +313,7 @@ impl<'a> Analyzer<'a> {
             std_fns: BTreeMap::new(),
             std_fbs: BTreeMap::new(),
             entry_configuration: None,
+            contextual_literals: BTreeSet::new(),
             const_globals: BTreeMap::new(),
             const_in_progress: BTreeSet::new(),
         };

@@ -503,6 +503,7 @@ impl Analyzer<'_> {
         }
         let rhs_id = self.check_expr(ctx, &rhs, None);
         let rhs_ty = self.hir.expr(rhs_id).ty;
+        self.check_transfer_constant(rhs_id, place_ty, rhs.token_span());
         self.check_pointer_escape(place, rhs_id, span);
         self.check_class_handle_escape(place, rhs_id, span);
         let lhs_is_deref = matches!(
@@ -834,6 +835,48 @@ impl Analyzer<'_> {
         Some(value)
     }
 
+    fn check_transfer_constant(&mut self, value: ExprId, target: TyId, span: Span) {
+        let Ty::Int(int) = self.hir.types.get(self.scalar_base(target)) else {
+            return;
+        };
+        if self.hir.expr(value).ty == target {
+            return;
+        }
+        let Some(ConstValue::Int(n)) = self.fold_scalar_const(value) else {
+            return;
+        };
+        if !fits_int(n, int.signed, int.width) {
+            self.error(
+                crate::codes::CONST_FAILURE,
+                format!("constant {n} does not fit {}", self.type_name(target)),
+                span,
+            );
+        } else if !matches!(self.hir.expr(value).kind, ExprKindHir::Literal(_))
+            && let Ty::Named(def) = self.hir.types.get(target)
+            && let DefKind::Subrange { lower, upper, .. } = self.hir.def(*def).kind
+            && !(lower..=upper).contains(&n)
+        {
+            self.error(
+                crate::codes::CONST_FAILURE,
+                format!("constant {n} is outside the subrange bounds {lower}..{upper}"),
+                span,
+            );
+        }
+    }
+
+    fn check_for_operand(&mut self, ctx: &mut BodyCtx, expr: &Expr, ty: TyId) -> ExprId {
+        // Expected types alone do not coerce unary expressions and calls.
+        let value = self.check_expr(ctx, expr, None);
+        self.check_transfer_constant(value, ty, expr.token_span());
+        self.coerce_expr_to(
+            value,
+            ty,
+            false,
+            expr.token_span(),
+            crate::codes::TYPE_MISMATCH,
+        )
+    }
+
     fn check_for(&mut self, ctx: &mut BodyCtx, node: &ForStmt) -> StmtId {
         let span = node.token_span();
         let Some(variable) = node.variable() else {
@@ -849,19 +892,20 @@ impl Analyzer<'_> {
                 variable.token_span(),
             );
         }
+        self.check_place_writable(var, span);
         self.check_forbidden_control(ctx, var, span);
         let expressions = node.expressions();
         let start = expressions
             .first()
-            .map(|expr| self.check_expr(ctx, expr, Some(var_ty)))
+            .map(|expr| self.check_for_operand(ctx, expr, var_ty))
             .unwrap_or_else(|| self.alloc_error_expr(span));
         let end = expressions
             .get(1)
-            .map(|expr| self.check_expr(ctx, expr, Some(var_ty)))
+            .map(|expr| self.check_for_operand(ctx, expr, var_ty))
             .unwrap_or_else(|| self.alloc_error_expr(span));
         let step = expressions
             .get(2)
-            .map(|expr| self.check_expr(ctx, expr, Some(var_ty)))
+            .map(|expr| self.check_for_operand(ctx, expr, var_ty))
             .unwrap_or_else(|| {
                 let one = ConstValue::Int(1);
                 self.hir.alloc_expr(
@@ -1214,11 +1258,17 @@ impl Analyzer<'_> {
         }
         let expr = Expr::Literal(literal.clone());
         match self.eval_const_expr(&expr, expected, scope) {
-            Some((ty, value)) => self.hir.alloc_expr(
-                ExprKindHir::Literal(stc_hir::LiteralHir { value }),
-                ty,
-                span,
-            ),
+            Some((ty, value)) => {
+                let id = self.hir.alloc_expr(
+                    ExprKindHir::Literal(stc_hir::LiteralHir { value }),
+                    ty,
+                    span,
+                );
+                if Self::contextual_literal(literal) {
+                    self.contextual_literals.insert(id);
+                }
+                id
+            }
             None => self.alloc_error_expr(span),
         }
     }
@@ -3636,6 +3686,7 @@ impl Analyzer<'_> {
                             span: prepared.span,
                         });
                     } else {
+                        self.check_transfer_constant(value_id, formal.ty, prepared.span);
                         let value = self.coerce_expr_to(
                             value_id,
                             formal.ty,
@@ -4501,6 +4552,9 @@ impl Analyzer<'_> {
     }
 
     fn literal_can_adapt(&self, id: ExprId, target: TyId) -> bool {
+        if !self.contextual_literals.contains(&id) {
+            return false;
+        }
         let ExprKindHir::Literal(literal) = &self.hir.expr(id).kind else {
             return false;
         };
@@ -5354,6 +5408,9 @@ impl Analyzer<'_> {
     }
 
     fn adapt_literal(&mut self, id: ExprId, target: TyId) -> bool {
+        if !self.contextual_literals.contains(&id) {
+            return false;
+        }
         let ExprKindHir::Literal(literal) = self.hir.expr(id).kind.clone() else {
             return false;
         };
@@ -5726,37 +5783,49 @@ impl Analyzer<'_> {
         }
     }
 
-    /// Folds a checked task attribute into a scalar HIR constant (D-088).
-    fn fold_task_const(&self, id: ExprId) -> Option<ConstValue> {
-        match &self.hir.expr(id).kind {
-            ExprKindHir::Literal(literal) => Some(literal.value.clone()),
-            ExprKindHir::Place(PlaceHir::Global(def)) => self.const_globals.get(def).cloned(),
-            ExprKindHir::Cast { operand, to, .. } => {
-                let value = self.fold_task_const(*operand)?;
-                fold_cast_const(&value, self.hir.types.get(*to))
-            }
-            ExprKindHir::Unary { op, operand } => {
-                let value = self.fold_task_const(*operand)?;
-                match (op, value) {
-                    (UnOp::Plus, value) => Some(value),
-                    (UnOp::Neg, ConstValue::Int(value)) => {
-                        Some(ConstValue::Int(value.checked_neg()?))
+    /// Evaluate checked scalar constants for task attributes and transfers.
+    /// Use a work list because assignment RHS trees can be deeply nested.
+    fn fold_scalar_const(&self, id: ExprId) -> Option<ConstValue> {
+        let mut work = vec![(id, false)];
+        let mut values = Vec::new();
+        while let Some((id, ready)) = work.pop() {
+            let kind = &self.hir.expr(id).kind;
+            if !ready {
+                match kind {
+                    ExprKindHir::Cast { operand, .. } | ExprKindHir::Unary { operand, .. } => {
+                        work.extend([(id, true), (*operand, false)]);
+                        continue;
                     }
-                    (UnOp::Neg, ConstValue::Real(value)) => Some(ConstValue::Real(-value)),
-                    (UnOp::Neg, ConstValue::Time(value)) => {
-                        Some(ConstValue::Time(value.checked_neg()?))
+                    ExprKindHir::Binary { lhs, rhs, .. } => {
+                        work.extend([(id, true), (*rhs, false), (*lhs, false)]);
+                        continue;
                     }
-                    (UnOp::Not, ConstValue::Bool(value)) => Some(ConstValue::Bool(!value)),
-                    _ => None,
+                    _ => {}
                 }
             }
-            ExprKindHir::Binary { op, lhs, rhs } => {
-                let lhs = self.fold_task_const(*lhs)?;
-                let rhs = self.fold_task_const(*rhs)?;
-                fold_binary_const(*op, &lhs, &rhs)
-            }
-            _ => None,
+            let result = match kind {
+                ExprKindHir::Literal(literal) => literal.value.clone(),
+                ExprKindHir::Place(PlaceHir::Global(def)) => self.const_globals.get(def)?.clone(),
+                ExprKindHir::Cast { to, .. } => {
+                    fold_cast_const(&values.pop()?, self.hir.types.get(*to))?
+                }
+                ExprKindHir::Unary { op, .. } => match (op, values.pop()?) {
+                    (UnOp::Plus, v) => v,
+                    (UnOp::Neg, ConstValue::Int(v)) => ConstValue::Int(v.checked_neg()?),
+                    (UnOp::Neg, ConstValue::Real(v)) => ConstValue::Real(-v),
+                    (UnOp::Neg, ConstValue::Time(v)) => ConstValue::Time(v.checked_neg()?),
+                    (UnOp::Not, ConstValue::Bool(v)) => ConstValue::Bool(!v),
+                    _ => return None,
+                },
+                ExprKindHir::Binary { op, .. } => {
+                    let rhs = values.pop()?;
+                    fold_binary_const(*op, &values.pop()?, &rhs)?
+                }
+                _ => return None,
+            };
+            values.push(result);
         }
+        values.pop()
     }
 
     fn is_constant_expr(&self, id: ExprId) -> bool {
@@ -5820,15 +5889,15 @@ impl Analyzer<'_> {
                 if let Some(value) = priority {
                     self.check_task_value(value, TaskKind::Priority, task.token_span());
                 }
-                let single_value = single.and_then(|id| match self.fold_task_const(id) {
+                let single_value = single.and_then(|id| match self.fold_scalar_const(id) {
                     Some(ConstValue::Bool(value)) => Some(value),
                     _ => None,
                 });
-                let interval_ns = interval.and_then(|id| match self.fold_task_const(id) {
+                let interval_ns = interval.and_then(|id| match self.fold_scalar_const(id) {
                     Some(ConstValue::Time(value) | ConstValue::Int(value)) => Some(value),
                     _ => None,
                 });
-                let priority_value = priority.and_then(|id| match self.fold_task_const(id) {
+                let priority_value = priority.and_then(|id| match self.fold_scalar_const(id) {
                     Some(
                         ConstValue::Int(value)
                         | ConstValue::Time(value)
@@ -6270,54 +6339,42 @@ impl Analyzer<'_> {
             let output = element
                 .operator()
                 .is_some_and(|token| token.kind() == stc_syntax::SyntaxKind::PunctOutputAssign);
-            let target_id = self.check_config_value(target, site.def, Some(def), true);
-            let source_id = self.check_config_value(source, site.def, Some(def), false);
-            if let (Some(target_id), Some(source_id)) = (target_id, source_id) {
-                let target_ty = self.hir.expr(target_id).ty;
-                let source_ty = self.hir.expr(source_id).ty;
-                let direction = match &self.hir.expr(target_id).kind {
-                    ExprKindHir::Place(PlaceHir::Field { field, .. }) => {
-                        self.hir.field(*field).direction()
-                    }
-                    _ => None,
-                };
-                if output && direction == Some(ArgDirection::Input) {
-                    self.error(
-                        crate::codes::CONFIG_ERROR,
-                        "`=>` cannot bind a program input",
-                        element.token_span(),
-                    );
-                }
-                if !output && direction == Some(ArgDirection::Output) {
-                    self.error(
-                        crate::codes::CONFIG_ERROR,
-                        "`:=` cannot bind a program output; use `=>`",
-                        element.token_span(),
-                    );
-                }
-                let compatible = if output {
-                    self.can_assign(source_ty, target_ty)
-                } else {
-                    self.can_assign(target_ty, source_ty)
-                };
-                if compatible == Conv::No {
-                    self.error(
-                        crate::codes::TYPE_MISMATCH,
-                        format!(
-                            "binding type `{}` does not match `{}`",
-                            self.type_name(source_ty),
-                            self.type_name(target_ty)
-                        ),
-                        element.token_span(),
-                    );
-                }
-                bindings.push(stc_hir::BindingHir {
-                    target: target_id,
-                    source: source_id,
-                    output,
-                    span: element.token_span(),
-                });
+            let mut ctx = BodyCtx::namespace(site.def);
+            ctx.owner = Some(def);
+            ctx.this_ty = Some(self.hir.types.intern(Ty::Named(def)));
+            let formal = self.check_place(&mut ctx, target, target.token_span());
+            if !self.hir.program_formal_matches(def, formal, output) {
+                self.error(
+                    crate::codes::CONFIG_ERROR,
+                    if output {
+                        "`=>` requires a PROGRAM output"
+                    } else {
+                        "`:=` requires a PROGRAM input"
+                    },
+                    target.token_span(),
+                );
             }
+            let (place, value) = if output {
+                (
+                    self.check_place(&mut ctx, source, source.token_span()),
+                    formal,
+                )
+            } else {
+                (formal, self.check_expr(&mut ctx, source, None))
+            };
+            self.check_place_writable(place, self.hir.expr(place).span);
+            let ty = self.hir.expr(place).ty;
+            let span = self.hir.expr(value).span;
+            if !output {
+                self.check_transfer_constant(value, ty, span);
+            }
+            let value = self.coerce_expr_to(value, ty, false, span, codes::TYPE_MISMATCH);
+            bindings.push(stc_hir::BindingHir {
+                target: if output { value } else { place },
+                source: if output { place } else { value },
+                output,
+                span: element.token_span(),
+            });
         }
         Some(stc_hir::ProgramInstanceHir {
             name: instance_symbol,
@@ -6326,21 +6383,6 @@ impl Analyzer<'_> {
             bindings,
             span,
         })
-    }
-
-    fn check_config_value(
-        &mut self,
-        expr: &Expr,
-        ns: DefId,
-        program: Option<DefId>,
-        _target: bool,
-    ) -> Option<ExprId> {
-        let mut ctx = BodyCtx::namespace(ns);
-        if let Some(program) = program {
-            ctx.owner = Some(program);
-            ctx.this_ty = Some(self.hir.types.intern(Ty::Named(program)));
-        }
-        Some(self.check_expr(&mut ctx, expr, None))
     }
 }
 

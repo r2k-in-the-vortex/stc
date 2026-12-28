@@ -84,7 +84,7 @@ impl HirCrate {
         })
     }
 
-    fn writable_type(&self, mut id: ExprId) -> Option<TyId> {
+    pub(crate) fn writable_type(&self, mut id: ExprId) -> Option<TyId> {
         let ty = self.expr(id).ty;
         if ty == self.types.error() {
             return None;

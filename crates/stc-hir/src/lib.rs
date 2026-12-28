@@ -11,7 +11,9 @@ mod core_dump;
 mod dump;
 mod hir;
 mod id;
+mod implicit_transfer;
 mod interner;
+mod program_transfer;
 mod transfer;
 mod ty;
 

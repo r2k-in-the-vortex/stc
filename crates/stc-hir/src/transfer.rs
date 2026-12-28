@@ -398,6 +398,8 @@ impl HirCrate {
                 return Err(format!("invalid named type definition {}", def.raw()));
             }
         }
+        self.check_program_transfers()?;
+        self.check_implicit_transfers()?;
         for (index, stmt) in self.stmts.iter().enumerate() {
             if let StmtKindHir::Assign { place, value } = stmt.kind {
                 self.check_assignment(place, value)

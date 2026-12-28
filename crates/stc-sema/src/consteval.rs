@@ -68,7 +68,29 @@ impl Analyzer<'_> {
         };
         match result {
             Some((ty, value)) => match expected {
-                Some(expected) => self.adapt_const(expected, ty, value, span),
+                Some(expected) => {
+                    // A type prefix fixes the source type even when the payload
+                    // would fit a different literal type at the destination.
+                    if let Expr::Literal(literal) = expr
+                        && !Self::contextual_literal(literal)
+                        && matches!(
+                            self.can_assign(expected, ty),
+                            crate::types::Conv::Explicit | crate::types::Conv::No
+                        )
+                    {
+                        self.error(
+                            crate::codes::TYPE_MISMATCH,
+                            format!(
+                                "cannot implicitly convert typed literal {} to {}",
+                                self.type_name(ty),
+                                self.type_name(expected)
+                            ),
+                            span,
+                        );
+                        return None;
+                    }
+                    self.adapt_const(expected, ty, value, span)
+                }
                 None => Some((ty, value)),
             },
             None => None,
@@ -109,6 +131,15 @@ impl Analyzer<'_> {
         let inner = paren.inner()?;
         let (ty, value) = self.eval_const_expr(&inner, expected, ns)?;
         Some((ty, value))
+    }
+
+    /// A written type prefix binds even if the payload fits another type.
+    pub(crate) fn contextual_literal(literal: &LiteralExpr) -> bool {
+        literal.token().is_some_and(|token| match token.literal() {
+            Some(Literal::Numeric(_)) => true,
+            Some(Literal::String(s)) => token.text().starts_with(s.delimiter),
+            _ => false,
+        })
     }
 
     fn eval_literal(
@@ -1198,7 +1229,7 @@ impl Analyzer<'_> {
                     );
                     return None;
                 }
-                Some((expected_base, ConstValue::Int(*value)))
+                Some((expected, ConstValue::Int(*value)))
             }
             (Ty::BitString(width), Ty::Int(_), ConstValue::Int(value)) => {
                 if !fits_int(*value, false, width) {
@@ -1249,7 +1280,10 @@ impl Analyzer<'_> {
                 ))
             }
             _ => {
-                if self.can_assign(expected, ty) != crate::types::Conv::No {
+                if matches!(
+                    self.can_assign(expected, ty),
+                    crate::types::Conv::Exact | crate::types::Conv::Implicit
+                ) {
                     Some((expected, value))
                 } else {
                     self.error(
