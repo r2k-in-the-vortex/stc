@@ -3,8 +3,8 @@
 ## Status and delivery
 
 Owner approved Q1–Q9 as recommended on 2026-12-22 and authorized Phase 1.
-See D-300 and D-301. Phases 1 and 2 accepted with owner waivers.
-Phase 3 implemented, pending CI review. Later implementation phases remain separate. The Lean branch stays on hold.
+See D-300 and D-301. Phases 1 through 3 accepted with owner waivers.
+Phase 4 in progress. Later implementation phases remain separate. The Lean branch stays on hold.
 
 - Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
   fetch, `origin/WL-7` was one commit behind (`3b565c7`). No base changes.
@@ -430,7 +430,8 @@ external side of a connection.
 **CI evidence.** At `dac3368`, all 44 jobs that started passed, including
 both macOS compiler suites, Lean proofs and Rust coverage. GitHub marked
 the run failed because the [macOS ARM64 VS Code smoke job](https://github.com/r2k-in-the-vortex/stc/actions/runs/52235804991/job/161533942526)
-could not acquire a hosted runner. It ran zero steps.
+could not acquire a hosted runner. It ran zero steps. The owner waived
+this runner shortage for Phase 3 on 2026-12-28.
 
 ### 4. Enforce alias and aggregate semantics
 
@@ -496,7 +497,7 @@ No Lean application tooling is required to build the WL-7 fix.
 | 0 | Accepted with owner waiver | 2026-12-22 | `938f0ec` | [51178489345](https://github.com/r2k-in-the-vortex/stc/actions/runs/51178489345) |
 | 1 | Accepted with owner waiver | 2026-12-22 | `709bb10` | [51214460814](https://github.com/r2k-in-the-vortex/stc/actions/runs/51214460814) |
 | 2 | Accepted with owner waiver | 2026-12-26 | `1f07e37` | [51990001862](https://github.com/r2k-in-the-vortex/stc/actions/runs/51990001862) |
-| 3 | Pending CI review | — | `dac3368` | [52235804991](https://github.com/r2k-in-the-vortex/stc/actions/runs/52235804991) |
-| 4 | Aliases and aggregates | — | — | — |
+| 3 | Accepted with owner waiver | 2026-12-28 | `dac3368` | [52235804991](https://github.com/r2k-in-the-vortex/stc/actions/runs/52235804991) |
+| 4 | Aliases and aggregates in progress | — | — | — |
 | 5 | Enforcement and matrix | — | — | — |
 | 6 | Verification and handoff | — | — | — |
