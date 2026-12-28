@@ -23,6 +23,22 @@ impl OutputAddress {
 }
 
 impl Lowerer<'_> {
+    /// An alias needs independently addressable storage, including whole
+    /// process-image values. Packed bits cannot be passed as pointers.
+    pub(crate) fn alias_address(
+        &mut self,
+        f: &mut Function,
+        info: &BodyInfo,
+        id: ExprId,
+    ) -> Res<Value> {
+        let addr = self.output_address(f, info, id)?;
+        let kind = self.types.scalar_kind(addr.ty, self.hir.expr(id).span)?;
+        if addr.bit.is_some() || (addr.pointer.direct.is_some() && kind == ScalarKind::Bool) {
+            return Err(CodegenError::internal("packed bit passed as VAR_IN_OUT"));
+        }
+        Ok(addr.pointer.pointer)
+    }
+
     pub(crate) fn output_address(
         &mut self,
         f: &mut Function,

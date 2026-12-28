@@ -4042,3 +4042,58 @@ fn assignment_attempts_and_object_references_run_under_a_c_harness() {
         "object_attempts_harness",
     );
 }
+
+#[test]
+fn fb_inout_alias_visibility() {
+    let source = r#"
+TYPE Pair : STRUCT X : DINT; Y : DINT; END_STRUCT; END_TYPE
+VAR_GLOBAL
+  TestWide : DINT := 65536; Observed : DINT; Other : DINT;
+  P : Pair; Previous : DINT; Current : DINT; Calls : DINT; FirstRead : DINT;
+END_VAR
+FUNCTION_BLOCK SetValue
+VAR_IN_OUT V : DINT; Witness : DINT; END_VAR
+METHOD PUBLIC ReadWitness : DINT
+  ReadWitness := Witness;
+END_METHOD
+  V := -2;
+  Observed := THIS.ReadWitness();
+  Other := TestWide;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK MovePair
+VAR_IN_OUT A : Pair; END_VAR
+VAR_INPUT N : DINT; END_VAR
+  A.X := N;
+  A.Y := P.X;
+END_FUNCTION_BLOCK
+FUNCTION NextIndex : DINT
+  Calls := Calls + 1;
+  NextIndex := 1;
+END_FUNCTION
+PROGRAM Main
+VAR fb : SetValue; mover : MovePair; arr : ARRAY[1..2] OF DINT; END_VAR
+  fb(V := TestWide, Witness := TestWide);
+  FirstRead := Observed;
+  mover(A := P, N := 23);
+  Previous := P.Y;
+  mover(A := P, N := 42);
+  Current := P.Y;
+  fb(V := arr[NextIndex()], Witness := arr[1]);
+END_PROGRAM
+"#;
+    for release in [false, true] {
+        let (snap, _) = run_transfer("alias", source, false, release);
+        check_transfer(
+            &snap,
+            &[
+                ("TESTWIDE", "-2"),
+                ("OBSERVED", "-2"),
+                ("OTHER", "-2"),
+                ("FIRSTREAD", "-2"),
+                ("PREVIOUS", "23"),
+                ("CURRENT", "42"),
+                ("CALLS", "1"),
+            ],
+        );
+    }
+}

@@ -89,7 +89,7 @@ impl Lowerer<'_> {
             return Err(CodegenError::internal("callee is not a method"));
         };
         let handle = self.object_receiver(f, info, receiver, span)?;
-        let table = Self::object_table_pointer(f, &handle);
+        let table = self.receiver_table(f, info, receiver, &handle);
         let slot = self.method_slot(owner, def)?;
         self.lower_callable(
             f,
@@ -123,7 +123,7 @@ impl Lowerer<'_> {
             return Err(CodegenError::internal("callee is not a method"));
         };
         let handle = self.object_receiver(f, info, receiver, span)?;
-        let table = Self::object_table_pointer(f, &handle);
+        let table = self.receiver_table(f, info, receiver, &handle);
         self.lower_callable(
             f,
             info,

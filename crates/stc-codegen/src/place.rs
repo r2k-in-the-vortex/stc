@@ -351,7 +351,12 @@ impl Lowerer<'_> {
                     if self.types.named(*owner)?.is_class() {
                         Cursor::ClassValue { ty, handle }
                     } else {
-                        let table = Self::object_table_pointer(f, &handle);
+                        let table = info
+                            .fields
+                            .as_ref()
+                            .ok_or_else(|| CodegenError::internal("FB body has no field table"))?
+                            .pointer
+                            .clone();
                         Cursor::Object {
                             object: ObjectRef {
                                 def: *owner,
@@ -1004,6 +1009,71 @@ impl Lowerer<'_> {
                 "a leaf path cannot continue through a resolved value",
             )),
         }
+    }
+
+    /// Capture the actual once, even when one formal spans several roots.
+    pub(crate) fn bind_fb_alias(
+        &mut self,
+        f: &mut Function,
+        info: &BodyInfo,
+        table: &Value,
+        def: DefId,
+        field: FieldId,
+        actual: ExprId,
+    ) -> Res<()> {
+        let ty = self.hir.expr(actual).ty;
+        let layout = self
+            .objects
+            .get(&def)
+            .cloned()
+            .ok_or_else(|| CodegenError::internal("FB has no leaf layout"))?;
+        let cursor = if self.types.facts(ty)?.scalar().is_some() {
+            let pointer = self.alias_address(f, info, actual)?;
+            Cursor::Contiguous {
+                ty,
+                pointer,
+                direct: None,
+                dim: 0,
+            }
+        } else if let Some(pointer) = self.pointer_place_address(f, info, actual)? {
+            Cursor::Contiguous {
+                ty,
+                pointer,
+                direct: None,
+                dim: 0,
+            }
+        } else {
+            let path = self
+                .collect_place(actual)
+                .ok_or_else(|| CodegenError::internal("FB alias requires a place"))?;
+            self.walk_place_cursor(f, info, &path)?
+                .ok_or_else(|| CodegenError::internal("FB alias has no storage"))?
+        };
+        let mut bound = false;
+        for (index, leaf) in layout.leaves.iter().enumerate() {
+            let Some(rest) = leaf.segments.strip_prefix(&[RootSegment::Field(field)]) else {
+                continue;
+            };
+            let pointer = match &cursor {
+                Cursor::ClassSlot { slot, .. } if rest.is_empty() => slot.clone(),
+                Cursor::Leaf { pointer, .. } if rest.is_empty() => pointer.clone(),
+                Cursor::FbRecord { record, .. } => {
+                    let ordinals = self.object_ordinals_for(self.object_def(ty)?)?;
+                    let source = Self::object_table_pointer(f, record);
+                    Self::table_value_pointer(f, &source, &ordinals, rest)?
+                }
+                _ => {
+                    self.cursor_leaf_pointer(f, info, &cursor, rest, leaf.class_handle.is_some())?
+                        .pointer
+                }
+            };
+            self.write_record_entry_cursor(f, table, index, &pointer);
+            bound = true;
+        }
+        if !bound {
+            return Err(CodegenError::internal("FB alias has no field leaves"));
+        }
+        Ok(())
     }
 
     /// Builds a class/FB record over a contiguous instance.
@@ -3080,7 +3150,8 @@ impl Lowerer<'_> {
             });
         }
         let storage = self.types.llvm_storage(ty)?;
-        Ok(f.load(storage, &source.pointer, None))
+        // An indirect alias may name a byte-aligned process-image word.
+        Ok(f.load(storage, &source.pointer, Some(1)))
     }
 
     pub(crate) fn write_leaf(
@@ -3119,7 +3190,8 @@ impl Lowerer<'_> {
             }
             return Ok(());
         }
-        f.store(&value, &destination.pointer, None);
+        // The caller may have supplied byte-aligned image storage.
+        f.store(&value, &destination.pointer, Some(1));
         Ok(())
     }
 

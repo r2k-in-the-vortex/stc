@@ -121,6 +121,27 @@ impl Lowerer<'_> {
         self.write_place_path(f, info, path, value)
     }
 
+    /// THIS and SUPER retain the active invocation's aliases across calls.
+    pub(crate) fn receiver_table(
+        &self,
+        f: &mut Function,
+        info: &BodyInfo,
+        receiver: ExprId,
+        record: &Value,
+    ) -> Value {
+        if let Some(PlacePath {
+            base: crate::place::PlaceBase::This(_),
+            steps,
+            ..
+        }) = self.collect_place(receiver)
+            && steps.is_empty()
+            && let Some(fields) = &info.fields
+        {
+            return fields.pointer.clone();
+        }
+        Self::object_table_pointer(f, record)
+    }
+
     /// Lowers an FB invocation (`instance(...)` or `SUPER(...)`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn lower_fb_call(
@@ -134,14 +155,24 @@ impl Lowerer<'_> {
         span: Span,
     ) -> Res<Option<Value>> {
         let record = self.object_receiver(f, info, instance, span)?;
-        let table = Self::object_table_pointer(f, &record);
+        let mut table = self.receiver_table(f, info, instance, &record);
+        let ordinals = self.object_ordinals_for(def)?;
+        if args.iter().any(|arg| arg.direction == ArgDirection::InOut) {
+            // Overlay only the leaf pointers for this invocation. The persistent
+            // record keeps its identity and cannot retain dangling stack addresses
+            // on return or trap.
+            let local = f.alloca_typed(&format!("[{} x ptr]", ordinals.len()));
+            self.ensure_memcpy();
+            f.memcpy(&local, &table, &Value::int(64, ordinals.len() as i128 * 8));
+            table = local;
+        }
         // Use the captured record for every field. Re-walking the caller's
         // path would evaluate an indexed receiver again for each argument.
         let mut receiver = info.clone();
         receiver.handle = Some(record.clone());
         receiver.fields = Some(crate::expr::FieldAccess {
             pointer: table.clone(),
-            ordinals: self.object_ordinals_for(def)?,
+            ordinals,
             direct: std::collections::BTreeMap::new(),
         });
         let path = PlacePath {
@@ -160,6 +191,10 @@ impl Lowerer<'_> {
             let value_expr = arg
                 .value
                 .ok_or_else(|| CodegenError::internal("FB input argument has no value"))?;
+            if arg.direction == ArgDirection::InOut {
+                self.bind_fb_alias(f, info, &table, def, field, value_expr)?;
+                continue;
+            }
             let value = self.lower_expr(f, info, value_expr)?;
             let field_path = self.field_path(&path, field, span);
             self.write_object_field(f, &receiver, &field_path, value)?;
