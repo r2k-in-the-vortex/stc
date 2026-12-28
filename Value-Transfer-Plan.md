@@ -447,6 +447,49 @@ write/read controls, capacity and overlapping-copy cases, and negative
 binding diagnostics with source spans. Demonstrate preservation of existing
 reference, object, retain and online-change behavior.
 
+**Local progress (2026-12-28).** FB bodies and calls through THIS use an
+invocation-local table of actual leaf addresses. The persistent record
+keeps its identity and layout. Rebuild callers and bodies together.
+Native tests cover two aliases, an indexed binding, a method, a split
+structure, whole-word mapped aliases, a shared input and in-out actual,
+string capacity and interleaved dotted initializers. Existing restrictions
+on persistent conformant-array descriptors still apply.
+
+**Open owner decision (§7).** A split global can supply independent leaf
+addresses to an FB. A FUNCTION or METHOD taking an ordinary structure
+expects one contiguous pointer. The current temporary delays visibility
+until return. This native reproduction reads 65536 instead of −2.
+
+```iecst
+TYPE Pair : STRUCT X : DINT; Y : DINT; END_STRUCT; END_TYPE
+VAR_GLOBAL P : Pair; Observed : DINT; AfterCall : DINT; END_VAR
+FUNCTION Update : BOOL
+VAR_IN_OUT A : Pair; END_VAR
+  A.X := -2;
+  Observed := P.X;
+  Update := TRUE;
+END_FUNCTION
+PROGRAM Main
+VAR ok : BOOL; END_VAR
+  P.X := 65536;
+  ok := Update(P);
+  AfterCall := P.X;
+END_PROGRAM
+```
+
+The one-cycle snapshot gave Observed = 65536, AfterCall = −2 and P.X = −2.
+The call returned successfully and copied both fields back.
+
+Rejecting the binding would affect the existing Bump(bp) execution
+fixture. Preserving it with immediate visibility requires a way to pass
+multiple addresses. Keep the public ABI unchanged pending owner direction.
+
+**Local verification.** 373 HIR, semantic and codegen tests and 40 execution
+tests passed. Two online watch tests missed their initial baseline and
+the hello project CounterCounts test timed out during concurrent builds.
+All 17 online and four project tests passed on a serial rerun. Record
+these intermittent timeouts for owner review under §7.
+
 ### 5. Close remaining bypasses and run the matrix
 
 **Goal and work.** Make validation unconditional across migrated routes.
