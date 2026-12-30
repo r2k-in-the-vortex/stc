@@ -238,8 +238,10 @@ D-147 and D-211 and the [calling convention](specification/Architecture/Architec
    valid alias at every ST boundary and a destination-aware codegen check
    before emission. Reject malformed HIR even in release mode. Preserve
    public ABI, artifact formats, layout and online-change contracts.
-   Test mixed-version behavior and require rebuilding affected callers.
-   Escalate any unavoidable ABI or schema change before implementing it.
+   Rebuild callers and callees together. Verify online change and rollback
+   within one compiler version. Cross-version online change is unsupported.
+   D-304 permits the internal aggregate passing change. Escalate any
+   further ABI or schema change before implementing it.
 7. **Evidence.** Require an independently specified conversion matrix,
    targeted native debug and optimized runs, negative HIR tests and
    regression coverage of every transfer path. Keep a fast representative
@@ -455,7 +457,7 @@ structure, whole-word mapped aliases, a shared input and in-out actual,
 string capacity and interleaved dotted initializers. Existing restrictions
 on persistent conformant-array descriptors still apply.
 
-**Open owner decision (§7).** A split global can supply independent leaf
+**Regression before D-304.** A split global can supply independent leaf
 addresses to an FB. A FUNCTION or METHOD taking an ordinary structure
 expects one contiguous pointer. The current temporary delays visibility
 until return. This native reproduction reads 65536 instead of −2.
@@ -480,15 +482,52 @@ END_PROGRAM
 The one-cycle snapshot gave Observed = 65536, AfterCall = −2 and P.X = −2.
 The call returned successfully and copied both fields back.
 
-Rejecting the binding would affect the existing Bump(bp) execution
-fixture. Preserving it with immediate visibility requires a way to pass
-multiple addresses. Keep the public ABI unchanged pending owner direction.
+**Owner decision D-304 (2026-12-29).** Approved Q1–4 and Q6. Q5 resolved
+by excluding cross-version online change. Preserve the existing `Bump(bp)`
+call and demonstrate that both reads in the reproduction above give −2.
+Also write P.Y through the global during the call and prove it survives.
+
+#### 4a. Share alias resolution
+
+Use one storage identity rule for every applicable POU (Q1). Generalize
+the FB leaf binding and place cursors. Use a call-local descriptor with
+a contiguous base or a leaf table for potentially split aggregates (Q2).
+Keep single-root pointers, conformant bounds and object conventions.
+Test two aliases, indexed actuals evaluated once and trap lifetime.
+
+#### 4b. Pass aggregate aliases to functions and methods
+
+Change the compiler-internal calling convention for affected parameters
+(Q3). Bind directly to caller storage, forward descriptors through nested
+calls and remove delayed copy-back for aliases. Preserve the public ABI,
+artifact formats, persistent layout and retain storage. Run the regression
+above on contiguous and split actuals in debug and optimized builds.
+
+#### 4c. Check addressability across calls
+
+Propagate whole-object address requirements through forwarding, overrides,
+SUPER and interface dispatch (Q4). Diagnose a split actual at its source
+when an operation such as ADR or REF requires a contiguous object. Keep
+addressable leaves usable subject to lifetime and permission checks.
+Exercise dynamic indexing, nested structures and debugger inspection.
+
+#### 4d. Verify swaps, runtime cost and stack use
+
+Build both generations with the same compiler version (Q5). Check warm
+activation, preserved state, virtual dispatch and rollback after a trap.
+Compiler upgrades require a full rebuild and fresh deployment. No
+cross-version migration, compatibility shim or new version gate is planned.
+
+Benchmark generated ST and record stack usage (Q6). Compare scalar,
+contiguous, freshly assembled and forwarded split aliases across sizes.
+Include loops and nested calls to check for accumulating stack allocations.
+Report target, build flags and measurements separately from C prototypes.
 
 **Local verification.** 373 HIR, semantic and codegen tests and 40 execution
 tests passed. Two online watch tests missed their initial baseline and
 the hello project CounterCounts test timed out during concurrent builds.
-All 17 online and four project tests passed on a serial rerun. Record
-these intermittent timeouts for owner review under §7.
+All 17 online and four project tests passed on a serial rerun. The owner approved
+separate follow-up for these intermittent timeouts on 2026-12-29 (§7).
 
 ### 5. Close remaining bypasses and run the matrix
 
