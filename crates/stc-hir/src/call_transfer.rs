@@ -290,13 +290,7 @@ impl HirCrate {
     }
 
     fn definite_output(&self, callee: &CalleeHir, def: DefId, param: ParamId) -> bool {
-        let DefKind::Method {
-            owner,
-            params,
-            result,
-            ..
-        } = &self.def(def).kind
-        else {
+        let DefKind::Method { params, .. } = &self.def(def).kind else {
             return self.writes_output(def, param);
         };
         if matches!(callee, CalleeHir::SuperMethod { .. }) {
@@ -304,6 +298,25 @@ impl HirCrate {
         }
         let Some(index) = params.iter().position(|&p| p == param) else {
             return false;
+        };
+        let Some(targets) = self.method_targets(callee, def) else {
+            return false;
+        };
+        !targets.is_empty() && targets.into_iter().all(|m| {
+            matches!(&self.def(m).kind, DefKind::Method{params,..} if self.writes_output(m,params[index]))
+        })
+    }
+
+    /// Reachable virtual implementations, matching prototypes by signature.
+    pub(crate) fn method_targets(&self, callee: &CalleeHir, def: DefId) -> Option<BTreeSet<DefId>> {
+        let DefKind::Method {
+            owner,
+            params,
+            result,
+            ..
+        } = &self.def(def).kind
+        else {
+            return None;
         };
         let signature = |p: &ParamId| (self.param(*p).direction, self.param(*p).ty);
         let mut targets = BTreeSet::new();
@@ -329,29 +342,38 @@ impl HirCrate {
                     self.implements_interface(class, interface)
                 }
                 _ => {
+                    // An inherited method can be invoked on a more specific
+                    // receiver. Sibling overrides are unreachable in that case.
+                    let root = match *callee {
+                        CalleeHir::Method { receiver, .. } => {
+                            match self.types.get(self.expr(receiver).ty) {
+                                Ty::Named(id) => *id,
+                                _ => *owner,
+                            }
+                        }
+                        _ => *owner,
+                    };
                     let mut current = Some(class);
                     for _ in 0..self.defs.len() {
-                        if current == Some(*owner) {
+                        if current == Some(root) {
                             break;
                         }
                         let Some(id) = current else { break };
                         current = self.def(id).base();
                     }
-                    current == Some(*owner)
+                    current == Some(root)
                 }
             };
             if !reachable {
                 continue;
             }
-            let Some(method) = vtable.iter().copied().find(|&m| {
+            let method = vtable.iter().copied().find(|&m| {
                 self.def(m).name == self.def(def).name &&
                 matches!(&self.def(m).kind, DefKind::Method{params:other,result:r,..} if result==r && params.iter().map(signature).eq(other.iter().map(signature)))
-            }) else {return false};
+            })?;
             targets.insert(method);
         }
-        !targets.is_empty() && targets.into_iter().all(|m| {
-            matches!(&self.def(m).kind, DefKind::Method{params,..} if self.writes_output(m,params[index]))
-        })
+        Some(targets)
     }
 
     fn writes_output(&self, def: DefId, param: ParamId) -> bool {

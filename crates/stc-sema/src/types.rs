@@ -2179,45 +2179,6 @@ impl Analyzer<'_> {
         matches!(self.hir.types.get(ty), Ty::Ptr(_))
     }
 
-    /// Returns `true` when a persistent declaration of `ty` is one root.
-    ///
-    /// Mirrors the codegen root model (D-131): structs without `OVERLAP`
-    /// recurse per field; arrays recurse per element; objects are not roots.
-    pub(crate) fn is_single_root_ty(&self, ty: TyId) -> bool {
-        let mut current = ty;
-        let mut visited = BTreeSet::new();
-        loop {
-            if !visited.insert(current) {
-                return false;
-            }
-            match self.hir.types.get(current) {
-                Ty::Error
-                | Ty::Bool
-                | Ty::Int(_)
-                | Ty::Real(_)
-                | Ty::BitString(_)
-                | Ty::Time(_)
-                | Ty::Date(_)
-                | Ty::Char(_)
-                | Ty::String(_)
-                | Ty::Ref(_)
-                | Ty::Ptr(_)
-                | Ty::Null => return true,
-                Ty::Array(array) => current = array.element,
-                Ty::Named(def) => match &self.hir.defs[def.index()].kind {
-                    DefKind::Alias { target } => current = *target,
-                    DefKind::Struct { overlap, .. } => return *overlap,
-                    DefKind::Class { .. }
-                    | DefKind::Interface { .. }
-                    | DefKind::FunctionBlock { .. }
-                    | DefKind::Program { .. } => return false,
-                    _ => return true,
-                },
-                Ty::Generic(_) => return true,
-            }
-        }
-    }
-
     pub(crate) fn is_persistable(&self, ty: TyId) -> bool {
         let mut stack = vec![ty];
         let mut visited = BTreeSet::new();

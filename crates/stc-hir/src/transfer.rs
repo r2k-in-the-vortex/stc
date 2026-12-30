@@ -406,6 +406,11 @@ impl HirCrate {
         }
         self.check_program_transfers()?;
         self.check_implicit_transfers()?;
+        if let Some(span) = self.split_address_violations().first() {
+            return Err(format!(
+                "split aggregate requires a contiguous address at {span:?}"
+            ));
+        }
         for (index, stmt) in self.stmts.iter().enumerate() {
             if let StmtKindHir::Assign { place, value } | StmtKindHir::RefAssign { place, value } =
                 stmt.kind

@@ -361,6 +361,9 @@ impl<'a> Analyzer<'a> {
         // Definite assignment depends on bodies declared after the caller
         // and on all concrete implementations of dispatched methods.
         if !self.diags.has_errors() {
+            for span in self.hir.split_address_violations() {
+                self.diags.error(codes::REF_RULE, "ADR or REF requires a contiguous address, but this aggregate occupies separate storage roots", span);
+            }
             for expr in &self.hir.exprs {
                 if let stc_hir::ExprKindHir::Call { callee, args } = &expr.kind
                     && let Err((index, reason)) = self.hir.check_call_transfers(callee, args)

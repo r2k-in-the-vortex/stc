@@ -8,6 +8,7 @@
 
 mod alias_transfer;
 mod call_transfer;
+mod contiguity;
 mod core_dump;
 mod dump;
 mod hir;

@@ -2067,7 +2067,7 @@ impl Analyzer<'_> {
             );
             return self.alloc_error_expr(span);
         }
-        if self.place_is_persistent(target) && !self.is_single_root_ty(target_ty) {
+        if self.hir.is_split_place(target) {
             self.error(
                 crate::codes::REF_RULE,
                 "`ADR` of a split persistent aggregate has no stable storage; address a leaf or a transient value",
@@ -2257,7 +2257,7 @@ impl Analyzer<'_> {
             );
             return self.alloc_error_expr(span);
         }
-        if self.place_is_persistent(place) && !self.is_single_root_ty(ty) {
+        if self.place_is_persistent(place) && !self.hir.is_single_root_ty(ty) {
             self.error(
                 crate::codes::TYPE_INVALID_OPERAND,
                 "`SIZEOF` of a split persistent aggregate has no contiguous storage",
