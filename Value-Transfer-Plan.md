@@ -3,8 +3,8 @@
 ## Status and delivery
 
 Owner approved Q1–Q9 as recommended on 2026-12-22 and authorized Phase 1.
-See D-300 and D-301. Phases 1 through 3 accepted with owner waivers.
-Phase 4 in progress. Later implementation phases remain separate. The Lean branch stays on hold.
+See D-300 through D-304. Phases 1 through 4 accepted with owner waivers.
+Phase 5 has not started. The Lean branch stays on hold.
 
 - Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
   fetch, `origin/WL-7` was one commit behind (`3b565c7`). No base changes.
@@ -549,6 +549,24 @@ tests passed. Two online watch tests missed their initial baseline and
 the hello project CounterCounts test timed out during concurrent builds.
 All 17 online and four project tests passed on a serial rerun. The owner approved
 separate follow-up for these intermittent timeouts on 2026-12-29 (§7).
+
+**Accepted 2026-12-29** at `935c0ce`. The final local run passed 382 HIR,
+semantic and codegen tests, 42 execution tests and 22 module tests.
+The benchmark ran separately. Both reads in the reproduction returned
+−2 and the independent write of 42 survived. Same-version dispatch
+through a base class and interface observed 2, then 22 after activation.
+The trapping candidate rolled back to 22 and the next scan reached 42.
+Split parameters have no contiguous native debug address. Inspect the
+original storage roots. FB address checks conservatively include all
+methods that use the field.
+
+[CI run 52645897397](https://github.com/r2k-in-the-vortex/stc/actions/runs/52645897397)
+passed all 43 executed jobs, including the final CI check. GitHub reported
+failure after cancelling the macOS ARM64
+[release package](https://github.com/r2k-in-the-vortex/stc/actions/runs/52645897397/job/162919044151)
+and [VS Code smoke](https://github.com/r2k-in-the-vortex/stc/actions/runs/52645897397/job/162919468961)
+jobs. Both ran zero steps. GitHub confirmed hosted runner shortages for
+both jobs and the owner waived those shortages for Phase 4 only.
 
 ### 5. Close remaining bypasses and run the matrix
 
