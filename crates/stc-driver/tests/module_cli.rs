@@ -2610,3 +2610,192 @@ fn multi_task_scheduling_orders_due_work_and_latches_one_clock() {
     );
     assert_eq!(read_i64_host(&host, &manifest, "_ROOT::ET_LOW"), 10_000_000);
 }
+
+#[test]
+fn split_inout_dispatch_survives_activation_and_rollback() {
+    use stc_runtime::{CycleOutcome, Host, LoadMode, LoadOutcome, ManifestStore};
+    if clang().is_none() {
+        return;
+    }
+    let _guard = host_guard();
+    let directory = TestDir::new("alias_swap");
+    let source = r"
+TYPE Pair : STRUCT X : DINT; Y : DINT; END_STRUCT; END_TYPE
+VAR_GLOBAL P : Pair; Observed : DINT; END_VAR
+INTERFACE IChange
+METHOD Change : DINT VAR_IN_OUT A : Pair; END_VAR END_METHOD
+END_INTERFACE
+CLASS Base IMPLEMENTS IChange
+METHOD PUBLIC Change : DINT VAR_IN_OUT A : Pair; END_VAR
+  A.X := A.X + 1;
+  Change := P.X;
+END_METHOD
+END_CLASS
+CLASS Derived EXTENDS Base
+METHOD PUBLIC OVERRIDE Change : DINT VAR_IN_OUT A : Pair; END_VAR
+  Change := SUPER.Change(A);
+END_METHOD
+END_CLASS
+PROGRAM Main
+VAR obj : Derived; iface : IChange; parent : Base; END_VAR
+  iface := obj;
+  parent := obj;
+  Observed := parent.Change(P);
+  Observed := iface.Change(P);
+END_PROGRAM
+";
+    let platform = host_platform();
+    let mut host = Host::new(platform.clone(), ManifestStore::memory());
+    let mut previous = None;
+    for (name, op, expected) in [
+        ("alias1", "+ 1", 2),
+        ("alias2", "+ 10", 22),
+        ("alias3", "/ 0", 22),
+    ] {
+        let file = directory.source(name, &source.replace("+ 1", op));
+        let baseline = previous.map(|old| directory.path.join(format!("{old}.stc-got.bin")));
+        let extra = baseline
+            .as_ref()
+            .map(|p| vec!["--got-manifest", p.to_str().unwrap()])
+            .unwrap_or_default();
+        build_ok(&directory, &file, name, &extra);
+        let manifest = directory.manifest(name);
+        let observed = root_id(&manifest, "_ROOT::OBSERVED");
+        let x = root_id(&manifest, "_ROOT::P.X");
+        let load = host
+            .load(open_candidate(&directory, name, &platform), LoadMode::Auto)
+            .unwrap();
+        if previous.is_some() {
+            assert!(matches!(load, LoadOutcome::Prepared { .. }));
+            host.activate().unwrap();
+        } else {
+            assert!(matches!(load, LoadOutcome::ColdInstalled { .. }));
+        }
+        let outcome = host.cycle().unwrap();
+        assert_eq!(read_u32(&host, x), expected);
+        assert_eq!(read_u32(&host, observed), expected);
+        if name == "alias3" {
+            assert!(matches!(outcome, CycleOutcome::RolledBack { .. }));
+            assert_eq!(
+                host.active_build_id(),
+                Some(directory.manifest("alias2").header.build_id)
+            );
+            host.cycle().unwrap();
+            assert_eq!(read_u32(&host, observed), 42);
+        } else {
+            assert_eq!(host.active_build_id(), Some(manifest.header.build_id));
+        }
+        previous = Some(name);
+    }
+}
+
+/// D-304 informational benchmark. Run with --ignored --nocapture.
+/// Each timed scan performs 20,000 calls. Include the loop and GOT dispatch.
+#[test]
+#[ignore = "reports local release timing and Clang stack usage"]
+fn aggregate_alias_cost() {
+    use stc_runtime::{Host, LoadMode, ManifestStore};
+    let compiler = clang().expect("Clang required for stack reports");
+    let _guard = host_guard();
+    for n in [2, 16, 128] {
+        let directory = TestDir::new(&format!("alias_cost_{n}"));
+        let fields = (0..n).map(|i| format!("F{i} : DINT; ")).collect::<String>();
+        let source = format!(
+            r"
+TYPE Payload : STRUCT {fields} END_STRUCT; END_TYPE
+VAR_GLOBAL G : Payload; Mode : DINT; Observed : DINT; END_VAR
+FUNCTION ScalarStep : DINT
+VAR_IN_OUT X : DINT; END_VAR
+  X := X + 1;
+  ScalarStep := X;
+END_FUNCTION
+FUNCTION StepValue : DINT
+VAR_IN_OUT A : Payload; END_VAR
+  A.F0 := A.F0 + 1;
+  StepValue := A.F0;
+END_FUNCTION
+FUNCTION RunScalar : DINT
+VAR X, I : DINT; END_VAR
+  FOR I := 1 TO 20000 DO RunScalar := ScalarStep(X); END_FOR;
+END_FUNCTION
+FUNCTION RunLocal : DINT
+VAR L : Payload; I : DINT; END_VAR
+  FOR I := 1 TO 20000 DO RunLocal := StepValue(L); END_FOR;
+END_FUNCTION
+FUNCTION RunSplit : DINT
+VAR I : DINT; END_VAR
+  FOR I := 1 TO 20000 DO RunSplit := StepValue(G); END_FOR;
+END_FUNCTION
+FUNCTION RunForward : DINT
+VAR_IN_OUT A : Payload; END_VAR
+VAR I : DINT; END_VAR
+  FOR I := 1 TO 20000 DO RunForward := StepValue(A); END_FOR;
+END_FUNCTION
+PROGRAM Main
+  G.F0 := 0;
+  CASE Mode OF
+    0: Observed := RunScalar();
+    1: Observed := RunLocal();
+    2: Observed := RunSplit();
+    3: Observed := RunForward(G);
+  END_CASE;
+END_PROGRAM"
+        );
+        let file = directory.source("bench", &source);
+        build_ok(
+            &directory,
+            &file,
+            "bench",
+            &["--release", "--emit=module,ir"],
+        );
+        let manifest = directory.manifest("bench");
+        let platform = host_platform();
+        let mut host = Host::new(platform.clone(), ManifestStore::memory());
+        host.load(
+            open_candidate(&directory, "bench", &platform),
+            LoadMode::Auto,
+        )
+        .unwrap();
+        let observed = root_id(&manifest, "_ROOT::OBSERVED");
+        let selector = root_id(&manifest, "_ROOT::MODE");
+        for (mode, name) in ["scalar", "local", "split", "forward"].iter().enumerate() {
+            write_u32(&mut host, selector, u32::try_from(mode).unwrap());
+            let mut times = [0u128; 11];
+            host.cycle().unwrap();
+            for time in &mut times {
+                let start = std::time::Instant::now();
+                host.cycle().unwrap();
+                *time = start.elapsed().as_nanos();
+                assert_eq!(read_u32(&host, observed), 20000);
+            }
+            times.sort_unstable();
+            println!("{n} fields, {name}, median {} ns / 20000 calls", times[5]);
+        }
+        let output = Command::new(compiler)
+            .current_dir(&directory.path)
+            .args([
+                "-x",
+                "ir",
+                "-O2",
+                "-fstack-usage",
+                "-c",
+                "bench.ll",
+                "-o",
+                "bench.o",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = std::fs::read_to_string(directory.path.join("bench.su")).unwrap();
+        for line in report
+            .lines()
+            .filter(|s| s.contains("stc_fn__") || s.contains("stc_prog__"))
+        {
+            println!("{n} fields {line}");
+        }
+    }
+}
