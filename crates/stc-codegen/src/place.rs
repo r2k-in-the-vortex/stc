@@ -2715,7 +2715,7 @@ impl Lowerer<'_> {
         };
         match self.classify_cursor(f, info, &cursor)? {
             Some(PlaceValue::ClassSlot(slot)) => {
-                f.store(&value, &slot, Some(8));
+                f.store_payload(&IrType::Ptr, &value, &slot, Some(8));
                 Ok(())
             }
             Some(PlaceValue::ClassValue(_)) => Err(CodegenError::unsupported(
@@ -2735,7 +2735,12 @@ impl Lowerer<'_> {
                     Self::write_scalar(f, &resolved.pointer, kind, &value);
                     return Ok(());
                 }
-                f.store(&value, &resolved.pointer, None);
+                f.store_payload(
+                    &self.types.llvm_storage(path.ty)?,
+                    &value,
+                    &resolved.pointer,
+                    None,
+                );
                 Ok(())
             }
             None => self.split_cursor(f, info, &cursor, path.ty, &value),
@@ -2768,7 +2773,12 @@ impl Lowerer<'_> {
             };
             let value = self.read_leaf(f, &source, leaf.ty)?;
             let destination = self.aggregate_pointer(f, ty, &temp, &leaf.segments)?;
-            f.store(&value, &destination, None);
+            f.store_payload(
+                &self.types.llvm_storage(leaf.ty)?,
+                &value,
+                &destination,
+                None,
+            );
         }
         let _ = info;
         Ok(f.load(storage, &temp, None))
@@ -2792,7 +2802,7 @@ impl Lowerer<'_> {
         let storage = self.types.llvm_storage(ty)?;
         let table = Self::object_table_pointer(f, record);
         let temp = f.alloca(storage.clone());
-        f.store(value, &temp, None);
+        f.store_payload(&storage, value, &temp, None);
         for leaf in &leaves {
             let source = self.aggregate_pointer(f, ty, &temp, &leaf.segments)?;
             let value = f.load(self.types.llvm_storage(leaf.ty)?, &source, None);
@@ -2832,7 +2842,12 @@ impl Lowerer<'_> {
             )?;
             let value = self.read_leaf(f, &resolved, leaf.ty)?;
             let destination = self.aggregate_pointer(f, ty, &temp, &leaf.segments)?;
-            f.store(&value, &destination, None);
+            f.store_payload(
+                &self.types.llvm_storage(leaf.ty)?,
+                &value,
+                &destination,
+                None,
+            );
         }
         Ok(f.load(storage, &temp, None))
     }
@@ -2852,7 +2867,7 @@ impl Lowerer<'_> {
             .map_err(|error| error.with_span(Span::empty(stc_span::FileId::new(0), 0)))?;
         let storage = self.types.llvm_storage(ty)?;
         let temp = f.alloca(storage.clone());
-        f.store(value, &temp, None);
+        f.store_payload(&storage, value, &temp, None);
         for leaf in leaves {
             let source = self.aggregate_pointer(f, ty, &temp, &leaf.segments)?;
             let value = f.load(self.types.llvm_storage(leaf.ty)?, &source, None);
@@ -3029,12 +3044,17 @@ impl Lowerer<'_> {
                     "an aggregate direct variable has no M5 representation",
                 ));
             }
-            f.store(&value, &resolved.pointer, None);
+            f.store_payload(
+                &self.types.llvm_storage(path.ty)?,
+                &value,
+                &resolved.pointer,
+                None,
+            );
             return Ok(());
         }
         let storage = self.types.llvm_storage(path.ty)?;
         let temp = f.alloca(storage.clone());
-        f.store(&value, &temp, None);
+        f.store_payload(&storage, &value, &temp, None);
         self.split_place_from_temp(f, info, path, &temp)?;
         Ok(())
     }
@@ -3076,7 +3096,12 @@ impl Lowerer<'_> {
                 self.root_pointer_for_segments(f, info, &path.base, &segments, path.span)?;
             let value = self.read_leaf(f, &source, leaf.ty)?;
             let destination = self.aggregate_pointer(f, path.ty, temp, &leaf.segments)?;
-            f.store(&value, &destination, None);
+            f.store_payload(
+                &self.types.llvm_storage(leaf.ty)?,
+                &value,
+                &destination,
+                None,
+            );
         }
         Ok(())
     }
@@ -3258,6 +3283,9 @@ impl Lowerer<'_> {
             let kind = self
                 .types
                 .scalar_kind(ty, Span::empty(stc_span::FileId::new(0), 0))?;
+            if kind != crate::layout::ScalarKind::Bool || value.ty != IrType::Int(1) {
+                f.require_operand(&kind.storage(), &value);
+            }
             let bit = direct_bit(address, kind)?;
             if let Some(bit) = bit {
                 let raw = f.load(IrType::Int(8), &destination.pointer, Some(1));
@@ -3271,19 +3299,24 @@ impl Lowerer<'_> {
                 };
                 let set = f.select(&condition, &mask, &Value::int(8, 0));
                 let combined = f.binop("or", &cleared, &set);
-                f.store(&combined, &destination.pointer, Some(1));
+                f.store_payload(&IrType::Int(8), &combined, &destination.pointer, Some(1));
             } else {
                 let stored = if value.ty == IrType::Int(1) {
                     f.emit_value_cast("zext", &value, IrType::Int(8))
                 } else {
                     value
                 };
-                f.store(&stored, &destination.pointer, Some(1));
+                f.store_payload(&kind.storage(), &stored, &destination.pointer, Some(1));
             }
             return Ok(());
         }
         // The caller may have supplied byte-aligned image storage.
-        f.store(&value, &destination.pointer, Some(1));
+        f.store_payload(
+            &self.types.llvm_storage(ty)?,
+            &value,
+            &destination.pointer,
+            Some(1),
+        );
         Ok(())
     }
 
@@ -3550,6 +3583,7 @@ impl Lowerer<'_> {
         ty: TyId,
         value: Value,
     ) -> Res<()> {
+        self.check_subrange(f, ty, &value, Span::empty(stc_span::FileId::new(0), 0))?;
         let facts = self.types.facts(ty)?.clone();
         if let Some(kind) = facts.scalar() {
             if kind == crate::layout::ScalarKind::Bool {
@@ -3558,13 +3592,13 @@ impl Lowerer<'_> {
                 } else {
                     value
                 };
-                f.store(&stored, destination, None);
+                f.store_payload(&facts.llvm_storage, &stored, destination, None);
             } else {
-                f.store(&value, destination, None);
+                f.store_payload(&facts.llvm_storage, &value, destination, None);
             }
             return Ok(());
         }
-        f.store(&value, destination, None);
+        f.store_payload(&facts.llvm_storage, &value, destination, None);
         Ok(())
     }
 
@@ -5302,10 +5336,15 @@ impl Lowerer<'_> {
         else {
             return Ok(());
         };
-        let bits = match value.ty {
-            IrType::Int(bits) => bits,
-            _ => return Ok(()),
+        f.require_operand(&base.storage(), value);
+        let IrType::Int(bits) = base.storage() else {
+            return Err(CodegenError::internal("subrange requires integer storage"));
         };
+        if value.ty != IrType::Int(bits) {
+            return Err(CodegenError::internal(
+                "subrange check received wrong integer width",
+            ));
+        }
         let unsigned = matches!(base, crate::layout::ScalarKind::Int { signed: false, .. });
         let below = f.icmp(
             if unsigned { "ult" } else { "slt" },

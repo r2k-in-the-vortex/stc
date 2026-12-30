@@ -557,7 +557,7 @@ impl Lowerer<'_> {
                 Self::write_scalar(f, &pointer, kind, &value);
                 return Ok(());
             }
-            f.store(&value, &pointer, None);
+            f.store_payload(&facts.llvm_storage, &value, &pointer, None);
             return Ok(());
         }
         if let Some(path) = self.collect_place(id) {
@@ -634,11 +634,12 @@ impl Lowerer<'_> {
 
     pub(crate) fn write_scalar(f: &mut Function, pointer: &Value, kind: ScalarKind, value: &Value) {
         let stored = if kind == ScalarKind::Bool {
+            f.require_operand(&IrType::Int(1), value);
             cast_raw(f, "zext", value, IrType::Int(8))
         } else {
             value.clone()
         };
-        f.store(&stored, pointer, Some(1));
+        f.store_payload(&kind.storage(), &stored, pointer, Some(1));
     }
 
     fn read_bitfield(
@@ -754,6 +755,9 @@ impl Lowerer<'_> {
         value: Value,
         bit: Option<u8>,
     ) -> Res<()> {
+        if kind == ScalarKind::Bool {
+            f.require_operand(&IrType::Int(1), &value);
+        }
         if let Some(bit) = bit {
             let raw = f.load(IrType::Int(8), pointer, Some(1));
             let mask = Value::int(8, 1 << bit);
@@ -761,14 +765,14 @@ impl Lowerer<'_> {
             let cleared = f.binop("and", &raw, &clear_mask);
             let set = f.select(&value, &mask, &Value::int(8, 0));
             let combined = f.binop("or", &cleared, &set);
-            f.store(&combined, pointer, Some(1));
+            f.store_payload(&IrType::Int(8), &combined, pointer, Some(1));
         } else {
             let stored = if kind == ScalarKind::Bool {
                 cast_raw(f, "zext", &value, IrType::Int(8))
             } else {
                 value
             };
-            f.store(&stored, pointer, Some(1));
+            f.store_payload(&kind.storage(), &stored, pointer, Some(1));
         }
         Ok(())
     }
@@ -1947,6 +1951,7 @@ fn cast_raw(f: &mut Function, op: &str, value: &Value, to: IrType) -> Value {
 
 pub(crate) fn to_storage(f: &mut Function, value: &Value, kind: ScalarKind) -> Value {
     if kind == ScalarKind::Bool {
+        f.require_operand(&IrType::Int(1), value);
         cast_raw(f, "zext", value, IrType::Int(8))
     } else {
         value.clone()

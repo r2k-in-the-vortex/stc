@@ -182,6 +182,7 @@ impl Lowerer<'_> {
             }
         }
 
+        let first_formal = call_args.len();
         let mut deferred = BTreeMap::new();
         for param in params {
             let data = self.hir.param(*param).clone();
@@ -214,19 +215,19 @@ impl Lowerer<'_> {
                             })?;
                         let descriptor = self.conformant_descriptor(f, info, actual, span)?;
                         let temp = f.alloca(facts.llvm_storage.clone());
-                        f.store(&descriptor, &temp, None);
+                        f.store_payload(&facts.llvm_storage, &descriptor, &temp, None);
                         call_args.push(temp);
                     } else if facts.is_class() || facts.is_interface() {
                         call_args.push(value);
                     } else if facts.is_object() {
                         let storage = facts.llvm_storage.clone();
                         let temp = f.alloca(storage.clone());
-                        f.store(&value, &temp, None);
+                        f.store_payload(&facts.llvm_storage, &value, &temp, None);
                         let record = self.record_from_contiguous(f, info, &temp, data.ty)?;
                         call_args.push(record);
                     } else if facts.is_contiguous_aggregate() {
                         let temp = f.alloca(facts.llvm_storage.clone());
-                        f.store(&value, &temp, None);
+                        f.store_payload(&facts.llvm_storage, &value, &temp, None);
                         call_args.push(temp);
                     } else if facts.is_pointer() {
                         call_args.push(value);
@@ -283,7 +284,7 @@ impl Lowerer<'_> {
                         })?;
                         let descriptor = self.conformant_descriptor(f, info, actual, span)?;
                         let temp = f.alloca(facts.llvm_storage.clone());
-                        f.store(&descriptor, &temp, None);
+                        f.store_payload(&facts.llvm_storage, &descriptor, &temp, None);
                         call_args.push(temp);
                         continue;
                     }
@@ -333,6 +334,7 @@ impl Lowerer<'_> {
             }
         }
 
+        self.check_call_abi(f, params, &call_args[first_formal..])?;
         let mut result_temp = None;
         if aggregate_result {
             let ty = result.expect("aggregate result has a type");
@@ -462,7 +464,7 @@ impl Lowerer<'_> {
             if self.hir.expr(target).ty == ty {
                 let value = self.read_output(f, &addr, span)?;
                 let raw = to_storage(f, &value, kind);
-                f.store(&raw, &temp, None);
+                f.store_payload(&kind.storage(), &raw, &temp, None);
             }
             return Ok((
                 temp.clone(),

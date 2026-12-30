@@ -132,7 +132,7 @@ fn load_bool(f: &mut Function, pointer: &Value) -> Value {
 
 fn store_bool(f: &mut Function, pointer: &Value, value: &Value) {
     let stored = f.emit_value_cast("zext", value, IrType::Int(8));
-    f.store(&stored, pointer, None);
+    f.store_payload(&IrType::Int(8), &stored, pointer, None);
 }
 
 fn load_time(f: &mut Function, pointer: &Value) -> Value {
@@ -160,7 +160,7 @@ fn emit_ton(
     let after_start = f.next_block_label();
     f.cond_branch(&running, &after_start, &start_label);
     f.start_block(&start_label);
-    f.store(now, field(fields, "__START")?, None);
+    f.store_payload(&IrType::Int(64), now, field(fields, "__START")?, None);
     store_bool(f, field(fields, "__RUN")?, &Value::bool(true));
     f.branch(&after_start);
     f.start_block(&after_start);
@@ -171,16 +171,21 @@ fn emit_ton(
     let running_label = f.next_block_label();
     f.cond_branch(&timed_out, &timeout_label, &running_label);
     f.start_block(&timeout_label);
-    f.store(&pt, field(fields, "ET")?, None);
+    f.store_payload(&IrType::Int(64), &pt, field(fields, "ET")?, None);
     store_bool(f, field(fields, "Q")?, &Value::bool(true));
     f.branch(&end);
     f.start_block(&running_label);
-    f.store(&elapsed, field(fields, "ET")?, None);
+    f.store_payload(&IrType::Int(64), &elapsed, field(fields, "ET")?, None);
     store_bool(f, field(fields, "Q")?, &Value::bool(false));
     f.branch(&end);
     f.start_block(&else_label);
     store_bool(f, field(fields, "__RUN")?, &Value::bool(false));
-    f.store(&Value::int(64, 0), field(fields, "ET")?, None);
+    f.store_payload(
+        &IrType::Int(64),
+        &Value::int(64, 0),
+        field(fields, "ET")?,
+        None,
+    );
     store_bool(f, field(fields, "Q")?, &Value::bool(false));
     f.branch(&end);
     f.start_block(&end);
@@ -200,7 +205,12 @@ fn emit_tof(
     f.cond_branch(&input, &then_label, &else_label);
     f.start_block(&then_label);
     store_bool(f, field(fields, "Q")?, &Value::bool(true));
-    f.store(&Value::int(64, 0), field(fields, "ET")?, None);
+    f.store_payload(
+        &IrType::Int(64),
+        &Value::int(64, 0),
+        field(fields, "ET")?,
+        None,
+    );
     store_bool(f, field(fields, "__RUN")?, &Value::bool(false));
     f.branch(&end);
     f.start_block(&else_label);
@@ -209,7 +219,7 @@ fn emit_tof(
     let after_start = f.next_block_label();
     f.cond_branch(&running, &after_start, &start_label);
     f.start_block(&start_label);
-    f.store(now, field(fields, "__START")?, None);
+    f.store_payload(&IrType::Int(64), now, field(fields, "__START")?, None);
     store_bool(f, field(fields, "__RUN")?, &Value::bool(true));
     f.branch(&after_start);
     f.start_block(&after_start);
@@ -220,11 +230,11 @@ fn emit_tof(
     let active_label = f.next_block_label();
     f.cond_branch(&expired, &expired_label, &active_label);
     f.start_block(&expired_label);
-    f.store(&pt, field(fields, "ET")?, None);
+    f.store_payload(&IrType::Int(64), &pt, field(fields, "ET")?, None);
     store_bool(f, field(fields, "Q")?, &Value::bool(false));
     f.branch(&end);
     f.start_block(&active_label);
-    f.store(&elapsed, field(fields, "ET")?, None);
+    f.store_payload(&IrType::Int(64), &elapsed, field(fields, "ET")?, None);
     store_bool(f, field(fields, "Q")?, &Value::bool(true));
     f.branch(&end);
     f.start_block(&end);
@@ -245,7 +255,12 @@ fn emit_tp(
     f.start_block(&low_label);
     store_bool(f, field(fields, "__RUN")?, &Value::bool(false));
     store_bool(f, field(fields, "__DONE")?, &Value::bool(false));
-    f.store(&Value::int(64, 0), field(fields, "ET")?, None);
+    f.store_payload(
+        &IrType::Int(64),
+        &Value::int(64, 0),
+        field(fields, "ET")?,
+        None,
+    );
     store_bool(f, field(fields, "Q")?, &Value::bool(false));
     f.branch(&end);
     f.start_block(&high_label);
@@ -261,13 +276,13 @@ fn emit_tp(
     let active_label = f.next_block_label();
     f.cond_branch(&expired, &expired_label, &active_label);
     f.start_block(&expired_label);
-    f.store(&pt, field(fields, "ET")?, None);
+    f.store_payload(&IrType::Int(64), &pt, field(fields, "ET")?, None);
     store_bool(f, field(fields, "Q")?, &Value::bool(false));
     store_bool(f, field(fields, "__RUN")?, &Value::bool(false));
     store_bool(f, field(fields, "__DONE")?, &Value::bool(true));
     f.branch(&end);
     f.start_block(&active_label);
-    f.store(&elapsed, field(fields, "ET")?, None);
+    f.store_payload(&IrType::Int(64), &elapsed, field(fields, "ET")?, None);
     store_bool(f, field(fields, "Q")?, &Value::bool(true));
     f.branch(&end);
     f.start_block(&idle_label);
@@ -276,9 +291,14 @@ fn emit_tp(
     let waiting_label = f.next_block_label();
     f.cond_branch(&done, &waiting_label, &trigger_label);
     f.start_block(&trigger_label);
-    f.store(now, field(fields, "__START")?, None);
+    f.store_payload(&IrType::Int(64), now, field(fields, "__START")?, None);
     store_bool(f, field(fields, "__RUN")?, &Value::bool(true));
-    f.store(&Value::int(64, 0), field(fields, "ET")?, None);
+    f.store_payload(
+        &IrType::Int(64),
+        &Value::int(64, 0),
+        field(fields, "ET")?,
+        None,
+    );
     store_bool(f, field(fields, "Q")?, &Value::bool(true));
     f.branch(&end);
     f.start_block(&waiting_label);
@@ -317,10 +337,10 @@ fn emit_ctu(f: &mut Function, fields: &BTreeMap<String, Value>) {
     let count_label = f.next_block_label();
     f.cond_branch(&reset, &reset_label, &count_label);
     f.start_block(&reset_label);
-    f.store(&Value::int(16, 0), &fields["CV"], None);
+    f.store_payload(&IrType::Int(16), &Value::int(16, 0), &fields["CV"], None);
     f.branch(&end);
     f.start_block(&count_label);
-    f.store(&counted, &fields["CV"], None);
+    f.store_payload(&IrType::Int(16), &counted, &fields["CV"], None);
     f.branch(&end);
     f.start_block(&end);
     store_bool(f, &fields["__PREV"], &cu);
@@ -344,10 +364,10 @@ fn emit_ctd(f: &mut Function, fields: &BTreeMap<String, Value>) {
     let count_label = f.next_block_label();
     f.cond_branch(&load, &load_label, &count_label);
     f.start_block(&load_label);
-    f.store(&pv, &fields["CV"], None);
+    f.store_payload(&IrType::Int(16), &pv, &fields["CV"], None);
     f.branch(&end);
     f.start_block(&count_label);
-    f.store(&counted, &fields["CV"], None);
+    f.store_payload(&IrType::Int(16), &counted, &fields["CV"], None);
     f.branch(&end);
     f.start_block(&end);
     store_bool(f, &fields["__PREV"], &cd);
@@ -380,12 +400,12 @@ fn emit_ctud(f: &mut Function, fields: &BTreeMap<String, Value>) {
     let after_down = f.next_block_label();
     f.cond_branch(&reset, &reset_label, &load_test);
     f.start_block(&reset_label);
-    f.store(&Value::int(16, 0), &fields["CV"], None);
+    f.store_payload(&IrType::Int(16), &Value::int(16, 0), &fields["CV"], None);
     f.branch(&end);
     f.start_block(&load_test);
     f.cond_branch(&load, &load_label, &update_label);
     f.start_block(&load_label);
-    f.store(&pv, &fields["CV"], None);
+    f.store_payload(&IrType::Int(16), &pv, &fields["CV"], None);
     f.branch(&end);
     f.start_block(&update_label);
     f.cond_branch(&rising_up, &up_label, &after_up);
@@ -406,7 +426,7 @@ fn emit_ctud(f: &mut Function, fields: &BTreeMap<String, Value>) {
         IrType::Int(16),
         &[(decremented, down_label), (up_value, after_up)],
     );
-    f.store(&new_value, &fields["CV"], None);
+    f.store_payload(&IrType::Int(16), &new_value, &fields["CV"], None);
     f.branch(&end);
     f.start_block(&end);
     let current = load_int(f, &fields["CV"]);

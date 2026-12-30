@@ -890,6 +890,23 @@ impl Lowerer<'_> {
 
     // ---- functions --------------------------------------------------------
 
+    pub(crate) fn check_call_abi(
+        &self,
+        f: &mut Function,
+        params: &[ParamId],
+        actuals: &[Value],
+    ) -> Result<(), CodegenError> {
+        if params.len() != actuals.len() {
+            return Err(CodegenError::internal(
+                "argument count disagrees with callable ABI",
+            ));
+        }
+        for (param, actual) in params.iter().zip(actuals) {
+            f.require_operand(&self.abi_param(*param)?.llvm, actual);
+        }
+        Ok(())
+    }
+
     fn abi_params(&self, params: &[ParamId]) -> Result<Vec<AbiParam>, CodegenError> {
         params
             .iter()
@@ -951,10 +968,11 @@ impl Lowerer<'_> {
         for (index, param) in params.iter().enumerate() {
             let incoming = f.param_value(offset + index);
             if param.fb || param.by_pointer {
+                f.require_operand(&param.llvm, &incoming);
                 info.params.insert(param.id, incoming);
             } else {
                 let slot = f.alloca(param.storage.clone());
-                f.store(&incoming, &slot, None);
+                f.store_payload(&param.storage, &incoming, &slot, None);
                 info.params.insert(param.id, slot);
             }
         }
@@ -2416,20 +2434,20 @@ impl Lowerer<'_> {
         else {
             return Ok(());
         };
-        let mut param_data = Vec::new();
+        // Preserve the scalar-only export surface. Direction comes from the callable ABI.
         for param in &params {
             let data = self.hir.param(*param).clone();
-            let kind = layout::scalar_kind_at(self.hir, data.ty, data.span)?;
-            param_data.push(kind);
+            layout::scalar_kind_at(self.hir, data.ty, data.span)?;
         }
         let result_kind = result
             .map(|ty| layout::scalar_kind_at(self.hir, ty, self.hir.defs[def.index()].span))
             .transpose()?;
         let ret_ty = result_kind.map_or(IrType::Void, ScalarKind::storage);
-        let fn_params = param_data
+        let fn_params = self
+            .abi_params(&params)?
             .iter()
             .enumerate()
-            .map(|(index, kind)| (kind.storage(), format!("%a{index}")))
+            .map(|(index, param)| (param.llvm.clone(), format!("%a{index}")))
             .collect();
         let mut f = Function::new(
             symbol,
@@ -2441,7 +2459,7 @@ impl Lowerer<'_> {
         let slots = self.slots_global(&mut f);
         let info = Self::unit_info(&mut f, slots.clone());
         let previous = self.current_slots.replace(slots);
-        let result = self.emit_export_body(&mut f, &info, def, ret_ty, param_data.len());
+        let result = self.emit_export_body(&mut f, &info, def, ret_ty, &params);
         self.current_slots = previous;
         match result {
             Ok(()) => {
@@ -2462,7 +2480,7 @@ impl Lowerer<'_> {
         info: &BodyInfo,
         def: DefId,
         ret_ty: IrType,
-        argc: usize,
+        params: &[ParamId],
     ) -> Result<(), CodegenError> {
         let slots_null = f.icmp("eq", &info.slots, &Value::null_ptr());
         let call = f.next_block_label();
@@ -2476,9 +2494,10 @@ impl Lowerer<'_> {
         f.start_block(&call);
         let slot = self.function_slot(FunctionTarget::Function(def))?;
         let callee = Self::slot_storage(f, info, slot);
-        let args = (0..argc)
+        let args = (0..params.len())
             .map(|index| f.param_value(index))
             .collect::<Vec<_>>();
+        self.check_call_abi(f, params, &args)?;
         let value = f.call_ptr(ret_ty.clone(), &callee, &args);
         match (&ret_ty, value) {
             (IrType::Void, _) => f.ret(None),

@@ -524,7 +524,7 @@ impl Lowerer<'_> {
             Self::write_scalar(f, &pointer, kind, &value);
             return Ok(());
         }
-        f.store(&value, &pointer, None);
+        f.store_payload(&facts.llvm_storage, &value, &pointer, None);
         Ok(())
     }
 

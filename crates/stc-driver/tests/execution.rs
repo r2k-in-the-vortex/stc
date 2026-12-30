@@ -265,7 +265,7 @@ END_TYPE
 PROGRAM Main
 VAR
   s : Small;
-  x : DINT;
+  x : INT;
 END_VAR
   x := 11;
   s := x;
@@ -638,7 +638,8 @@ fn check_transfer(snapshot: &stc_got::Json, values: &[(&str, &str)]) {
 fn call_outputs_commit_in_binding_order_and_stop_on_range_trap() {
     // The first formal is bound last. A declaration-order loop would clobber Tail.
     let source = r"
-VAR_GLOBAL Head : DINT := 65536; Bad : INT := 7; Tail : DINT := 12345; END_VAR
+TYPE Small : DINT (-32768..32767); END_TYPE
+VAR_GLOBAL Head : DINT := 65536; Bad : Small := 7; Tail : DINT := 12345; END_VAR
 FUNCTION Send : BOOL
 VAR_OUTPUT A : INT; B : DINT; C : INT; END_VAR
     A := 99;
@@ -654,18 +655,13 @@ END_PROGRAM";
         let (snap, ir) = run_transfer("ordered", source, true, release);
         check_transfer(&snap, &[("HEAD", "-2"), ("BAD", "7"), ("TAIL", "12345")]);
         if !release {
-            assert!(ir.contains("sext i16") && ir.contains("trunc i32"));
+            assert!(ir.contains("sext i16") && ir.contains("icmp sgt i32"));
         }
     }
     let constrained = source
-        .replace("Bad : INT", "Bad : Small")
+        .replace("-32768..32767", "0..10")
         .replace("40000", "11");
-    let (snap, _) = run_transfer(
-        "constrained",
-        &format!("TYPE Small : DINT (0..10); END_TYPE\n{constrained}"),
-        true,
-        false,
-    );
+    let (snap, _) = run_transfer("constrained", &constrained, true, false);
     check_transfer(&snap, &[("HEAD", "-2"), ("BAD", "7"), ("TAIL", "12345")]);
 }
 
@@ -736,7 +732,7 @@ fn call_outputs_scalar_matrix() {
         // The snapshot reader accepts only integral JSON numbers. The IR
         // assertion below also checks that this emits a floating extension.
         ("REAL", "LREAL", "3.0"),
-        ("DINT", "INT", "-2"),
+        ("USINT", "INT", "255"),
         ("UINT", "DINT", "65535"),
         ("TIME", "LTIME", "T#5ms"),
     ]);
@@ -798,15 +794,15 @@ END_PROGRAM";
 fn call_outputs_dispatch_and_preserve_neighbors() {
     let source = r"
 INTERFACE ISource
-METHOD Send : BOOL VAR_OUTPUT Y : DINT; END_VAR END_METHOD
+METHOD Send : BOOL VAR_OUTPUT Y : SINT; END_VAR END_METHOD
 END_INTERFACE
 CLASS Source IMPLEMENTS ISource
-METHOD PUBLIC Send : BOOL VAR_OUTPUT Y : DINT; END_VAR
+METHOD PUBLIC Send : BOOL VAR_OUTPUT Y : SINT; END_VAR
     Y := 42; Send := TRUE;
 END_METHOD
 END_CLASS
 CLASS Derived EXTENDS Source
-METHOD PUBLIC OVERRIDE Send : BOOL VAR_OUTPUT Y : DINT; END_VAR
+METHOD PUBLIC OVERRIDE Send : BOOL VAR_OUTPUT Y : SINT; END_VAR
     Y := -2; Send := TRUE;
 END_METHOD
 END_CLASS
@@ -884,9 +880,10 @@ END_CONFIGURATION";
 #[test]
 fn program_connection_traps_bracket_the_invocation() {
     let source = r"
-VAR_GLOBAL Seed : DINT := 40000; Runs : DINT; Saved : INT := 7; END_VAR
+TYPE Small : DINT (0..32767); END_TYPE
+VAR_GLOBAL Seed : DINT := 40000; Runs : DINT; Saved : Small := 7; END_VAR
 PROGRAM Main
-VAR_INPUT V : INT; END_VAR
+VAR_INPUT V : Small; END_VAR
 VAR_OUTPUT Y : DINT; END_VAR
     Runs := Runs + 1;
     Y := Seed;
@@ -922,7 +919,7 @@ END_FUNCTION
 PROGRAM Main
 VAR I : INT; Flag : BOOL := TRUE; WordOut AT %QW2 : WORD; END_VAR
     IF Flag AND Enabled THEN Answer := Widen(); END_IF;
-    FOR I := -Seed TO Seed BY 2 DO Total := Total + 1; END_FOR;
+    FOR I := DINT_TO_INT(-Seed) TO DINT_TO_INT(Seed) BY 2 DO Total := Total + 1; END_FOR;
     %QB3 := BYTE#16#A0;
     %QX3.0 := TRUE;
     Bits := BYTE_TO_DINT(%QB3);
@@ -954,7 +951,7 @@ fn implicit_transfers_trap_before_invalid_writes() {
 VAR_GLOBAL Saved : DINT := 7; Wide : DINT := 40000; END_VAR
 FUNCTION Narrow : INT
 VAR_INPUT N : DINT; END_VAR
-    Narrow := N;
+    Narrow := DINT_TO_INT(N);
 END_FUNCTION
 PROGRAM Main
 VAR I : INT; END_VAR
@@ -964,7 +961,7 @@ END_PROGRAM";
         ("result_range", "Saved := Narrow(Wide);", "RANGE"),
         (
             "end_range",
-            "FOR I := 0 TO Wide DO Saved := 9; END_FOR;",
+            "FOR I := 0 TO DINT_TO_INT(Wide) DO Saved := 9; END_FOR;",
             "RANGE",
         ),
         (
@@ -2588,6 +2585,16 @@ VAR_GLOBAL
   g2 : ARRAY[1..2, 1..3] OF DINT;
 END_VAR
 
+{stc:export}{stc:no_mangle}
+FUNCTION ExportWritable : DINT
+VAR_INPUT Src : INT; END_VAR
+VAR_IN_OUT Dest : DINT; END_VAR
+VAR_OUTPUT Previous : DINT; END_VAR
+  Previous := Dest;
+  Dest := Src;
+  ExportWritable := Dest;
+END_FUNCTION
+
 FUNCTION ReadP : DINT
 VAR_INPUT
   p : POINTER TO DINT;
@@ -2668,7 +2675,7 @@ END_VAR
   arr[4] := 4;
   p := ADR(arr);
   q := 2 + p;
-  n := q - p;
+  n := LINT_TO_DINT(q - p);
   PtrArith := n * 10 + q^;
 END_FUNCTION
 
@@ -2722,8 +2729,8 @@ FUNCTION PtrSize : DINT
 VAR
   p : POINTER TO DINT;
 END_VAR
-  PtrSize := SIZEOF(DINT) + SIZEOF(p) + SIZEOF(p^)
-    + SIZEOF(STRING[10]) + SIZEOF(ARRAY[1..3] OF INT);
+  PtrSize := UDINT_TO_DINT(SIZEOF(DINT) + SIZEOF(p) + SIZEOF(p^)
+    + SIZEOF(STRING[10]) + SIZEOF(ARRAY[1..3] OF INT));
 END_FUNCTION
 
 {stc:export}{stc:no_mangle}
@@ -4293,4 +4300,36 @@ END_PROGRAM
             ("CALLS", "2"),
         ],
     );
+}
+
+#[test]
+fn lossless_integer_promotion_matches_constant_folding() {
+    let source = r"
+VAR_GLOBAL
+    S : INT := -1; U : UINT := 65535; W : UDINT := 4294967295;
+    Sum, Picked, Largest : DINT; Folded : DINT := INT#-1 + UINT#65535;
+    Wide : LINT;
+    Flags : DINT;
+END_VAR
+PROGRAM Main
+    Sum := S + U;
+    Wide := W + S;
+    Picked := SEL(S < U, S, U);
+    Largest := MAX(U,S);
+    IF LT(S,U) AND (U > S) THEN Flags := 1; END_IF;
+END_PROGRAM";
+    for release in [false, true] {
+        let (snap, _) = run_transfer("promote", source, false, release);
+        check_transfer(
+            &snap,
+            &[
+                ("SUM", "65534"),
+                ("FOLDED", "65534"),
+                ("WIDE", "4294967294"),
+                ("PICKED", "65535"),
+                ("LARGEST", "65535"),
+                ("FLAGS", "1"),
+            ],
+        );
+    }
 }

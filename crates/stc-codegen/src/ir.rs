@@ -404,6 +404,7 @@ pub struct Function {
     pub params: Vec<(IrType, String)>,
     blocks: Vec<Block>,
     entry_allocas: Vec<String>,
+    transfer_error: Option<String>,
     current: usize,
     temp_counter: u32,
     block_counter: u32,
@@ -431,6 +432,7 @@ impl Function {
             params,
             blocks: Vec::new(),
             entry_allocas: Vec::new(),
+            transfer_error: None,
             current: 0,
             temp_counter: 0,
             block_counter: 0,
@@ -723,9 +725,35 @@ impl Function {
         value
     }
 
-    /// Emits a typed store.
+    /// Check the physical operand independently of the HIR transfer rule.
+    /// Keep the first failure until Function::check, including release builds.
+    pub(crate) fn require_operand(&mut self, expected: &IrType, actual: &Value) {
+        if self.transfer_error.is_none() && actual.ty != *expected {
+            self.transfer_error = Some(format!(
+                "{}: expected {} transfer operand, got {}",
+                self.name,
+                expected.render(),
+                actual.ty.render()
+            ));
+        }
+    }
+
+    /// ST storage must supply its destination layout. An opaque pointer
+    /// alone does not establish a compatible payload type.
+    pub(crate) fn store_payload(
+        &mut self,
+        expected: &IrType,
+        value: &Value,
+        pointer: &Value,
+        align: Option<u32>,
+    ) {
+        self.require_operand(expected, value);
+        self.store(value, pointer, align);
+    }
+
+    /// Raw IR for internal operations. ST destinations use store_payload.
     pub fn store(&mut self, value: &Value, pointer: &Value, align: Option<u32>) {
-        debug_assert_eq!(pointer.ty, IrType::Ptr);
+        self.require_operand(&IrType::Ptr, pointer);
         self.note_memory_access(pointer, true);
         let mut instruction = format!("store {}, ptr {}", value.render(), pointer.repr);
         if let Some(align) = align {
@@ -896,7 +924,7 @@ impl Function {
     /// which is sufficient for the M4.5 scalar surface. Returns `None` for
     /// `void` calls.
     pub fn call_ptr(&mut self, ret: IrType, callee: &Value, args: &[Value]) -> Option<Value> {
-        debug_assert_eq!(callee.ty, IrType::Ptr);
+        self.require_operand(&IrType::Ptr, callee);
         self.facts.indirect_calls.push(callee.repr.clone());
         let arguments = args
             .iter()
@@ -1042,9 +1070,9 @@ impl Function {
     /// The intrinsic declaration is emitted by the caller through
     /// [`Module::declare`]; LLVM also accepts the intrinsic without one.
     pub fn memcpy(&mut self, destination: &Value, source: &Value, length: &Value) {
-        debug_assert_eq!(destination.ty, IrType::Ptr);
-        debug_assert_eq!(source.ty, IrType::Ptr);
-        debug_assert_eq!(length.ty, IrType::Int(64));
+        self.require_operand(&IrType::Ptr, destination);
+        self.require_operand(&IrType::Ptr, source);
+        self.require_operand(&IrType::Int(64), length);
         self.facts.direct_calls.push("llvm.memcpy.p0.p0.i64".into());
         self.emit(format!(
             "call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)",
@@ -1141,6 +1169,9 @@ impl Function {
     ///
     /// Returns the first violated invariant.
     pub fn check(&self) -> Result<(), String> {
+        if let Some(message) = &self.transfer_error {
+            return Err(message.clone());
+        }
         if self.blocks.is_empty() {
             return Err(format!("function {} has no blocks", self.name));
         }
@@ -1466,4 +1497,30 @@ pub(crate) fn collect_symbols(text: &str, out: &mut BTreeSet<String>) {
 
 fn symbol_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'$' | b'-')
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_operands_fail_function_validation() {
+        let ptr = Value::null_ptr();
+        let bad = Value::int(32, 1);
+        for fault in 0..5 {
+            let mut f = Function::new("broken", SymbolAttrs::internal(), IrType::Void, vec![]);
+            f.start_fresh_block();
+            match fault {
+                0 => f.store_payload(&IrType::Int(64), &bad, &ptr, None),
+                1 => f.store_payload(&IrType::Float, &bad, &ptr, None),
+                2 => f.store(&bad, &bad, None),
+                3 => f.memcpy(&ptr, &ptr, &bad),
+                _ => {
+                    f.call_ptr(IrType::Void, &bad, &[]);
+                }
+            }
+            f.ret(None);
+            assert!(f.check().unwrap_err().contains("transfer operand"));
+        }
+    }
 }
