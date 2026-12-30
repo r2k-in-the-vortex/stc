@@ -3,8 +3,8 @@
 ## Status and delivery
 
 Owner approved Q1–Q9 as recommended on 2026-12-22 and authorized Phase 1.
-See D-300 through D-304. Phases 1 through 4 accepted with owner waivers.
-Phase 5 has not started. The Lean branch stays on hold.
+See D-300 through D-308. Phases 1 through 4 accepted with owner waivers.
+Phase 5 is in progress. The Lean branch stays on hold.
 
 - Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
   fetch, `origin/WL-7` was one commit behind (`3b565c7`). No base changes.
@@ -204,8 +204,9 @@ D-147 and D-211 and the [calling convention](specification/Architecture/Architec
    FB and PROGRAM bindings, aliases, aggregate and scalar transfers.
    Deliver the reproducible scalar failures first. Keep the same-type FB
    VAR_IN_OUT defect in scope with its own tests and commit.
-2. **Conversion policy.** Preserve the documented table and existing
-   explicit conversion syntax. An implicit binding must reject explicit-only
+2. **Conversion policy.** Apply the Phase 5 IEC integer decision below,
+   superseding D-064’s blanket implicit integer rule. Preserve existing
+   explicit conversion syntax and behavior. An implicit binding must reject explicit-only
    and forbidden pairs. Apply ordinary assignment's documented range,
    signedness, rounding and string rules, even at equal widths. Diagnose
    known invalid constants at compile time and trap invalid dynamic values
@@ -248,9 +249,10 @@ D-147 and D-211 and the [calling convention](specification/Architecture/Architec
    set in normal CI and run the full generated matrix before acceptance.
    No timing gate. Existing verification must stay green.
 8. **Formal verification and resumption.** Require a Lean proof for the extracted
-   integer transfer classifier. Every admitted integer transfer must
-   preserve the mathematical value if representable or require a range
-   check otherwise. A direct store must preserve representation and
+   integer transfer classifier. For every admitted implicit elementary
+   integer pair, prove that every source value is representable in the
+   destination and retains its mathematical value. Check subrange
+   constraints separately. Explicit casts retain their own semantics. A direct store must preserve representation and
    destination constraints. Use existing extraction and exact semantics.
    Stop for review if the extraction boundary prevents this proof. Keep application Lean emission and watchdog agreement on
    the Lean branch. Resume 3a only after owner review of the fix and
@@ -570,6 +572,55 @@ both jobs and the owner waived those shortages for Phase 4 only.
 
 ### 5. Close remaining bypasses and run the matrix
 
+**Owner decision, 2026-12-29.** Adopt IEC 61131-3:2013 §6.6.1.6,
+Figure 11 for implicit elementary integer transfers. Permit identity,
+same-signedness widening and unsigned to strictly wider signed.
+Require explicit conversion for every signed to unsigned transfer,
+equal-width sign change and narrowing. Decide from the entire source
+range, even when a typed constant happens to fit. Preserve contextual
+typing of untyped literals and existing explicit conversion behavior.
+For example, `u : UINT := 1` remains valid, `u := INT#1` requires an
+explicit cast and `u := INT_TO_UINT(INT#-1)` still yields 65535.
+Writable aliases still require compatible storage.
+
+**Implementation scope.** Amend D-064 and D-300, align the shared
+classifier, diagnostics and independent oracle, and audit expression
+promotion and all inventory routes. Of the 64 ordered integer pairs,
+26 permit implicit transfer (8 identities, 12 same-sign widenings and
+6 unsigned to wider signed). The other 38 require explicit conversion.
+Update affected fixtures, examples and migration guidance. Keep negative
+coverage for formerly accepted bindings and preserve native boundary,
+trap and sentinel tests using explicit conversions and constrained
+destinations. Rerun both matrices. Earlier Phase 5 counts predate this
+decision and cannot serve as acceptance evidence.
+
+**Export ABI decision, 2026-12-29 (D-307).** The owner approved
+scalar VAR_OUTPUT and VAR_IN_OUT exports through pointers. Both formerly
+forwarded values where the callee expected addresses. Reuse the callable
+ABI classifier, check argument types before indirect dispatch and exercise
+both directions from C. Preserve input-only exports. Rebuild affected
+callers with corrected declarations. No aggregate export extension.
+
+**Expression decision, 2026-12-30 (D-308).** The owner approved the
+smallest lossless common integer type for arithmetic, comparisons,
+overloaded functions and folding. INT with UINT uses DINT, DINT with
+UDINT uses LINT and signed with ULINT requires an explicit cast. Fitting
+untyped literals follow their typed peers. The assignment destination
+does not select the evaluation type. Selectors are separate from values.
+
+**Local evidence, 2026-12-30.** The [matrix](tests/transfer/README.md)
+passed in release validation with 74 implicit, 189 explicit-only and
+578 unavailable pairs. Native debug and optimized modules each passed
+1,248 writes and 282 expected traps, including explicitly converted
+integers. The C harness checked both writable export directions, the old
+value, the result and three guard words. Both driver suites passed
+(43 execution and 24 active module tests). All 64 ordered integer
+promotion pairs passed in debug and release. Folded and native results
+agreed for INT#-1 plus UINT#65535. Release tests rejected a removed
+conversion, a dropped subrange constraint and an incompatible alias.
+The raw IR inventory covers 127 reviewed operations. Phase 4 CI measured
+132,555 of 154,324 lines. The Phase 5 coverage gate runs in CI.
+
 **Goal and work.** Make validation unconditional across migrated routes.
 Restrict unchecked stores, address passing and memory copies to reviewed
 internal operations. Generate cases from an independent expectations table,
@@ -619,6 +670,6 @@ No Lean application tooling is required to build the WL-7 fix.
 | 1 | Accepted with owner waiver | 2026-12-22 | `709bb10` | [51214460814](https://github.com/r2k-in-the-vortex/stc/actions/runs/51214460814) |
 | 2 | Accepted with owner waiver | 2026-12-26 | `1f07e37` | [51990001862](https://github.com/r2k-in-the-vortex/stc/actions/runs/51990001862) |
 | 3 | Accepted with owner waiver | 2026-12-28 | `dac3368` | [52235804991](https://github.com/r2k-in-the-vortex/stc/actions/runs/52235804991) |
-| 4 | Aliases and aggregates in progress | — | — | — |
-| 5 | Enforcement and matrix | — | — | — |
+| 4 | Accepted with owner waiver | 2026-12-29 | `935c0ce` | [52645897397](https://github.com/r2k-in-the-vortex/stc/actions/runs/52645897397) |
+| 5 | IEC integer and export policies approved, implementation in progress | — | — | — |
 | 6 | Verification and handoff | — | — | — |

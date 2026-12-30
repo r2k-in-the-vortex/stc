@@ -539,6 +539,15 @@ one compiler version. Use a fresh deployment after a compiler upgrade.
   artifact. The embedding host owns the loop, I/O backend, and manifest store; M6.5 implements
   the debug services.
 
+For scalar FUNCTION exports (D-307), declare each VAR_INPUT by value
+and each VAR_OUTPUT or VAR_IN_OUT as a pointer to writable storage of
+the declared scalar type. Keep parameter order. For example, an INT input
+followed by a DINT in-out and a DINT output on a DINT function requires
+`int32_t f(int16_t, int32_t *, int32_t *)`. Supply live, non-null storage
+for the call. Rebuild callers of affected exports with corrected prototypes.
+Earlier wrappers passed values to bodies expecting addresses. Input-only
+exports retain their existing signatures.
+
 ### 4.10 Name mangling
 
 Mangled names are stable and C-identifier-safe:
