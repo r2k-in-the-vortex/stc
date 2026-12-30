@@ -2,6 +2,8 @@
 //! tracking, and launcher/embedding-host coexistence.
 
 mod common;
+#[path = "transfer/native.rs"]
+mod native_matrix;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
