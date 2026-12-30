@@ -161,7 +161,7 @@ impl Lowerer<'_> {
             // Overlay only the leaf pointers for this invocation. The persistent
             // record keeps its identity and cannot retain dangling stack addresses
             // on return or trap.
-            let local = f.alloca_typed(&format!("[{} x ptr]", ordinals.len()));
+            let local = self.fb_invocation_table(f, def, &table, &record, ordinals.len())?;
             self.ensure_memcpy();
             f.memcpy(&local, &table, &Value::int(64, ordinals.len() as i128 * 8));
             table = local;

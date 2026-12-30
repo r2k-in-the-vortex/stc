@@ -623,7 +623,8 @@ impl Lowerer<'_> {
     }
 
     pub(crate) fn read_scalar(f: &mut Function, pointer: &Value, kind: ScalarKind) -> Res<Value> {
-        let raw = f.load(kind.storage(), pointer, None);
+        // A VAR_IN_OUT binding may point into a byte-aligned process image.
+        let raw = f.load(kind.storage(), pointer, Some(1));
         if kind == ScalarKind::Bool {
             Ok(f.icmp("ne", &raw, &Value::int(8, 0)))
         } else {
@@ -637,7 +638,7 @@ impl Lowerer<'_> {
         } else {
             value.clone()
         };
-        f.store(&stored, pointer, None);
+        f.store(&stored, pointer, Some(1));
     }
 
     fn read_bitfield(

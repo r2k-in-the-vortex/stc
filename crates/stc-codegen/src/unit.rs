@@ -925,7 +925,9 @@ impl Lowerer<'_> {
         }
         let by_pointer = data.direction != ArgDirection::Input || facts.is_contiguous_aggregate();
         let storage = facts.llvm_storage.clone();
-        let llvm = if by_pointer {
+        let llvm = if data.direction == ArgDirection::InOut && self.uses_alias_view(data.ty)? {
+            Self::alias_type()
+        } else if by_pointer {
             IrType::Ptr
         } else {
             storage.clone()

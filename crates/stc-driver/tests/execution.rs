@@ -4175,3 +4175,122 @@ END_PROGRAM
     let (snap, _) = run_transfer("dotted", source, false, false);
     check_transfer(&snap, &[("PERSISTENT", "-165"), ("AUTOMATIC", "-165")]);
 }
+
+#[test]
+fn split_inout_views() {
+    let source = r#"
+TYPE
+ Pair : STRUCT X : DINT; Y : DINT; END_STRUCT;
+ Wrapper : STRUCT Leading : DINT; Item : Pair; END_STRUCT;
+END_TYPE
+VAR_GLOBAL
+ P : Pair; Observed : DINT; AfterCall : DINT; Other : DINT;
+ G : Wrapper; Nested : DINT; LocalResult : DINT; Rebound : DINT;
+END_VAR
+FUNCTION Update : BOOL
+VAR_IN_OUT A : Pair; END_VAR
+  A.X := -2;
+  Observed := P.X;
+  P.Y := 42;
+  Update := TRUE;
+END_FUNCTION
+FUNCTION Change : DINT
+VAR_IN_OUT A : Pair; B : Pair; END_VAR
+  A.X := 33;
+  Change := B.X;
+END_FUNCTION
+FUNCTION Forward : DINT
+VAR_IN_OUT W : Wrapper; END_VAR
+  Forward := Change(W.Item, W.Item);
+END_FUNCTION
+FUNCTION ViaRef : DINT
+VAR_IN_OUT A : Pair; END_VAR
+VAR r : REF_TO Pair; END_VAR
+  r := REF(A);
+  r^.X := 77;
+  ViaRef := A.X;
+END_FUNCTION
+FUNCTION LocalTest : DINT
+VAR L : Wrapper; END_VAR
+  LocalTest := Forward(L);
+  Rebound := ViaRef(L.Item);
+END_FUNCTION
+PROGRAM Main
+VAR ok : BOOL; END_VAR
+  P.X := 65536;
+  ok := Update(P);
+  AfterCall := P.X;
+  Other := P.Y;
+  Nested := Forward(G);
+  LocalResult := LocalTest();
+END_PROGRAM
+"#;
+    for release in [false, true] {
+        let (snap, ir) = run_transfer("split_alias", source, false, release);
+        check_transfer(
+            &snap,
+            &[
+                ("OBSERVED", "-2"),
+                ("AFTERCALL", "-2"),
+                ("OTHER", "42"),
+                ("NESTED", "33"),
+                ("LOCALRESULT", "33"),
+                ("REBOUND", "77"),
+            ],
+        );
+        assert!(ir.contains("{ ptr, ptr } %a0"));
+    }
+}
+
+#[test]
+fn split_inout_index_and_fb_forwarding() {
+    let source = r#"
+TYPE Pair : STRUCT X : DINT; Y : DINT; END_STRUCT;
+ Pairs : ARRAY[1..3] OF Pair; END_TYPE
+VAR_GLOBAL Values : Pairs; Calls, ResultA, ResultB, ResultC : DINT; END_VAR
+FUNCTION NextIndex : DINT
+  Calls := Calls + 1;
+  NextIndex := 2;
+END_FUNCTION
+FUNCTION ReadAfterWrite : DINT
+VAR_IN_OUT A : Pair; END_VAR
+  A.X := A.X + 1;
+  ReadAfterWrite := Values[2].X;
+END_FUNCTION
+FUNCTION ForwardIndex : DINT
+VAR_IN_OUT Arr : Pairs; END_VAR
+  ForwardIndex := ReadAfterWrite(Arr[NextIndex()]);
+END_FUNCTION
+FUNCTION_BLOCK Relay
+VAR_IN_OUT A : Pair; END_VAR
+  ResultB := ReadAfterWrite(A);
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK AddressRelay
+VAR_IN_OUT A : Pair; END_VAR
+VAR_TEMP R : REF_TO Pair; END_VAR
+  R := REF(A);
+  R^.Y := 45;
+END_FUNCTION_BLOCK
+FUNCTION LocalCall : DINT
+VAR fb : AddressRelay; Item : Pair; END_VAR
+  fb(A := Item);
+  LocalCall := Item.Y;
+END_FUNCTION
+PROGRAM Main
+VAR fb : Relay; END_VAR
+  ResultA := ForwardIndex(Values);
+  fb(A := Values[NextIndex()]);
+  ResultC := LocalCall();
+END_PROGRAM
+"#;
+    let (snap, _) = run_transfer("alias_index", source, false, false);
+    check_transfer(
+        &snap,
+        &[
+            ("RESULTA", "1"),
+            ("RESULTB", "2"),
+            ("RESULTC", "45"),
+            ("CALLS", "2"),
+        ],
+    );
+}

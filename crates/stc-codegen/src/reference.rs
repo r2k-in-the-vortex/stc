@@ -58,7 +58,7 @@ impl Lowerer<'_> {
                 span,
             ));
         };
-        let Some(resolved) = self.resolve_place_pointer(f, info, &path)? else {
+        let Some(resolved) = self.addressable_place(f, info, &path)? else {
             return Err(CodegenError::unsupported(
                 codes::CODEGEN_UNSUPPORTED,
                 "the reference target has no stable storage".into(),

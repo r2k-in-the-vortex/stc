@@ -14,6 +14,7 @@
 //! and retained state) and are kept here with the place model.
 #![allow(dead_code)]
 
+mod alias;
 use std::collections::BTreeMap;
 
 use stc_hir::{
@@ -143,6 +144,13 @@ enum PersistentBase {
 /// its base-first leaf ordinals.
 #[derive(Clone, Debug)]
 enum Cursor {
+    /// An aggregate viewed through its contiguous base or its leaf addresses.
+    Alias {
+        ty: TyId,
+        base: Value,
+        table: Value,
+        dim: usize,
+    },
     /// Contiguous transient/local storage.
     Contiguous {
         /// Current type.
@@ -226,7 +234,7 @@ enum Cursor {
 impl Cursor {
     fn ty(&self) -> TyId {
         match self {
-            Self::Contiguous { ty, .. } => *ty,
+            Self::Contiguous { ty, .. } | Self::Alias { ty, .. } => *ty,
             Self::Table { ty, .. } => *ty,
             Self::Persistent { ty, .. } => *ty,
             Self::Object { ty, .. } => *ty,
@@ -292,9 +300,17 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Returns `true` when a place's base type is or contains an object.
-    fn path_has_class(&self, path: &PlacePath) -> bool {
+    /// Objects and aggregate aliases require cursor-based storage resolution.
+    fn needs_cursor(&self, path: &PlacePath) -> bool {
         match &path.base {
+            PlaceBase::Param(id)
+                if self.hir.param(*id).direction == stc_hir::ArgDirection::InOut
+                    && self
+                        .uses_alias_view(self.hir.param(*id).ty)
+                        .unwrap_or(false) =>
+            {
+                true
+            }
             PlaceBase::ObjectDeref { .. } => true,
             PlaceBase::This(owner) => match &self.hir.defs[owner.index()].kind {
                 DefKind::Program { fields, .. } => fields
@@ -421,6 +437,14 @@ impl Lowerer<'_> {
                 let Some(storage) = info.params.get(param).cloned() else {
                     return Ok(None);
                 };
+                if storage.ty == Self::alias_type() {
+                    return Ok(Some(Cursor::Alias {
+                        ty,
+                        base: f.extract_value(&storage, 0, IrType::Ptr),
+                        table: f.extract_value(&storage, 1, IrType::Ptr),
+                        dim: 0,
+                    }));
+                }
                 let facts = self.types.facts(ty)?.clone();
                 if facts.is_class() {
                     Cursor::ClassSlot { ty, slot: storage }
@@ -620,6 +644,12 @@ impl Lowerer<'_> {
         let last = steps.len() == 1;
         let cursor = self.deref_class_cursor(f, cursor, span)?;
         let next = match cursor {
+            Cursor::Alias {
+                ty,
+                base,
+                table,
+                dim,
+            } => self.alias_step(f, info, ty, base, table, dim, step, last, span)?,
             Cursor::Contiguous {
                 ty,
                 pointer,
@@ -738,6 +768,9 @@ impl Lowerer<'_> {
         let facts = self.types.facts(ty)?.clone();
         if facts.is_class() {
             let slot = match cursor {
+                Cursor::Alias { .. } => {
+                    return Err(CodegenError::internal("class slot requires one address"));
+                }
                 Cursor::ClassSlot { slot, .. } => slot.clone(),
                 Cursor::ClassValue { handle, .. } => {
                     return Ok(Some(PlaceValue::ClassValue(handle.clone())));
@@ -793,6 +826,7 @@ impl Lowerer<'_> {
             return Ok(Some(PlaceValue::FbRecord(record)));
         }
         Ok(match cursor {
+            Cursor::Alias { .. } => None,
             Cursor::Leaf {
                 pointer, direct, ..
             } => Some(PlaceValue::Leaf(ResolvedPointer {
@@ -861,8 +895,37 @@ impl Lowerer<'_> {
             return Ok(None);
         };
         let mut position = 0;
+        if let Some(alias) = self.fb_alias_cursor(f, info, path)? {
+            cursor = alias;
+            position = 1;
+        }
         while position < path.steps.len() {
             let remaining = &path.steps[position..];
+            // A runtime-selected split element still needs all of its leaf
+            // addresses. Select its slice with one bounds-checked index.
+            if let PlaceStep::Index(index) = remaining[0]
+                && matches!(
+                    cursor,
+                    Cursor::Persistent { dim: 0, .. }
+                        | Cursor::Table { dim: 0, .. }
+                        | Cursor::Object { dim: 0, .. }
+                )
+                && !self.types.is_single_root(cursor.ty())?
+                && matches!(
+                    self.types.category(cursor.ty())?,
+                    TypeCategory::Array { .. }
+                )
+                && self.const_int(index).is_none()
+            {
+                let ty = cursor.ty();
+                let table = self.alias_table(f, info, ty, &cursor)?;
+                cursor = Cursor::Alias {
+                    ty,
+                    base: Value::null_ptr(),
+                    table,
+                    dim: 0,
+                };
+            }
             let Some((next, consumed)) =
                 self.apply_place_step(f, info, cursor, remaining, path.span)?
             else {
@@ -938,6 +1001,17 @@ impl Lowerer<'_> {
         class_handle: bool,
     ) -> Res<ResolvedPointer> {
         match cursor {
+            Cursor::Alias {
+                ty, base, table, ..
+            } => {
+                let index = self.alias_ordinal(*ty, extra)?;
+                let slot = f.gep("ptr", table, &[format!("i64 {index}")], false);
+                let pointer = self.aggregate_pointer(f, *ty, base, extra)?;
+                Ok(ResolvedPointer {
+                    pointer: Self::alias_leaf(f, base, pointer, slot),
+                    direct: None,
+                })
+            }
             Cursor::Contiguous {
                 ty,
                 pointer,
@@ -1027,28 +1101,17 @@ impl Lowerer<'_> {
             .get(&def)
             .cloned()
             .ok_or_else(|| CodegenError::internal("FB has no leaf layout"))?;
-        let cursor = if self.types.facts(ty)?.scalar().is_some() {
-            let pointer = self.alias_address(f, info, actual)?;
-            Cursor::Contiguous {
-                ty,
-                pointer,
-                direct: None,
-                dim: 0,
-            }
-        } else if let Some(pointer) = self.pointer_place_address(f, info, actual)? {
-            Cursor::Contiguous {
-                ty,
-                pointer,
-                direct: None,
-                dim: 0,
-            }
-        } else {
-            let path = self
-                .collect_place(actual)
-                .ok_or_else(|| CodegenError::internal("FB alias requires a place"))?;
-            self.walk_place_cursor(f, info, &path)?
-                .ok_or_else(|| CodegenError::internal("FB alias has no storage"))?
-        };
+        let cursor = self.alias_cursor(f, info, actual)?;
+        if let Some(i) = self.fb_alias_fields(def)?.iter().position(|x| *x == field) {
+            let base = match &cursor {
+                Cursor::Alias { base, .. } | Cursor::Contiguous { pointer: base, .. } => {
+                    base.clone()
+                }
+                _ => Value::null_ptr(),
+            };
+            let slot = f.gep("ptr", table, &[format!("i64 -{}", i + 1)], true);
+            f.store(&base, &slot, Some(8));
+        }
         let mut bound = false;
         for (index, leaf) in layout.leaves.iter().enumerate() {
             let Some(rest) = leaf.segments.strip_prefix(&[RootSegment::Field(field)]) else {
@@ -2486,7 +2549,7 @@ impl Lowerer<'_> {
         info: &BodyInfo,
         path: &PlacePath,
     ) -> Res<Option<ResolvedPointer>> {
-        if self.path_has_class(path) {
+        if self.needs_cursor(path) {
             let Some(cursor) = self.walk_place_cursor(f, info, path)? else {
                 return Ok(None);
             };
@@ -2516,6 +2579,35 @@ impl Lowerer<'_> {
         self.expanded_leaf_pointer(f, info, path)
     }
 
+    /// Whole-object ADR/REF is allowed only for a proven contiguous actual.
+    pub(crate) fn addressable_place(
+        &mut self,
+        f: &mut Function,
+        info: &BodyInfo,
+        path: &PlacePath,
+    ) -> Res<Option<ResolvedPointer>> {
+        if matches!(path.base,PlaceBase::Param(param) if info.params.get(&param).is_some_and(|v|v.ty==Self::alias_type()))
+            || matches!(path.base, PlaceBase::This(_))
+                && matches!(path.steps.first(),Some(PlaceStep::Field(field)) if self.hir.field(*field).direction()==Some(stc_hir::ArgDirection::InOut) && self.uses_alias_view(self.hir.field(*field).ty)?)
+        {
+            let Some(cursor) = self.walk_place_cursor(f, info, path)? else {
+                return Ok(None);
+            };
+            if let Cursor::Alias { base, .. } = cursor {
+                self.check_pointer(f, &base, path.span)?;
+                return Ok(Some(ResolvedPointer {
+                    pointer: base,
+                    direct: None,
+                }));
+            }
+            return Ok(match self.classify_cursor(f, info, &cursor)? {
+                Some(PlaceValue::Leaf(addr)) => Some(addr),
+                _ => None,
+            });
+        }
+        self.resolve_place_pointer(f, info, path)
+    }
+
     /// Resolves a place to the storage form its type needs.
     pub(crate) fn resolve_place_value(
         &mut self,
@@ -2523,7 +2615,7 @@ impl Lowerer<'_> {
         info: &BodyInfo,
         path: &PlacePath,
     ) -> Res<Option<PlaceValue>> {
-        if !self.path_has_class(path) {
+        if !self.needs_cursor(path) {
             return Ok(self
                 .resolve_place_pointer_plain(f, info, path)?
                 .map(PlaceValue::Leaf));
@@ -2542,7 +2634,7 @@ impl Lowerer<'_> {
         path: &PlacePath,
     ) -> Res<Value> {
         let facts = self.types.facts(path.ty)?.clone();
-        if !self.path_has_class(path) {
+        if !self.needs_cursor(path) {
             if let Some(kind) = facts.scalar() {
                 let Some(resolved) = self.resolve_place_pointer_plain(f, info, path)? else {
                     return Err(CodegenError::unsupported(
@@ -2594,7 +2686,7 @@ impl Lowerer<'_> {
         value: Value,
     ) -> Res<()> {
         let facts = self.types.facts(path.ty)?.clone();
-        if !self.path_has_class(path) {
+        if !self.needs_cursor(path) {
             if let Some(kind) = facts.scalar() {
                 let Some(resolved) = self.resolve_place_pointer_plain(f, info, path)? else {
                     return Err(CodegenError::unsupported(
@@ -5139,7 +5231,7 @@ impl Lowerer<'_> {
             return self.image_service_pointer(f, info, address, kind);
         }
         if let Some(path) = self.collect_place(target)
-            && let Some(resolved) = self.resolve_place_pointer(f, info, &path)?
+            && let Some(resolved) = self.addressable_place(f, info, &path)?
         {
             if let Some(address) = &resolved.direct
                 && is_bit_address(address)

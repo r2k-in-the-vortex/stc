@@ -388,14 +388,6 @@ impl Lowerer<'_> {
             };
             let facts = self.types.facts(copy.ty)?.clone();
             let raw = f.load(facts.llvm_storage.clone(), &copy.temp, None);
-            if arg.direction == ArgDirection::InOut {
-                let target = arg
-                    .value
-                    .ok_or_else(|| CodegenError::internal("missing alias target"))?;
-                let path = self.place_path(target, span)?;
-                self.write_aggregate_place(f, info, &path, raw)?;
-                continue;
-            }
             let value = match facts.scalar() {
                 Some(kind) => storage_to_value(f, &raw, kind),
                 None => raw,
@@ -425,16 +417,6 @@ impl Lowerer<'_> {
         }
     }
 
-    fn place_path(&self, target: ExprId, span: Span) -> Res<crate::place::PlacePath> {
-        self.collect_place(target).ok_or_else(|| {
-            CodegenError::unsupported(
-                codes::CODEGEN_UNSUPPORTED,
-                "an aggregate output target must be a place".into(),
-                span,
-            )
-        })
-    }
-
     /// Prepares the pointer for one output or VAR_IN_OUT argument.
     fn prepare_indirect_argument(
         &mut self,
@@ -445,7 +427,6 @@ impl Lowerer<'_> {
         ty: TyId,
         span: Span,
     ) -> Res<(Value, Option<DeferredCopy>)> {
-        let initialize = arg.direction == ArgDirection::InOut;
         let facts = self.types.facts(ty)?.clone();
         let storage = facts.llvm_storage.clone();
         let Some(target) = target else {
@@ -453,11 +434,16 @@ impl Lowerer<'_> {
             f.store(&Value::zero(storage), &temp, None);
             return Ok((temp, None));
         };
-        let transfer = self.hir.output_transfer(arg);
-        if let Some(kind) = facts.scalar() {
-            if initialize {
+        if arg.direction == ArgDirection::InOut {
+            if self.uses_alias_view(ty)? {
+                return Ok((self.aggregate_alias(f, info, target)?, None));
+            }
+            if facts.scalar().is_some() {
                 return Ok((self.alias_address(f, info, target)?, None));
             }
+        }
+        let transfer = self.hir.output_transfer(arg);
+        if let Some(kind) = facts.scalar() {
             let addr = self.output_address(f, info, target)?;
             let direct = transfer.is_some_and(|t| t.direct);
             if direct && addr.addressable() {
@@ -518,12 +504,11 @@ impl Lowerer<'_> {
                 span,
             ));
         }
+        if arg.direction == ArgDirection::InOut {
+            return Err(CodegenError::internal("VAR_IN_OUT requires actual storage"));
+        }
         let temp = f.alloca(storage.clone());
         f.store(&Value::zero(storage.clone()), &temp, None);
-        if initialize {
-            let value = self.read_aggregate_place(f, info, &path)?;
-            f.store(&value, &temp, None);
-        }
         Ok((
             temp.clone(),
             Some(DeferredCopy {

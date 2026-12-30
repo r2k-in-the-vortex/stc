@@ -403,6 +403,7 @@ pub struct Function {
     /// Parameters as `(type, %name)`.
     pub params: Vec<(IrType, String)>,
     blocks: Vec<Block>,
+    entry_allocas: Vec<String>,
     current: usize,
     temp_counter: u32,
     block_counter: u32,
@@ -429,6 +430,7 @@ impl Function {
             ret,
             params,
             blocks: Vec::new(),
+            entry_allocas: Vec::new(),
             current: 0,
             temp_counter: 0,
             block_counter: 0,
@@ -695,6 +697,16 @@ impl Function {
         let pointer = self.temp(IrType::Ptr);
         self.emit_value(&pointer, format!("alloca {ty}"));
         pointer
+    }
+
+    /// Fixed call-site storage must survive the call, but a loop can reuse
+    /// the same space on each iteration. Each activation has its own frame.
+    pub(crate) fn entry_alloca(&mut self, ty: &str) -> Value {
+        let slot = self.temp(IrType::Ptr);
+        // Keep checkpoint insertion indices stable until final rendering.
+        self.entry_allocas
+            .push(format!("{} = alloca {ty}", slot.repr));
+        slot
     }
 
     /// Emits a typed load. `align` is emitted only when explicitly known.
@@ -1105,8 +1117,13 @@ impl Function {
             self.ret.render(),
             self.name
         );
-        for block in &self.blocks {
+        for (index, block) in self.blocks.iter().enumerate() {
             let _ = writeln!(out, "{}:", block.label);
+            if index == 0 {
+                for alloca in &self.entry_allocas {
+                    let _ = writeln!(out, "  {alloca}");
+                }
+            }
             for instruction in &block.instructions {
                 let _ = writeln!(out, "  {}", instruction.render());
             }
