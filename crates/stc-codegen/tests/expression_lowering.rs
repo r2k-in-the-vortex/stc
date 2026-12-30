@@ -33,7 +33,7 @@ END_VAR
   p^ := 3;
   q := p + 1;
   q := q - 1;
-  x := q - p;
+  x := LINT_TO_DINT(q - p);
   p[0] := 4;
   i := p[1];
   pp := ADR(p);
@@ -41,7 +41,7 @@ END_VAR
   r := REF(g);
   p := POINTER TO DINT(r);
   r := REF_TO DINT(p);
-  x := SIZEOF(DINT) + SIZEOF(p) + SIZEOF(p^) + SIZEOF(node);
+  x := UDINT_TO_DINT(SIZEOF(DINT) + SIZEOF(p) + SIZEOF(p^) + SIZEOF(node));
   IF p <> NULL THEN
     x := x + 1;
   END_IF;

@@ -89,6 +89,21 @@ impl Analyzer<'_> {
                         );
                         return None;
                     }
+                    if matches!(self.hir.types.get(self.scalar_base(expected)), Ty::Int(_))
+                        && matches!(self.hir.types.get(self.scalar_base(ty)), Ty::Int(_))
+                        && self.can_assign(expected, ty) == crate::types::Conv::Explicit
+                    {
+                        self.error(
+                            crate::codes::CONV_EXPLICIT,
+                            format!(
+                                "cannot implicitly convert {} to {}",
+                                self.type_name(ty),
+                                self.type_name(expected)
+                            ),
+                            span,
+                        );
+                        return None;
+                    }
                     self.adapt_const(expected, ty, value, span)
                 }
                 None => Some((ty, value)),
@@ -265,7 +280,7 @@ impl Analyzer<'_> {
         }
     }
 
-    fn int_const(
+    pub(crate) fn int_const(
         &mut self,
         value: i128,
         expected: Option<TyId>,
@@ -509,6 +524,20 @@ impl Analyzer<'_> {
     ) -> Option<(TyId, ConstValue)> {
         let operator = unary.operator()?;
         let operand = unary.operand()?;
+        if matches!(
+            operator.kind(),
+            SyntaxKind::PunctMinus | SyntaxKind::PunctPlus
+        ) && let Expr::Literal(literal) = &operand
+            && Self::contextual_literal(literal)
+            && let Some((_, ConstValue::Int(n))) = self.eval_literal(literal, None)
+        {
+            let n = if operator.kind() == SyntaxKind::PunctMinus {
+                -n
+            } else {
+                n
+            };
+            return self.int_const(n, expected, unary.token_span());
+        }
         let (ty, value) = self.eval_const_expr(&operand, expected, ns)?;
         let span = unary.token_span();
         match operator.kind() {
@@ -605,6 +634,24 @@ impl Analyzer<'_> {
         let (rhs_ty, rhs_value) = self.eval_const_expr(&rhs, None, ns)?;
         let span = binary.token_span();
         let op = bin_op(operator.kind())?;
+        let mut integer_type = None;
+        if let (Some((ls, lw)), Some((rs, rw)), ConstValue::Int(a), ConstValue::Int(b)) = (
+            self.int_layout_of(lhs_ty),
+            self.int_layout_of(rhs_ty),
+            &lhs_value,
+            &rhs_value,
+        ) {
+            let pair = match (Self::untyped_integer(&lhs), Self::untyped_integer(&rhs)) {
+                (true, false) if fits_int(*a, rs, rw) => [rhs_ty, rhs_ty],
+                (false, true) if fits_int(*b, ls, lw) => [lhs_ty, lhs_ty],
+                _ => [lhs_ty, rhs_ty],
+            };
+            let ty = self.promoted_int(&pair, span);
+            if ty == self.hir.types.error() {
+                return None;
+            }
+            integer_type = Some(ty);
+        }
         let lhs = int_value(&lhs_value);
         let rhs = int_value(&rhs_value);
         match op {
@@ -672,7 +719,7 @@ impl Analyzer<'_> {
                     );
                     return None;
                 }
-                let ty = self.promote_int(lhs_ty, rhs_ty);
+                let ty = integer_type?;
                 let Some((signed, width)) = self.int_layout_of(ty) else {
                     self.error(
                         crate::codes::CONST_FAILURE,
@@ -883,17 +930,18 @@ impl Analyzer<'_> {
         }
     }
 
-    fn promote_int(&self, lhs: TyId, rhs: TyId) -> TyId {
-        let lhs = self.scalar_base(lhs);
-        let rhs = self.scalar_base(rhs);
-        match (self.hir.types.get(lhs), self.hir.types.get(rhs)) {
-            (Ty::Int(a), Ty::Int(b)) => {
-                let width = a.width.max(b.width);
-                self.hir.types.int(a.signed || b.signed, width)
+    fn untyped_integer(expr: &Expr) -> bool {
+        match expr {
+            Expr::Literal(lit) => Self::contextual_literal(lit),
+            Expr::Paren(p) => p.inner().is_some_and(|e| Self::untyped_integer(&e)),
+            Expr::Unary(u)
+                if u.operator().is_some_and(|t| {
+                    matches!(t.kind(), SyntaxKind::PunctMinus | SyntaxKind::PunctPlus)
+                }) =>
+            {
+                u.operand().is_some_and(|e| Self::untyped_integer(&e))
             }
-            (Ty::Int(_), _) => lhs,
-            (_, Ty::Int(_)) => rhs,
-            _ => lhs,
+            _ => false,
         }
     }
 

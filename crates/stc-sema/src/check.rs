@@ -1273,6 +1273,25 @@ impl Analyzer<'_> {
             ),
             _ => (UnOp::Not, false),
         };
+        // A leading sign is parsed separately. Fit the signed value, not
+        // its magnitude, against the eventual assignment or formal type.
+        if matches!(op, UnOp::Plus | UnOp::Neg)
+            && self.contextual_literals.contains(&operand_id)
+            && let ExprKindHir::Literal(lit) = &self.hir.expr(operand_id).kind
+            && let ConstValue::Int(n) = lit.value
+        {
+            let n = if op == UnOp::Neg { -n } else { n };
+            let Some((ty, value)) = self.int_const(n, None, span) else {
+                return self.alloc_error_expr(span);
+            };
+            let id = self.hir.alloc_expr(
+                ExprKindHir::Literal(stc_hir::LiteralHir { value }),
+                ty,
+                span,
+            );
+            self.contextual_literals.insert(id);
+            return id;
+        }
         if !valid {
             self.error(
                 crate::codes::TYPE_INVALID_OPERAND,
@@ -1334,6 +1353,10 @@ impl Analyzer<'_> {
         span: Span,
     ) -> ExprId {
         let _ = ctx;
+        // A fitting untyped integer follows its typed peer in either order.
+        if self.is_int_ty(self.hir.expr(lhs).ty) && self.is_int_ty(self.hir.expr(rhs).ty) {
+            self.contextualize_integers(&[lhs, rhs]);
+        }
         let lhs_ty = self.hir.expr(lhs).ty;
         let rhs_ty = self.hir.expr(rhs).ty;
         if lhs_ty == self.hir.types.error() || rhs_ty == self.hir.types.error() {
@@ -1462,6 +1485,9 @@ impl Analyzer<'_> {
     ) -> (ExprId, ExprId, TyId) {
         let lhs_ty = self.hir.expr(lhs).ty;
         let rhs_ty = self.hir.expr(rhs).ty;
+        if self.is_int_ty(lhs_ty) && self.is_int_ty(rhs_ty) {
+            return self.integer_operands(lhs, rhs, span);
+        }
         if self.can_assign(lhs_ty, rhs_ty) != Conv::No {
             let rhs =
                 self.coerce_expr_to(rhs, lhs_ty, false, span, crate::codes::TYPE_INVALID_OPERAND);
@@ -1571,10 +1597,7 @@ impl Analyzer<'_> {
                 ty
             }
             (Ty::Real(_), _) | (_, Ty::Real(_)) => self.hir.types.real(stc_hir::RealTy::Real),
-            (Ty::Int(a), Ty::Int(b)) => {
-                let width = a.width.max(b.width);
-                self.hir.types.int(a.signed || b.signed, width)
-            }
+            (Ty::Int(_), Ty::Int(_)) => self.promoted_int(&[lhs_ty, rhs_ty], span),
             _ => self.hir.types.error(),
         };
         let lhs = self.coerce_expr_to(lhs, result, false, span, crate::codes::TYPE_INVALID_OPERAND);
@@ -1604,13 +1627,7 @@ impl Analyzer<'_> {
             );
             return (lhs, rhs, self.hir.types.error());
         }
-        let result = match (self.hir.types.get(lhs_ty), self.hir.types.get(rhs_ty)) {
-            (Ty::Int(a), Ty::Int(b)) => self
-                .hir
-                .types
-                .int(a.signed || b.signed, a.width.max(b.width)),
-            _ => self.hir.types.error(),
-        };
+        let result = self.promoted_int(&[lhs_ty, rhs_ty], span);
         let lhs = self.coerce_expr_to(lhs, result, false, span, crate::codes::TYPE_INVALID_OPERAND);
         let rhs = self.coerce_expr_to(rhs, result, false, span, crate::codes::TYPE_INVALID_OPERAND);
         (lhs, rhs, result)
@@ -4155,6 +4172,43 @@ impl Analyzer<'_> {
             return Some((self.hir.types.error(), ids));
         }
         let mut ids = ids;
+        use stc_hir::StdFnKind as K;
+        let mut tys = tys;
+        let first = match kind {
+            K::Sel | K::Mux => 1,
+            K::Limit
+            | K::Add
+            | K::Sub
+            | K::Mul
+            | K::Div
+            | K::Mod
+            | K::Max
+            | K::Min
+            | K::Gt
+            | K::Ge
+            | K::Eq
+            | K::Le
+            | K::Lt
+            | K::Ne => 0,
+            _ => ids.len(),
+        };
+        if ids.len() > first + 1 && tys[first..].iter().all(|&ty| self.is_int_ty(ty)) {
+            self.contextualize_integers(&ids[first..]);
+            for i in first..ids.len() {
+                tys[i] = self.hir.expr(ids[i]).ty;
+            }
+            let common = self.promoted_int(&tys[first..], span);
+            for i in first..ids.len() {
+                ids[i] = self.coerce_expr_to(
+                    ids[i],
+                    common,
+                    false,
+                    spans[i],
+                    crate::codes::TYPE_MISMATCH,
+                );
+                tys[i] = common;
+            }
+        }
         let result;
         match kind {
             stc_hir::StdFnKind::Abs
@@ -4264,7 +4318,7 @@ impl Analyzer<'_> {
                 {
                     result = tys[0];
                 } else {
-                    result = self.promoted_int(&tys);
+                    result = self.promoted_int(&tys, span);
                 }
                 for index in 0..ids.len() {
                     ids[index] = self.coerce_expr_to(
@@ -4512,16 +4566,54 @@ impl Analyzer<'_> {
         Some((result, ids))
     }
 
-    fn promoted_int(&self, tys: &[TyId]) -> TyId {
-        let mut width = 8u8;
-        let mut signed = false;
-        for ty in tys {
-            if let Ty::Int(int) = self.hir.types.get(self.scalar_base(*ty)) {
-                width = width.max(int.width);
-                signed |= int.signed;
+    fn contextualize_integers(&mut self, ids: &[ExprId]) {
+        let typed = ids
+            .iter()
+            .filter(|id| !self.contextual_literals.contains(id))
+            .map(|id| self.hir.expr(*id).ty);
+        let Some(ty) = self.common_integer(typed) else {
+            return;
+        };
+        for &id in ids {
+            if matches!(self.hir.types.get(self.hir.expr(id).ty), Ty::Int(_)) {
+                self.adapt_literal(id, ty);
             }
         }
-        self.hir.types.int(signed, width)
+    }
+
+    // D-308. A signed result needs one more bit than the widest unsigned
+    // operand. Round up to a supported width, never beyond LINT.
+    fn common_integer(&self, tys: impl IntoIterator<Item = TyId>) -> Option<TyId> {
+        let (mut signed, mut unsigned) = (0, 0);
+        for ty in tys {
+            let Ty::Int(int) = self.hir.types.get(self.scalar_base(ty)) else {
+                return None;
+            };
+            let max = if int.signed {
+                &mut signed
+            } else {
+                &mut unsigned
+            };
+            *max = (*max).max(int.width);
+        }
+        if signed == 0 {
+            return (unsigned != 0).then(|| self.hir.types.int(false, unsigned));
+        }
+        [8, 16, 32, 64]
+            .into_iter()
+            .find(|&width| width >= signed && width > unsigned)
+            .map(|width| self.hir.types.int(true, width))
+    }
+
+    pub(crate) fn promoted_int(&mut self, tys: &[TyId], span: Span) -> TyId {
+        self.common_integer(tys.iter().copied()).unwrap_or_else(|| {
+            self.error(
+                crate::codes::TYPE_INVALID_OPERAND,
+                "no lossless common integer type, use an explicit conversion",
+                span,
+            );
+            self.hir.types.error()
+        })
     }
 
     fn literal_can_adapt(&self, id: ExprId, target: TyId) -> bool {

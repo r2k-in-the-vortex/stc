@@ -90,7 +90,7 @@ fn access_and_configuration_paths_keep_type_and_permissions() {
 #[test]
 fn rebind_requires_compatible_pointees_but_deref_converts_values() {
     let source =
-        "PROGRAM Main VAR x : INT; r : REF_TO INT; END_VAR r := REF(x); r^ := DINT#2; END_PROGRAM";
+        "PROGRAM Main VAR x : INT; r : REF_TO INT; END_VAR r := REF(x); r^ := SINT#2; END_PROGRAM";
     assert_clean(source);
     rejects(
         &source.replace("REF_TO INT", "REF_TO DINT"),

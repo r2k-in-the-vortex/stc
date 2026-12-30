@@ -25,7 +25,7 @@ impl Conversion {
     // The existing subrange rules accept an inner
     // conversion when the underlying types are compatible.
     fn nested(self, nested: bool) -> Self {
-        if nested && self != Self::No {
+        if nested && self == Self::Exact {
             Self::Implicit
         } else {
             self
@@ -110,10 +110,14 @@ impl HirCrate {
             return Conversion::Implicit;
         }
         if let Ty::Named(dst_def) = dst_ty
-            && matches!(self.defs[dst_def.index()].kind, DefKind::Subrange { .. })
+            && let DefKind::Subrange { base, .. } = self.defs[dst_def.index()].kind
             && matches!(src_ty, Ty::Int(_))
         {
-            return Conversion::Implicit;
+            let base = self.scalar_base(base);
+            if !matches!(self.types.get(base), Ty::Int(_)) {
+                return Conversion::No;
+            }
+            return self.direct_conversion(base, src).nested(true);
         }
         if self.is_class_like(dst) || self.is_class_like(src) {
             return if self.is_subtype(dst, src) {
@@ -123,11 +127,16 @@ impl HirCrate {
             };
         }
         match (dst_ty, src_ty) {
-            (Ty::Int(dst), Ty::Int(_)) => {
-                if dst.width == 0 {
+            (Ty::Int(dst), Ty::Int(src)) => {
+                // D-306. Every value of the source must fit, irrespective of this operand.
+                if dst.width == 0 || src.width == 0 {
                     Conversion::No
-                } else {
+                } else if dst == src {
+                    Conversion::Exact
+                } else if dst.width > src.width && (dst.signed || !src.signed) {
                     Conversion::Implicit
+                } else {
+                    Conversion::Explicit
                 }
             }
             (Ty::Real(_), Ty::Int(_)) => Conversion::Implicit,
@@ -164,7 +173,12 @@ impl HirCrate {
             (Ty::Date(dst), Ty::Date(src)) => {
                 if dst == src {
                     Conversion::Exact
-                } else if date_is_long(*dst) && !date_is_long(*src) {
+                } else if matches!(
+                    (src, dst),
+                    (DateTy::Date, DateTy::LDate)
+                        | (DateTy::Tod, DateTy::LTod)
+                        | (DateTy::DateTime, DateTy::LDateTime)
+                ) {
                     Conversion::Implicit
                 } else {
                     Conversion::Explicit
@@ -384,10 +398,6 @@ impl HirCrate {
     }
 }
 
-fn date_is_long(date: DateTy) -> bool {
-    matches!(date, DateTy::LDate | DateTy::LTod | DateTy::LDateTime)
-}
-
 impl HirCrate {
     /// Check a crate about to cross the codegen boundary. Structural
     /// invariants also hold during error recovery. Transfer invariants
@@ -550,7 +560,7 @@ mod tests {
         let word = t.bit_string(16);
         for (dst, src, expected) in [
             (dint, dint, Conversion::Exact),
-            (dint, t.int(false, 32), Conversion::Implicit),
+            (dint, t.int(false, 32), Conversion::Explicit),
             (real, dint, Conversion::Implicit),
             (dint, real, Conversion::Explicit),
             (word, byte, Conversion::Implicit),
