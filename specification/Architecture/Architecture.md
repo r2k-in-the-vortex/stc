@@ -389,6 +389,36 @@ storage and must not retain the pointer beyond the call.
   aliasing is the user's responsibility per the ST semantics. Conformant `ARRAY [*]` parameters
   use the descriptor described above instead of a bare pointer.
 
+#### Aggregate aliases (D-304)
+
+A write through VAR_IN_OUT is immediately visible through every alias to that
+storage. FUNCTION and METHOD parameters for potentially split structures and
+fixed arrays of such structures use an internal LLVM `{ ptr, ptr }` value.
+One pointer holds the contiguous base or the other holds a table of addresses
+in storage-root order. The inactive pointer is null. A forwarded subobject
+uses the corresponding base offset or table slice. Indexed bindings evaluate
+their index once. Scalars, strings, single-root arrays, conformant descriptors,
+class slots and FB records keep their existing representations.
+
+FB bodies and methods keep their handle and active field table. A call-local
+table replaces in-out entries with the actual leaf addresses. A prefix stores
+optional contiguous bases for aggregate in-outs, numbered backwards in
+base-first order for SUPER. Only the activation owns these tables. No pointer
+to temporary table storage enters a persistent record or retained payload.
+An external method with no active binding cannot obtain a whole contiguous
+address from a split field. A null base traps on such an address request.
+
+A whole-object ADR or REF requires a real contiguous base. The compiler
+propagates that requirement through forwarding and possible dispatch targets
+and diagnoses incompatible actuals at the binding. Taking the address of an
+individually addressable field remains subject to normal lifetime checks.
+Native debug metadata exposes the base when present. Split aliases have no
+contiguous debug address. Inspect their original storage roots individually.
+
+Build callers and callees together. The host ABI, public exports, manifest
+format and persisted layout are unchanged. Online change and rollback assume
+one compiler version. Use a fresh deployment after a compiler upgrade.
+
 ### 4.6 OOP lowering
 
 - Each class/FB type gets one runtime-owned TYPEINFO record and, when it has class method slots,

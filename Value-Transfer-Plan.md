@@ -523,7 +523,28 @@ contiguous, freshly assembled and forwarded split aliases across sizes.
 Include loops and nested calls to check for accumulating stack allocations.
 Report target, build flags and measurements separately from C prototypes.
 
-**Local verification.** 373 HIR, semantic and codegen tests and 40 execution
+**Generated ST measurements (2026-12-29).** Windows x86-64, i7-13850HX,
+Clang 23.1.4, release (-O2). Median of 11 scans after warm-up, 20,000
+iterations per scan, in ns per iteration including loop and indirect call.
+The operation increments the first DINT. These are local measurements,
+not cycle-time bounds. The last two columns are Clang static frame sizes
+for the two loop functions in bytes, excluding callers and callees.
+
+| Fields | Scalar | Contiguous | Build split table each time | Forward | Build frame | Forward frame |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 5.6 | 5.7 | 9.8 | 8.0 | 72 | 72 |
+| 16 | 6.6 | 6.6 | 19.2 | 8.0 | 184 | 72 |
+| 128 | 4.9 | 5.8 | 125.9 | 8.1 | 1080 | 72 |
+
+Forwarding moves the one-time table to the caller. Its frame was 56,
+168 and 1064 bytes respectively. The table is allocated once per call
+site per activation, including in a loop. Run locally with
+
+```powershell
+cargo test --locked -p stc-driver --test module_cli aggregate_alias_cost -- --ignored --nocapture
+```
+
+**Local verification before the descriptor change.** 373 HIR, semantic and codegen tests and 40 execution
 tests passed. Two online watch tests missed their initial baseline and
 the hello project CounterCounts test timed out during concurrent builds.
 All 17 online and four project tests passed on a serial rerun. The owner approved
