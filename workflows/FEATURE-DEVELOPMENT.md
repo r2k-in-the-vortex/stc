@@ -63,11 +63,65 @@ automatable-gate rule in section 4.
 - Update the plan status with every phase completion: phase accepted, commit hash, CI run link.
 - Do not write new code while CI is still running. Wait for the result before starting the next
   change.
-- Before pushing, run the local checks that apply: `python tools/ci/check_docs.py`,
-  `markdownlint`, `cargo xtask traceability --check`, `cargo xtask host-audit --check`, and
-  `git diff --check`.
+- Before every push, run **every automated check the development host can run** against
+  the candidate tree. This includes fixes after a failed run. Use the local gate below.
+  A green local run is required even when CI will repeat the same checks.
 - Use `gh workflow run ci.yml --ref <branch>` when a branch needs CI and the push did not
   trigger it.
+
+### Local gate before pushing
+
+Read [the CI jobs](../.github/workflows/ci.yml) for the candidate revision. Include
+new checks as they appear. Start with inexpensive checks and the exact reproducer
+for any failure. Run the affected suite before the broader checks. A failing local
+check blocks the push. Fix the cause, rerun the failing check and repeat any checks
+whose inputs changed. Keep prior results only for identical inputs and settings.
+
+Use [check_local.py](../tools/ci/check_local.py) as the baseline, or run its steps
+individually. It covers documentation, bridge pins, Markdown lint, formatting,
+Clippy, workspace tests with Clang required and the separate fuzz workspace.
+Include the following in the pre-push evidence, even for a narrow change.
+
+- Run `cargo test --workspace --locked` with `STC_REQUIRE_CLANG=1` and the host
+  inspection tools on PATH (including `llvm-readobj` on Windows). Use the CI
+  warning policy and allow local debugger and loopback connections. If the
+  Windows C vector harness cannot resolve `printf`, set
+  `$env:LINK='/DEFAULTLIB:legacy_stdio_definitions.lib'` in a Visual Studio
+  developer shell with the matching MSVC library directory on `LIB`. Standalone
+  Clang fixtures also need that search path while `LINK` is set. Run
+  `cargo xtask test --suite conformance --locked` explicitly. This exercises the
+  ST files under `tests/conformance`. Inline execution tests cannot substitute
+  for this corpus. Verify that the workspace run covers the UI, execution,
+  projects, online change, debug and cross-target test targets. Run any missing
+  suite or additional CI invocation with different flags, fixtures or environment.
+  Include the ignored debug overhead check on supported hosts.
+- Run `cargo xtask traceability --check`, `cargo xtask host-audit --check`,
+  `cargo xtask cli-reference --check` and `git diff --check` for the full proposed
+  change. Check staged changes too. If private or ignored files interfere with
+  document or source-hash checks, use a clean export of the candidate index.
+- Run local Rust coverage and enforce the project threshold in §11. Run the
+  native package build, verify metadata and checksums and exercise the packaged
+  compiler on a fresh project through clean and rebuild. Compile the cross-target
+  smoke object with Clang.
+- Run the Lean build, placeholder and verification registry checks, differential
+  harness, interpreter tests and vector regeneration. Check generated files for
+  drift. Run extension dependency installation, type checks, tests, packaging,
+  VSIX contents checks and the Electron smoke where supported.
+- Run any other host-supported jobs and phase-specific checks, including ignored
+  acceptance matrices and fuzz smoke runs. If Windows cargo-fuzz forces
+  `/include:main` into a runtime DLL, build only the runtime's `rlib` crate type
+  for fuzzing in a temporary source export. Keep the tracked manifest intact
+  and test the normal DLL in the workspace and package checks.
+  Run each distinct check once per candidate. Equivalent
+  duplicate matrix jobs on the same host need no extra run.
+
+Record the commands, host, results and any checks left to CI with the concrete
+reason in the phase evidence. For example, on Windows leave native Linux and
+macOS execution, Linux-only instrumentation and hardware-specific jobs to their
+matching environments. Use cross-compilation where available. Missing local
+tooling or time cost alone does not justify skipping a supported check. Resolve
+setup issues or raise the blocker under §7. Do not publish artifacts or update
+remote badges during local checks.
 
 ## 6. Commit hygiene
 
@@ -137,7 +191,7 @@ away.
   gate.
 - The project coverage gate is currently 85%. Do not push if project coverage is below that
   limit.
-- Check coverage locally when the change is large enough to move the project number.
+- Check coverage locally before pushing on hosts that support instrumentation (§5).
 
 ## 12. General rules
 
@@ -160,7 +214,8 @@ Use this checklist for every phase:
 - [ ] The phase goal and exit criteria are in the working plan.
 - [ ] The subagent has the plan, scope, constraints, and definition of done.
 - [ ] The change is implemented and the relevant tests are added or updated.
-- [ ] Local checks pass (docs, lint, traceability, host audit, diff check).
+- [ ] All host-supported checks in §5 passed before push, including the full workspace and
+      conformance corpus. Evidence identifies any CI-only checks and why.
 - [ ] The phase commit is pushed and CI is green.
 - [ ] The plan status is updated with the acceptance date, commit, and CI link.
 - [ ] No new code was written while CI was running.

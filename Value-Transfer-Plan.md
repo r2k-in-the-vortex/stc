@@ -621,6 +621,26 @@ conversion, a dropped subrange constraint and an incompatible alias.
 The raw IR inventory covers 127 reviewed operations. Phase 4 CI measured
 132,555 of 154,324 lines. The Phase 5 coverage gate runs in CI.
 
+**CI correction, 2026-12-30.** [Run 52820543975](https://github.com/r2k-in-the-vortex/stc/actions/runs/52820543975)
+on `d0330f7` failed in the standalone conformance corpus. All nine failed
+test jobs on attempt 3 reported the same `traps/subrange.st` error. The
+inline execution fixture had been migrated but the corpus still narrowed
+DINT to INT implicitly. Use an INT source with value 11 and preserve the
+expected runtime range trap for 0..10. The owner approved a separate
+fuzz lockfile synchronization after the expanded local gate caught stale
+workspace versions.
+
+Windows pre-push checks under [workflow §5](workflows/FEATURE-DEVELOPMENT.md)
+passed with Clang 23 and the MSVC library path and stdio setting. The
+standalone conformance suite and all 2,225 workspace tests passed.
+Instrumented tests covered 128,226 of 150,390 lines (85.3%). Ran the
+remaining local checks including debug overhead, AArch64 object emission,
+the native package and fresh project, 74 Lean differential cases, extension
+packaging and the VS Code 1.146.0 smoke. Nine fuzz targets ran for 60 seconds
+each in a temporary Rust-library-only build to avoid the Windows DLL linker
+conflict. Native Linux and macOS runs, the Linux EtherCAT shim and hosted
+artifact publication remain CI-only.
+
 **Goal and work.** Make validation unconditional across migrated routes.
 Restrict unchecked stores, address passing and memory copies to reviewed
 internal operations. Generate cases from an independent expectations table,
