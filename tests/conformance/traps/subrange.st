@@ -4,7 +4,7 @@ END_TYPE
 PROGRAM Main
 VAR
   s : Small;
-  n : DINT;
+  n : INT;
 END_VAR
   n := 11;
   s := n;
