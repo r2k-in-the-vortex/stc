@@ -14,6 +14,7 @@ mod dump;
 mod hir;
 mod id;
 mod implicit_transfer;
+mod integer_transfer;
 mod interner;
 mod program_transfer;
 mod transfer;
@@ -34,8 +35,8 @@ pub use hir::{
     StmtHir, StmtKindHir, TaskHir, UnOp, VarAccessHir, VarSectionKind, Visibility,
 };
 pub use id::{BodyId, DefId, ExprId, FieldId, LocalId, PackageId, ParamId, StdFnId, StmtId, TyId};
+pub use integer_transfer::Conversion;
 pub use interner::{Interner, Symbol};
-pub use transfer::Conversion;
 pub use ty::{
     ArrayBoundTy, ArrayTy, CharTy, DateTy, GenericKind, IntTy, PtrTy, RealTy, RefTy, StringKind,
     StringTy, TimeTy, Ty, TyArena,

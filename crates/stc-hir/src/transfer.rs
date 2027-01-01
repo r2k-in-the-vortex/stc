@@ -3,23 +3,10 @@
 //! (e.g. VAR_IN_OUT) cannot be inferred from value convertibility.
 
 use crate::{
-    CastKind, CharTy, DateTy, DefId, DefKind, DirectSize, ExprId, ExprKindHir, HirCrate, PlaceHir,
-    RealTy, StmtKindHir, StringKind, TimeTy, Ty, TyId,
+    CastKind, CharTy, Conversion, DateTy, DefId, DefKind, DirectSize, ExprId, ExprKindHir,
+    HirCrate, PlaceHir, RealTy, StmtKindHir, StringKind, TimeTy, Ty, TyId,
 };
 use std::collections::BTreeSet;
-
-/// Result of an assignability query.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Conversion {
-    /// No cast node needed (including a subrange used as its base).
-    Exact,
-    /// An implicit conversion is allowed.
-    Implicit,
-    /// Only an explicit conversion is allowed.
-    Explicit,
-    /// No conversion exists.
-    No,
-}
 
 impl Conversion {
     // The existing subrange rules accept an inner
@@ -128,16 +115,7 @@ impl HirCrate {
         }
         match (dst_ty, src_ty) {
             (Ty::Int(dst), Ty::Int(src)) => {
-                // D-306. Every value of the source must fit, irrespective of this operand.
-                if dst.width == 0 || src.width == 0 {
-                    Conversion::No
-                } else if dst == src {
-                    Conversion::Exact
-                } else if dst.width > src.width && (dst.signed || !src.signed) {
-                    Conversion::Implicit
-                } else {
-                    Conversion::Explicit
-                }
+                crate::integer_transfer::classify(src.width, src.signed, dst.width, dst.signed)
             }
             (Ty::Real(_), Ty::Int(_)) => Conversion::Implicit,
             (Ty::Real(RealTy::LReal), Ty::Real(RealTy::Real)) => Conversion::Implicit,
