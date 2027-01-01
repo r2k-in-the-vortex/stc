@@ -4,7 +4,8 @@
 
 Owner approved Q1–Q9 as recommended on 2026-12-22 and authorized Phase 1.
 See D-300 through D-308. Phases 1 through 4 accepted with owner waivers.
-Phase 5 is in progress. The Lean branch stays on hold.
+Phase 5 passed without waivers on 2026-12-31. Phase 6 is in progress.
+The application Lean branch stays on hold.
 
 - Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
   fetch, `origin/WL-7` was one commit behind (`3b565c7`). No base changes.
@@ -619,7 +620,7 @@ promotion pairs passed in debug and release. Folded and native results
 agreed for INT#-1 plus UINT#65535. Release tests rejected a removed
 conversion, a dropped subrange constraint and an incompatible alias.
 The raw IR inventory covers 127 reviewed operations. Phase 4 CI measured
-132,555 of 154,324 lines. The Phase 5 coverage gate runs in CI.
+132,555 of 154,324 lines. Phase 5 passed the CI coverage gate.
 
 **CI correction, 2026-12-30.** [Run 52820543975](https://github.com/r2k-in-the-vortex/stc/actions/runs/52820543975)
 on `d0330f7` failed in the standalone conformance corpus. All nine failed
@@ -653,6 +654,14 @@ type pair. Report exercised, forbidden and inapplicable cases separately.
 Check optimized and debug results, diagnostics, traps, source spans and
 unchanged neighboring storage. Demonstrate detection of a deliberately
 omitted conversion, missing range check and incompatible direct alias.
+
+**Acceptance, 2026-12-31.** All 45 jobs passed at `dc7b030` on
+[attempt 4](https://github.com/r2k-in-the-vortex/stc/actions/runs/52894558960/attempts/4).
+The LSP debounce fixture now waits for initialization and diagnostic delivery.
+It passed 32 repeated runs, the Windows workspace passed 2,225 tests and the
+instrumented run covered 128,244 of 150,408 lines (85.26%). The earlier ARM64
+debugger idle/pause timeout failure remains a separate open runtime issue
+on `codex/debug-session-state` at `0c370f7`. The rerun passed without a waiver.
 
 ### 6. Verify and hand off
 
@@ -691,5 +700,5 @@ No Lean application tooling is required to build the WL-7 fix.
 | 2 | Accepted with owner waiver | 2026-12-26 | `1f07e37` | [51990001862](https://github.com/r2k-in-the-vortex/stc/actions/runs/51990001862) |
 | 3 | Accepted with owner waiver | 2026-12-28 | `dac3368` | [52235804991](https://github.com/r2k-in-the-vortex/stc/actions/runs/52235804991) |
 | 4 | Accepted with owner waiver | 2026-12-29 | `935c0ce` | [52645897397](https://github.com/r2k-in-the-vortex/stc/actions/runs/52645897397) |
-| 5 | IEC integer and export policies approved, implementation in progress | — | — | — |
-| 6 | Verification and handoff | — | — | — |
+| 5 | Accepted | 2026-12-31 | `dc7b030` | [52894558960](https://github.com/r2k-in-the-vortex/stc/actions/runs/52894558960) |
+| 6 | Verification and handoff in progress | — | — | — |
