@@ -9,6 +9,31 @@ cargo test --locked -p stc-driver --test module_cli native_matrix -- --include-i
 cargo test --locked -p stc-codegen --test transfer_inventory
 ```
 
+## Native walkthrough
+
+Build the compiler and runtime from the same revision. The
+[execution harness](../../crates/stc-driver/tests/execution.rs) builds ST
+sources with Clang and checks snapshots. The first two tests use the same
+[assignment fixture](../../crates/stc-driver/tests/fixtures/value_transfer/assignment.st).
+
+```powershell
+cargo test --locked -p stc-driver --test execution -- `
+  assignment_widens_before_writing_each_destination `
+  call_outputs_widen_before_writing_each_destination `
+  call_outputs_commit_in_binding_order_and_stop_on_range_trap `
+  split_inout_views program_connections_convert_on_first_and_later_scans
+```
+
+| Scenario | What to look for |
+| --- | --- |
+| Assignment and copy-out | Seed DINT storage with 65536. Copy INT −2 by assignment and through FB, FUNCTION and METHOD outputs. A partial two-byte store would produce 131070. Every destination must read −2. |
+| Output trap | Bind C, B, A in that order. C sets Head to −2. B tries to write 40000 outside −32768..32767. The process exits with code 4 and a RANGE trap. Bad stays 7 and the later Tail stays 12345. |
+| Writable alias | Inside Update, write −2 through A.X and read global P.X before returning. Observed and AfterCall must both be −2. Check the sibling P.Y is 42. |
+| PROGRAM connection | Connect V := Seed and Y => LastOutput. Both input and output are −2 on scan one and −1 on scan two. This checks the input copy before each call and the output copy afterwards. |
+
+See [upgrade guidance](../../USER-GUIDE.md#upgrading-projects-that-move-values-between-types)
+for diagnostics, writable parameter conventions and deployment.
+
 ## Reading the results
 
 [expectations.rs](expectations.rs) specifies 29 elementary types without

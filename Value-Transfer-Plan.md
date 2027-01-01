@@ -677,6 +677,69 @@ emitter to the resolved transfers and remove only exclusions supported by
 new agreement and native tests. Recheck the watchdog and earlier examples.
 No Lean application tooling is required to build the WL-7 fix.
 
+**Proof evidence, 2026-12-31.** The HIR integer arm calls
+[`classify`](crates/stc-hir/src/integer_transfer.rs) with source then destination
+width and signedness. Charon `7b462d9` and Aeneas `ab34bd2` extracted that
+production function on the pinned Ubuntu host. The [model header](lean/aeneas/StcGenerated/IntegerTransfer/Model.lean)
+records the commands and hashes. Repeating extraction yielded identical bytes
+for the generated body. No toolchain pins changed.
+
+The [exact theorems](lean/Stc/Exact/Transfer.lean) cover all fitting mathematical
+integers. The [bridge](lean/aeneas/Bridge/IntegerTransfer.lean) checks the actual
+classifier against the lossless layout rule. For elementary integer widths
+8, 16, 32 and 64, all admitted inputs convert to the same value and fit the
+destination. The extracted exact kernel result follows by composition with
+`convert_refines`. Exact copies preserve bits. A separate check of inclusive
+destination bounds still rejects 11 for 0..10, even with identical layouts.
+This establishes neither guard insertion nor correctness of HIR traversal,
+LLVM lowering, aliasing or explicit casts. Retain the independent matrix
+and native tests for those boundaries.
+
+Lean 4.35.0 compiled all three new modules against the existing bridge cache
+after comparing dependency sources. The pinned-host audit used
+`#print axioms` on `classifier_iff`, `implicit_preserves`, `direct_store` and
+`generated_preserves` in `Stc.Bridge.IntegerTransfer`. Only `propext`,
+`Classical.choice` and `Quot.sound` appeared. Extraction remains trusted.
+The new registry records P2-T34, P2-T35 and P2-E08 make no new V1 claim.
+
+**Walkthrough.** See the [reproduction commands](tests/transfer/README.md#native-walkthrough)
+and [upgrade guidance](USER-GUIDE.md#upgrading-projects-that-move-values-between-types).
+Use fresh builds for compiler upgrades. Keep both generations on one
+compiler version when testing online change.
+
+**Windows checks, 2026-12-31.** Ran `cargo fmt --all -- --check`, workspace
+Clippy with warnings denied, `cargo test --workspace --locked --no-fail-fast`
+with Clang required (2,225 passed), separate `cargo xtask test --suite conformance --locked`,
+the ignored debug overhead check and xtask traceability, host audit and CLI
+reference checks. The full transfer matrix repeated the 74/189/578 split
+in debug and release. The native matrix repeated 1,248 writes and 282
+expected traps per mode. Optimized malformed-operand, implicit-transfer
+and raw inventory tests passed. Separate debug and release executable
+snapshots matched every walkthrough row. `stc check` rejected the typed
+sign change with STC-E-CONV-002 and wrong-width alias with STC-E-CALL-002.
+
+`lake build`, `lake exe stc-sem-tests`, `lake exe vectors`, the placeholder
+scan, registry audit (95 records) and 74-case differential corpus passed.
+The standard bridge check matched four source pins and both checked-in
+models. The extra `--require-generated` check also requests the optional
+Wire fallback, which is absent on this branch. Verified the new model
+explicitly. Documentation and Markdown checks used an index export.
+The locked fuzz check and nine one-minute smokes passed using the Phase 5
+Windows workaround. Verified the AArch64 object, native package metadata,
+checksums and fresh-project lifecycle. Reused unchanged VSIX build checks
+and ran Electron with the new packaged compiler, including online change.
+Native Linux and macOS execution, Linux EtherCAT shim and hosted artifact
+publication require CI.
+
+**Separate follow-up approved by owner, 2026-12-31.** During `cargo llvm-cov --workspace --locked`,
+the coverage CLI quiet-mode case timed out waiting for UsesAddOne (5 s)
+while Electron smoke was active. The ordinary run and all 11 instrumented
+coverage CLI tests run serially passed. No timeout was changed. Investigate
+`quiet_suppresses_the_human_summary_but_still_writes_reports` under load
+separately. The cause is unconfirmed. The full isolated rerun passed all
+2,222 instrumented tests, including the original quiet-mode case. Coverage
+was 128,254 of 150,416 lines (85.3%). The 85% gate and report generation passed.
+
 ## Boundaries and workflow gates
 
 - No new ST syntax, conversion families, pointer arithmetic, scheduler or
