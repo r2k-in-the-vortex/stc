@@ -4,8 +4,9 @@
 
 Owner approved Q1–Q9 as recommended on 2026-12-22 and authorized Phase 1.
 See D-300 through D-308. Phases 1 through 4 accepted with owner waivers.
-Phase 5 passed without waivers on 2026-12-31. Phase 6 verification is green.
-The owner walkthrough review is pending before a PR to `WL-7`.
+Phase 5 passed without waivers on 2026-12-31. The owner accepted the Phase 6
+walkthrough on 2027-01-01 and authorized a PR to `WL-7`. Merge remains with
+the owner.
 The application Lean branch stays on hold.
 
 - Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
@@ -778,4 +779,4 @@ ran the resulting executables with `--snapshot`. Both modes gave these results.
 | 3 | Accepted with owner waiver | 2026-12-28 | `dac3368` | [52235804991](https://github.com/r2k-in-the-vortex/stc/actions/runs/52235804991) |
 | 4 | Accepted with owner waiver | 2026-12-29 | `935c0ce` | [52645897397](https://github.com/r2k-in-the-vortex/stc/actions/runs/52645897397) |
 | 5 | Accepted | 2026-12-31 | `dc7b030` | [52894558960](https://github.com/r2k-in-the-vortex/stc/actions/runs/52894558960) |
-| 6 | CI green, awaiting owner walkthrough approval | — | `b2349d4` | [53068523839](https://github.com/r2k-in-the-vortex/stc/actions/runs/53068523839) |
+| 6 | Accepted after owner walkthrough | 2027-01-01 | `b2349d4` | [53068523839](https://github.com/r2k-in-the-vortex/stc/actions/runs/53068523839) |
