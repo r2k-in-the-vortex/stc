@@ -4,7 +4,8 @@
 
 Owner approved Q1–Q9 as recommended on 2026-12-22 and authorized Phase 1.
 See D-300 through D-308. Phases 1 through 4 accepted with owner waivers.
-Phase 5 passed without waivers on 2026-12-31. Phase 6 is in progress.
+Phase 5 passed without waivers on 2026-12-31. Phase 6 verification is green.
+The owner walkthrough review is pending before a PR to `WL-7`.
 The application Lean branch stays on hold.
 
 - Branch `codex/value-transfer` starts at local `WL-7` (`821c47c`). After
@@ -740,6 +741,19 @@ separately. The cause is unconfirmed. The full isolated rerun passed all
 2,222 instrumented tests, including the original quiet-mode case. Coverage
 was 128,254 of 150,416 lines (85.3%). The 85% gate and report generation passed.
 
+**Phase 6 review, 2026-12-31.** All 45 jobs passed at `b2349d4` in
+[CI 53068523839](https://github.com/r2k-in-the-vortex/stc/actions/runs/53068523839).
+No waiver or rerun was needed. The Windows walkthrough built each source
+with `stc build --emit=exe,ir` in both `--debug` and `--release` modes and
+ran the resulting executables with `--snapshot`. Both modes gave these results.
+
+| Case | Observed |
+| --- | --- |
+| Assignment and FB output into DINT seeded with 65536 | ViaAssign and ViaBlock both −2 |
+| Ordered output bindings, middle value 40000 | RANGE, process exit 4. Head −2, Bad 7, Tail 12345 |
+| Split record passed to VAR_IN_OUT | Observed −2 inside the call, AfterCall −2, sibling Y 42 |
+| PROGRAM connections over two scans | Input and output both −2 on scan one and −1 on scan two |
+
 ## Boundaries and workflow gates
 
 - No new ST syntax, conversion families, pointer arithmetic, scheduler or
@@ -764,4 +778,4 @@ was 128,254 of 150,416 lines (85.3%). The 85% gate and report generation passed.
 | 3 | Accepted with owner waiver | 2026-12-28 | `dac3368` | [52235804991](https://github.com/r2k-in-the-vortex/stc/actions/runs/52235804991) |
 | 4 | Accepted with owner waiver | 2026-12-29 | `935c0ce` | [52645897397](https://github.com/r2k-in-the-vortex/stc/actions/runs/52645897397) |
 | 5 | Accepted | 2026-12-31 | `dc7b030` | [52894558960](https://github.com/r2k-in-the-vortex/stc/actions/runs/52894558960) |
-| 6 | Verification and handoff in progress | — | — | — |
+| 6 | CI green, awaiting owner walkthrough approval | — | `b2349d4` | [53068523839](https://github.com/r2k-in-the-vortex/stc/actions/runs/53068523839) |
