@@ -3,7 +3,7 @@
 //! The ESI declares which sync managers, PDOs and entries a device supports.
 //! It does not decide the machine configuration: the engineer selects declared
 //! PDOs and may remap only from the entries the accepted ESI declares for that
-//! device and direction (D-269). Fixed and mandatory PDOs stay assigned, fixed
+//! device and direction (D-269). Mandatory PDOs stay assigned, fixed
 //! entries keep their PDO and order, entry identity and width are never
 //! editable, and `PdoAssign`/`PdoConfig` gate whether a remap is possible at
 //! all. A PDO without an explicit ESI sync-manager declaration is not assigned
@@ -35,6 +35,9 @@ pub struct EntryKey {
 }
 
 impl EntryKey {
+    fn is_padding(self) -> bool {
+        self.index == 0 && self.subindex <= 1
+    }
     /// Creates an entry key.
     #[must_use]
     pub fn new(index: u16, subindex: u8) -> Self {
@@ -67,7 +70,7 @@ pub struct DeclaredEntry {
     /// Object index and subindex.
     pub key: EntryKey,
     /// Declared bit length; never editable.
-    pub bit_len: u8,
+    pub bit_len: u16,
     /// Optional declared name.
     pub name: Option<String>,
     /// Optional declared data type.
@@ -108,13 +111,15 @@ impl DeclaredEntry {
 /// One declared PDO alternative, including its constraints.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PdoAlternative {
+    /// Virtual mapping declared by the device.
+    pub virtual_pdo: bool,
     /// Direction from the declaring element.
     pub direction: PdoDirection,
     /// PDO index.
     pub index: u16,
     /// Declared sync manager, when the ESI declares one.
     pub sm: Option<u8>,
-    /// `Fixed="1"`: no reassignment, omission, reorder or move.
+    /// `Fixed="1"`: the mapping of this PDO is immutable when assigned.
     pub fixed: bool,
     /// `Mandatory="1"`: the PDO must stay assigned.
     pub mandatory: bool,
@@ -134,6 +139,7 @@ impl PdoAlternative {
             direction: pdo.direction,
             index: pdo.index,
             sm: pdo.sm,
+            virtual_pdo: pdo.virtual_pdo,
             fixed: pdo.fixed,
             mandatory: pdo.mandatory,
             excluded_sm: pdo.excluded_sm.clone(),
@@ -142,6 +148,7 @@ impl PdoAlternative {
             entries: pdo
                 .entries
                 .iter()
+                .filter(|e| e.index != 0 || e.subindex != 0 || e.bit_len != 0)
                 .map(|entry| DeclaredEntry {
                     key: EntryKey::new(entry.index, entry.subindex),
                     bit_len: entry.bit_len,
@@ -207,6 +214,8 @@ impl PdoAlternative {
 /// The declared PDO/sync-manager capabilities of one device description.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PdoCapabilities {
+    /// Declared sync manager alternatives.
+    pub mappings: Vec<super::esi::model::SmMapping>,
     /// Device name from the ESI.
     pub name: String,
     /// Device type name from the ESI.
@@ -236,6 +245,7 @@ impl PdoCapabilities {
     #[must_use]
     pub fn from_device(device: &DeviceDescription) -> Self {
         Self {
+            mappings: device.mappings.clone(),
             name: device.name.clone(),
             type_name: device.type_name.clone(),
             vendor_id: device.vendor_id,
@@ -270,9 +280,26 @@ impl PdoCapabilities {
             PdoDirection::Rx => &self.rx_pdos,
             PdoDirection::Tx => &self.tx_pdos,
         };
-        pdos.iter().find(|pdo| pdo.index == index)
+        let mut matches = pdos.iter().filter(|pdo| pdo.index == index);
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 
+    pub(super) fn selected_alternative(&self, p: &SelectedPdo) -> Option<&PdoAlternative> {
+        let mut candidates = self
+            .rx_pdos
+            .iter()
+            .chain(self.tx_pdos.iter())
+            .filter(|a| a.direction == p.direction && a.index == p.index);
+        let first = candidates.next()?;
+        // Older documents omit the virtual flag. Only infer it for an unambiguous index.
+        if first.virtual_pdo == p.virtual_pdo
+            || (!p.virtual_pdo && candidates.clone().next().is_none())
+        {
+            return Some(first);
+        }
+        candidates.find(|a| a.virtual_pdo == p.virtual_pdo)
+    }
     /// Every declaration of `key` in `direction`, in declaration order.
     pub fn declarations(
         &self,
@@ -294,14 +321,75 @@ impl PdoCapabilities {
         self.declarations(key, direction).next()
     }
 
-    /// The engineer's starting proposal: every declared PDO with its declared
+    /// The engineer's starting proposal: every PDO with an explicit Sm and its declared
     /// entries, in declaration order. Applying it is an explicit action.
     #[must_use]
     pub fn default_selection(&self) -> PdoSelection {
+        self.default_mapping()
+            .and_then(|m| self.named_selection(m))
+            .unwrap_or_else(|| self.declared_selection())
+    }
+    /// Multiple marked defaults are ambiguous. Preserve the base Sm assignment.
+    pub(super) fn default_mapping(&self) -> Option<&super::esi::model::SmMapping> {
+        let mut marked = self.mappings.iter().filter(|m| m.default);
+        let m = marked.next()?;
+        if marked.next().is_some() {
+            None
+        } else {
+            Some(m)
+        }
+    }
+    /// Resolve a named assignment without inventing PDOs or changing their entries.
+    pub fn named_selection(&self, m: &super::esi::model::SmMapping) -> Option<PdoSelection> {
+        if m.managers.is_empty() {
+            return None;
+        }
+        let all = self.all_pdos();
+        let mut pdos = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (sm, indices) in &m.managers {
+            for index in indices {
+                let mut matches = all.pdos.iter().filter(|p| p.index == *index);
+                let first = matches.next()?;
+                let mut p = if matches.next().is_none() {
+                    first.clone()
+                } else {
+                    // For a shared index the declared manager must disambiguate.
+                    let mut on_manager = all.pdos.iter().filter(|p| {
+                        p.index == *index
+                            && self
+                                .selected_alternative(p)
+                                .is_some_and(|a| a.sm == Some(*sm))
+                    });
+                    let item = on_manager.next()?;
+                    if on_manager.next().is_some() {
+                        return None;
+                    }
+                    item.clone()
+                };
+                if !seen.insert((p.direction, p.index, p.virtual_pdo)) {
+                    return None;
+                }
+                p.sm = *sm;
+                pdos.push(p);
+            }
+        }
+        Some(PdoSelection { pdos })
+    }
+    fn declared_selection(&self) -> PdoSelection {
+        let mut selection = self.all_pdos();
+        selection.pdos.retain(|p| {
+            self.selected_alternative(p)
+                .is_some_and(|alt| alt.sm.is_some())
+        });
+        selection
+    }
+    pub(super) fn all_pdos(&self) -> PdoSelection {
         PdoSelection {
             pdos: self
                 .alternatives()
                 .map(|pdo| SelectedPdo {
+                    virtual_pdo: pdo.virtual_pdo,
                     direction: pdo.direction,
                     index: pdo.index,
                     sm: pdo.sm.unwrap_or(0),
@@ -419,12 +507,19 @@ fn dc_op_mode_json(mode: &DcOpMode) -> Json {
             "sync0_factor".into(),
             Json::optional(
                 mode.sync0_factor
-                    .map(|value| Json::unsigned(u64::from(value))),
+                    .map(|value| Json::signed(i64::from(value))),
             ),
         ),
         (
             "sync0_shift".into(),
             Json::signed(i64::from(mode.sync0_shift)),
+        ),
+        (
+            "sync1_factor".into(),
+            Json::optional(
+                mode.sync1_factor
+                    .map(|value| Json::signed(i64::from(value))),
+            ),
         ),
         (
             "sync1_cycle".into(),
@@ -449,7 +544,7 @@ pub struct SelectedEntry {
     /// Object subindex.
     pub subindex: u8,
     /// Declared bit length.
-    pub bit_len: u8,
+    pub bit_len: u16,
     /// The declared PDO this entry came from.
     pub declared_in: u16,
 }
@@ -483,6 +578,8 @@ impl SelectedEntry {
 /// One selected PDO with its effective entries and constraint facts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedPdo {
+    /// Virtual and physical mappings can share a PDO number.
+    pub virtual_pdo: bool,
     /// Direction from the declaring element.
     pub direction: PdoDirection,
     /// PDO index; never synthesized.
@@ -514,7 +611,7 @@ impl SelectedPdo {
         self.entries
             .iter()
             .map(|entry| u32::from(entry.bit_len))
-            .sum()
+            .fold(0, u32::saturating_add)
     }
 
     /// Structured projection.
@@ -528,6 +625,7 @@ impl SelectedPdo {
                 Json::string(format!("0x{:04x}", self.index)),
             ),
             ("sm".into(), Json::unsigned(u64::from(self.sm))),
+            ("virtual".into(), Json::Bool(self.virtual_pdo)),
             ("fixed".into(), Json::Bool(self.fixed)),
             ("mandatory".into(), Json::Bool(self.mandatory)),
             (
@@ -567,9 +665,17 @@ impl PdoSelection {
     /// Returns the selected PDO with this index and direction.
     #[must_use]
     pub fn pdo(&self, index: u16, direction: PdoDirection) -> Option<&SelectedPdo> {
-        self.pdos
+        let mut matches = self
+            .pdos
             .iter()
-            .find(|pdo| pdo.index == index && pdo.direction == direction)
+            .filter(|pdo| pdo.index == index && pdo.direction == direction);
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
+    // CoE assignment and mapping objects only describe physical PDOs.
+    fn physical_pdos(&self) -> impl Iterator<Item = &SelectedPdo> {
+        self.pdos.iter().filter(|p| !p.virtual_pdo)
     }
 
     /// Iterates every effective entry.
@@ -582,7 +688,10 @@ impl PdoSelection {
     /// Total effective process-image width in bits.
     #[must_use]
     pub fn bit_len(&self) -> u32 {
-        self.pdos.iter().map(SelectedPdo::bit_len).sum()
+        self.pdos
+            .iter()
+            .map(SelectedPdo::bit_len)
+            .fold(0, u32::saturating_add)
     }
 
     /// Validates the selection against the ESI capability model (D-269).
@@ -599,9 +708,20 @@ impl PdoSelection {
         capabilities: &PdoCapabilities,
         position: u16,
     ) -> Result<(), EngineeringDiagnostic> {
+        let matches_mapping = capabilities.mappings.iter().any(|m| {
+            m.managers
+                .iter()
+                .flat_map(|(sm, indices)| indices.iter().map(move |index| (*sm, *index)))
+                .eq(self.pdos.iter().map(|p| (p.sm, p.index)))
+        });
         let mut selected = BTreeSet::new();
         for pdo in &self.pdos {
-            if !selected.insert((pdo.direction, pdo.index)) {
+            let declared = capabilities.selected_alternative(pdo);
+            if !selected.insert((
+                pdo.direction,
+                pdo.index,
+                declared.is_some_and(|a| a.virtual_pdo),
+            )) {
                 return Err(selection_error(
                     "pdo.validate",
                     &capabilities.type_name,
@@ -614,7 +734,7 @@ impl PdoSelection {
                     ),
                 ));
             }
-            let Some(alternative) = capabilities.alternative(pdo.index, pdo.direction) else {
+            let Some(alternative) = declared else {
                 return Err(selection_error(
                     "pdo.validate",
                     &capabilities.type_name,
@@ -627,26 +747,28 @@ impl PdoSelection {
                     ),
                 ));
             };
-            let Some(declared_sm) = alternative.sm else {
-                return Err(selection_error(
-                    "pdo.validate",
-                    &capabilities.type_name,
-                    position,
-                    "a PDO with an explicit ESI sync-manager declaration",
-                    &format!(
-                        "PDO 0x{:04x} declares no sync manager; assignment is not inferred",
-                        pdo.index
-                    ),
-                ));
-            };
-            if pdo.sm != declared_sm {
-                return Err(selection_error(
-                    "pdo.validate",
-                    &capabilities.type_name,
-                    position,
-                    &format!("sync manager {declared_sm} for PDO 0x{:04x}", pdo.index),
-                    &format!("sync manager {} in the selection", pdo.sm),
-                ));
+            if !matches_mapping || alternative.mandatory {
+                let Some(declared_sm) = alternative.sm else {
+                    return Err(selection_error(
+                        "pdo.validate",
+                        &capabilities.type_name,
+                        position,
+                        "a PDO with an explicit ESI sync-manager declaration",
+                        &format!(
+                            "PDO 0x{:04x} declares no sync manager; assignment is not inferred",
+                            pdo.index
+                        ),
+                    ));
+                };
+                if pdo.sm != declared_sm {
+                    return Err(selection_error(
+                        "pdo.validate",
+                        &capabilities.type_name,
+                        position,
+                        &format!("sync manager {declared_sm} for PDO 0x{:04x}", pdo.index),
+                        &format!("sync manager {} in the selection", pdo.sm),
+                    ));
+                }
             }
             if pdo.fixed != alternative.fixed
                 || pdo.mandatory != alternative.mandatory
@@ -666,8 +788,43 @@ impl PdoSelection {
             }
 
             let mut entries = BTreeSet::new();
+            // Gaps are positional layout, even if several share address 0:0.
+            let declared_gaps = alternative
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.key.is_padding())
+                .map(|(i, e)| (i, e.key, e.bit_len));
+            let selected_gaps = pdo
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.key().is_padding())
+                .map(|(i, e)| (i, e.key(), e.bit_len));
+            if !declared_gaps.eq(selected_gaps) {
+                return Err(selection_error(
+                    "pdo.validate",
+                    &capabilities.type_name,
+                    position,
+                    "padding at its declared position and width",
+                    &format!("changed padding in PDO 0x{:04x}", pdo.index),
+                ));
+            }
             for entry in &pdo.entries {
                 let key = entry.key();
+                if key.is_padding() {
+                    if entry.bit_len == 0 || entry.declared_in != pdo.index {
+                        return Err(selection_error(
+                            "pdo.validate",
+                            &capabilities.type_name,
+                            position,
+                            "nonempty padding from the selected PDO",
+                            &format!("invalid padding in PDO 0x{:04x}", pdo.index),
+                        ));
+                    }
+                    entries.insert(key);
+                    continue;
+                }
                 if !entries.insert(key) {
                     return Err(selection_error(
                         "pdo.validate",
@@ -681,9 +838,12 @@ impl PdoSelection {
                         ),
                     ));
                 }
-                let declarations: Vec<&DeclaredEntry> =
-                    capabilities.declarations(key, pdo.direction).collect();
-                let Some(declared) = declarations.first() else {
+                let Some(declared) = (if entry.declared_in == pdo.index {
+                    Some(alternative)
+                } else {
+                    capabilities.alternative(entry.declared_in, pdo.direction)
+                })
+                .and_then(|source| source.entries.iter().find(|e| e.key == key)) else {
                     return Err(selection_error(
                         "pdo.validate",
                         &capabilities.type_name,
@@ -697,11 +857,7 @@ impl PdoSelection {
                         ),
                     ));
                 };
-                if declarations
-                    .iter()
-                    .any(|declared| declared.bit_len != entry.bit_len)
-                    || entry.bit_len == 0
-                {
+                if declared.bit_len != entry.bit_len || entry.bit_len == 0 {
                     return Err(selection_error(
                         "pdo.validate",
                         &capabilities.type_name,
@@ -714,12 +870,13 @@ impl PdoSelection {
                         &format!("bit length {} in the selection", entry.bit_len),
                     ));
                 }
-                if (alternative.fixed || alternative.mandatory) && entry.declared_in != pdo.index {
-                    let constraint = if alternative.fixed {
-                        "fixed"
-                    } else {
-                        "mandatory"
-                    };
+                if entry.declared_in != pdo.index
+                    && (alternative.fixed
+                        || capabilities
+                            .alternative(entry.declared_in, pdo.direction)
+                            .is_some_and(|source| source.fixed))
+                {
+                    let constraint = "fixed";
                     return Err(selection_error(
                         "pdo.validate",
                         &capabilities.type_name,
@@ -755,22 +912,6 @@ impl PdoSelection {
                         &format!("entries {observed}"),
                     ));
                 }
-            } else if alternative.mandatory {
-                for declared in &alternative.entries {
-                    if !entries.contains(&declared.key) {
-                        return Err(selection_error(
-                            "pdo.validate",
-                            &capabilities.type_name,
-                            position,
-                            &format!(
-                                "mandatory entry {} to stay included in PDO 0x{:04x}",
-                                declared.key.describe(),
-                                pdo.index
-                            ),
-                            "the entry was omitted",
-                        ));
-                    }
-                }
             }
         }
 
@@ -795,16 +936,11 @@ impl PdoSelection {
         }
 
         for alternative in capabilities.alternatives() {
-            let key = (alternative.direction, alternative.index);
-            if alternative.fixed && !selected.contains(&key) {
-                return Err(selection_error(
-                    "pdo.validate",
-                    &capabilities.type_name,
-                    position,
-                    &format!("fixed PDO 0x{:04x} to stay assigned", alternative.index),
-                    "the PDO was omitted",
-                ));
-            }
+            let key = (
+                alternative.direction,
+                alternative.index,
+                alternative.virtual_pdo,
+            );
             if alternative.mandatory && !selected.contains(&key) {
                 return Err(selection_error(
                     "pdo.validate",
@@ -817,11 +953,19 @@ impl PdoSelection {
         }
 
         for pdo in &self.pdos {
-            let Some(alternative) = capabilities.alternative(pdo.index, pdo.direction) else {
+            let Some(alternative) = capabilities.selected_alternative(pdo) else {
                 continue;
             };
             for excluded in &alternative.exclude {
-                if selected.contains(&(pdo.direction, *excluded)) {
+                // TwinCAT retains EP5001 self-references while assigning the PDO.
+                // Exclusions constrain pairs of distinct PDO indices.
+                if *excluded == pdo.index {
+                    continue;
+                }
+                if selected
+                    .iter()
+                    .any(|&(dir, idx, _)| dir == pdo.direction && idx == *excluded)
+                {
                     return Err(selection_error(
                         "pdo.validate",
                         &capabilities.type_name,
@@ -859,7 +1003,23 @@ impl PdoSelection {
         }
 
         let (assignment_changed, mapping_changed) = self.deviations(capabilities);
-        if assignment_changed && !capabilities.mailbox.pdo_assign {
+        // A vendor mapping that changes only virtual PDOs does not alter the
+        // slave's assignment objects. Never extend this exception to real PDOs.
+        let physical = |s: &Self| {
+            s.pdos
+                .iter()
+                .filter(|p| {
+                    !capabilities
+                        .selected_alternative(p)
+                        .is_some_and(|a| a.virtual_pdo)
+                })
+                .map(|p| (p.direction, p.index, p.sm))
+                .collect::<Vec<_>>()
+        };
+        if assignment_changed
+            && !capabilities.mailbox.pdo_assign
+            && !(matches_mapping && physical(self) == physical(&capabilities.default_selection()))
+        {
             return Err(selection_error(
                 "pdo.validate",
                 &capabilities.type_name,
@@ -894,7 +1054,7 @@ impl PdoSelection {
     pub fn validate_facts(&self, device: &str, position: u16) -> Result<(), EngineeringDiagnostic> {
         let mut pdos = BTreeSet::new();
         for pdo in &self.pdos {
-            let key = (pdo.direction, pdo.index);
+            let key = (pdo.direction, pdo.index, pdo.virtual_pdo);
             if !pdos.insert(key) {
                 return Err(selection_error(
                     "pdo.validate",
@@ -906,7 +1066,7 @@ impl PdoSelection {
             }
             let mut entries = BTreeSet::new();
             for entry in &pdo.entries {
-                if !entries.insert(entry.key()) {
+                if !entry.key().is_padding() && !entries.insert(entry.key()) {
                     return Err(selection_error(
                         "pdo.validate",
                         device,
@@ -978,7 +1138,7 @@ impl PdoSelection {
         let assignment_changed = assignment(self) != assignment(&default);
         let mut mapping_changed = false;
         for pdo in &self.pdos {
-            if let Some(declared) = capabilities.alternative(pdo.index, pdo.direction) {
+            if let Some(declared) = capabilities.selected_alternative(pdo) {
                 let declared_keys: Vec<EntryKey> =
                     declared.entries.iter().map(|entry| entry.key).collect();
                 if pdo.entry_keys() != declared_keys {
@@ -1004,16 +1164,14 @@ impl PdoSelection {
     pub fn verify(&self, live: &LivePdoState) -> PdoVerification {
         let mut checks = Vec::new();
         let mut sync_managers: Vec<(PdoDirection, u8)> = self
-            .pdos
-            .iter()
+            .physical_pdos()
             .map(|pdo| (pdo.direction, pdo.sm))
             .collect();
         sync_managers.sort_unstable();
         sync_managers.dedup();
         for (direction, sm) in sync_managers {
             let expected: Vec<u16> = self
-                .pdos
-                .iter()
+                .physical_pdos()
                 .filter(|pdo| pdo.direction == direction && pdo.sm == sm)
                 .map(|pdo| pdo.index)
                 .collect();
@@ -1042,7 +1200,7 @@ impl PdoSelection {
                 }
             }
         }
-        for pdo in &self.pdos {
+        for pdo in self.physical_pdos() {
             let expected = pdo.entry_keys();
             let expected_text = render_keys(&expected);
             match live.mapping_for(pdo.index) {
@@ -1128,7 +1286,7 @@ pub enum CoeValue {
         /// Object subindex.
         subindex: u8,
         /// Declared bit length.
-        bit_len: u8,
+        bit_len: u16,
     },
 }
 
@@ -1142,7 +1300,11 @@ impl CoeValue {
                 index,
                 subindex,
                 bit_len,
-            } => Some((u32::from(index) << 16) | (u32::from(subindex) << 8) | u32::from(bit_len)),
+            } => Some(
+                (u32::from(index) << 16)
+                    | (u32::from(subindex) << 8)
+                    | u32::from(u8::try_from(bit_len).ok()?),
+            ),
         }
     }
 
@@ -1165,9 +1327,8 @@ impl CoeValue {
                 ("bit_len".into(), Json::unsigned(u64::from(bit_len))),
                 (
                     "packed".into(),
-                    Json::unsigned(u64::from(
-                        (u32::from(index) << 16) | (u32::from(subindex) << 8) | u32::from(bit_len),
-                    )),
+                    self.packed()
+                        .map_or(Json::Null, |v| Json::unsigned(u64::from(v))),
                 ),
             ]),
         }
@@ -1192,7 +1353,7 @@ impl CoeView {
     #[must_use]
     pub fn from_selection(selection: &PdoSelection) -> Self {
         let mut groups: BTreeMap<(PdoDirection, u8), Vec<&SelectedPdo>> = BTreeMap::new();
-        for pdo in &selection.pdos {
+        for pdo in selection.physical_pdos() {
             groups.entry((pdo.direction, pdo.sm)).or_default().push(pdo);
         }
         let mut operations = Vec::new();
@@ -1379,13 +1540,13 @@ pub struct LiveEntry {
     /// Object subindex.
     pub subindex: u8,
     /// Live bit length.
-    pub bit_len: u8,
+    pub bit_len: u16,
 }
 
 impl LiveEntry {
     /// Creates a live entry.
     #[must_use]
-    pub fn new(index: u16, subindex: u8, bit_len: u8) -> Self {
+    pub fn new(index: u16, subindex: u8, bit_len: u16) -> Self {
         Self {
             index,
             subindex,
@@ -1461,7 +1622,7 @@ impl LivePdoState {
     pub fn from_selection(position: u16, selection: &PdoSelection) -> Self {
         let mut state = Self::new(position);
         let mut groups: BTreeMap<u8, Vec<u16>> = BTreeMap::new();
-        for pdo in &selection.pdos {
+        for pdo in selection.physical_pdos() {
             groups.entry(pdo.sm).or_default().push(pdo.index);
             state.set_mapping(LivePdoMapping::new(
                 pdo.index,
@@ -1648,7 +1809,7 @@ mod tests {
         DcOpMode, DeviceDescription, DistributedClock, Pdo, PdoEntry, SyncManager,
     };
 
-    fn entry(index: u16, subindex: u8, bit_len: u8) -> PdoEntry {
+    fn entry(index: u16, subindex: u8, bit_len: u16) -> PdoEntry {
         PdoEntry {
             index,
             subindex,
@@ -1667,6 +1828,7 @@ mod tests {
         entries: Vec<PdoEntry>,
     ) -> Pdo {
         Pdo {
+            virtual_pdo: false,
             direction,
             index,
             sm,
@@ -1681,6 +1843,8 @@ mod tests {
 
     fn device() -> DeviceDescription {
         DeviceDescription {
+            invisible: false,
+            mappings: vec![],
             vendor_id: 6,
             product_code: 0x101,
             revision: 1,
@@ -1755,6 +1919,7 @@ mod tests {
                     assign_activate: 0x0300,
                     sync0_cycle: 0,
                     sync0_factor: Some(2),
+                    sync1_factor: None,
                     sync0_shift: 0,
                     sync1_cycle: None,
                     sync1_shift: None,
@@ -1811,6 +1976,28 @@ mod tests {
     }
 
     #[test]
+    fn assignment_and_mapping_are_independent() {
+        let mut cap = capabilities();
+        cap.rx_pdos[2].mandatory = false;
+        let mut s = cap.default_selection();
+        s.pdos.retain(|p| p.index != 0x1602);
+        s.validate(&cap, 0)
+            .expect("optional fixed PDO may be omitted");
+        cap.rx_pdos[2].sm = None;
+        assert_eq!(s, cap.default_selection());
+        cap.rx_pdos[2].mandatory = true;
+        assert!(s.validate(&cap, 0).is_err());
+    }
+    #[test]
+    fn widths_are_scoped_to_the_originating_pdo() {
+        let mut cap = capabilities();
+        cap.rx_pdos[1].entries[0].key = cap.rx_pdos[0].entries[0].key;
+        let mut s = cap.default_selection();
+        s.validate(&cap, 0).expect("alternative width");
+        s.pdos[0].entries[0].bit_len = 8;
+        assert!(s.validate(&cap, 0).is_err());
+    }
+    #[test]
     fn the_default_selection_is_valid() {
         let capabilities = capabilities();
         default_selection()
@@ -1864,7 +2051,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_pdos_and_entries_cannot_be_omitted_reordered_or_moved() {
+    fn mandatory_fixed_pdos_require_assignment_and_exact_contents() {
         let capabilities = capabilities();
         let mut selection = default_selection();
         selection.pdos.retain(|pdo| pdo.index != 0x1602);
@@ -1907,7 +2094,7 @@ mod tests {
     }
 
     #[test]
-    fn mandatory_entries_must_stay_included() {
+    fn mandatory_assignment_does_not_freeze_the_mapping() {
         let mut servo = device();
         servo.rx_pdos[0].mandatory = true;
         let capabilities = PdoCapabilities::from_device(&servo);
@@ -1918,8 +2105,11 @@ mod tests {
             .find(|pdo| pdo.index == 0x1600)
             .expect("pdo");
         pdo.entries.remove(0);
-        let error = selection.validate(&capabilities, 0).expect_err("omitted");
-        assert!(error.expected.expect("expected").contains("mandatory"));
+        selection
+            .validate(&capabilities, 0)
+            .expect("variable mapping");
+        selection.pdos.retain(|p| p.index != 0x1600);
+        assert!(selection.validate(&capabilities, 0).is_err());
     }
 
     #[test]
@@ -1954,6 +2144,7 @@ mod tests {
 
         let mut selection = default_selection();
         selection.pdos.push(SelectedPdo {
+            virtual_pdo: false,
             direction: PdoDirection::Rx,
             index: 0x1700,
             sm: 2,
@@ -1964,6 +2155,28 @@ mod tests {
             entries: Vec::new(),
         });
         assert!(selection.validate(&capabilities, 0).is_err());
+    }
+
+    #[test]
+    fn padding_is_positional_and_keeps_its_width() {
+        let mut caps = capabilities();
+        let pdo = &mut caps.rx_pdos[0];
+        let mut gap = pdo.entries[0].clone();
+        gap.key = EntryKey::new(0, 0);
+        gap.bit_len = 8;
+        pdo.entries.insert(1, gap.clone());
+        gap.bit_len = 1;
+        pdo.entries.push(gap);
+        let mut selection = caps.default_selection();
+        selection.validate(&caps, 0).expect("valid gaps");
+        selection
+            .validate_facts("SERVO", 0)
+            .expect("valid gap facts");
+        selection.pdos[0].entries[1].bit_len = 1;
+        assert!(selection.validate(&caps, 0).is_err());
+        selection.pdos[0].entries[1].bit_len = 8;
+        selection.pdos[0].entries.swap(0, 1);
+        assert!(selection.validate(&caps, 0).is_err());
     }
 
     #[test]
@@ -1989,10 +2202,24 @@ mod tests {
     #[test]
     fn exclusions_are_hard_constraints() {
         let mut servo = device();
+        servo.rx_pdos[1].exclude = vec![0x1601];
+        let cap = PdoCapabilities::from_device(&servo);
+        let selection = cap.default_selection();
+        selection.validate(&cap, 0).unwrap();
+        assert_eq!(
+            selection.pdo(0x1601, PdoDirection::Rx).unwrap().exclude,
+            [0x1601]
+        );
+        let mut servo = device();
         servo.rx_pdos[1].exclude = vec![0x1602];
         let capabilities = PdoCapabilities::from_device(&servo);
         // The fixed PDO 0x1602 stays selected, so 0x1601 must be rejected.
-        assert!(default_selection().validate(&capabilities, 0).is_err());
+        assert!(
+            capabilities
+                .default_selection()
+                .validate(&capabilities, 0)
+                .is_err()
+        );
 
         let mut servo = device();
         servo.rx_pdos[1].excluded_sm = vec![3];

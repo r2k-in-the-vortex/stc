@@ -485,9 +485,9 @@ fn validate_ethercat_device(device: &BackendDeviceConfig) -> Result<()> {
                 device.name, channel.name, channel.direction
             )));
         }
-        if !matches!(channel.width_bits, 1 | 8 | 16 | 32) {
+        if !matches!(channel.width_bits, 1 | 8 | 16 | 32 | 64) {
             return Err(invalid(format!(
-                "device `{}` channel `{}` has width {} bits; expected 1, 8, 16, or 32",
+                "device `{}` channel `{}` has width {} bits; expected 1, 8, 16, 32, or 64",
                 device.name, channel.name, channel.width_bits
             )));
         }
@@ -515,7 +515,12 @@ fn validate_ethercat_device(device: &BackendDeviceConfig) -> Result<()> {
             )));
         };
         let width = declared_channel.width_bits;
-        if channel.bit >= entry.bits || channel.bit + width > entry.bits {
+        if channel.bit >= entry.bits
+            || channel
+                .bit
+                .checked_add(width)
+                .is_none_or(|end| end > entry.bits)
+        {
             return Err(invalid(format!(
                 "device `{}` channel `{}` does not fit inside PDO entry `0x{:04x}:{}`",
                 device.name, channel.name, channel.address.0, channel.address.1
@@ -627,10 +632,10 @@ fn parse_entries(
                 let index = index_value(entry.get("index"), device, "PDO entry index")?;
                 let subindex = number_u8(entry.get("subindex"), device, "PDO entry subindex")?;
                 let bits = number_u32(entry.get("bits"), device, "PDO entry bits")?;
-                if !(1..=64).contains(&bits) {
+                if bits == 0 {
                     return Err(invalid(format!(
                         "device `{}` PDO entry `0x{index:04x}:{subindex}` has width {bits}; \
-                         expected 1..=64",
+                         expected a positive width",
                         device.name
                     )));
                 }
@@ -1029,6 +1034,27 @@ mod tests {
                 ]
             }}"#
         )
+    }
+
+    #[test]
+    fn mock_accepts_a_full_word_above_bit_64() {
+        let mapping = one_channel_config(255, 184, "input");
+        let config = backend_config(
+            vec![device(
+                "wide",
+                "ethercat",
+                Some(&mapping),
+                vec![bound("IN", "input", 64, 1, 0)],
+            )],
+            vec![bind("wide", "IN", "input", 1, 0, 64)],
+        );
+        let wire = MockWire::new();
+        wire.set_input("wide", "IN", u64::MAX);
+        let mut backend = MockEthercatBackend::with_wire(wire);
+        backend.cold_start(&config).unwrap();
+        let mut image = ProcessImage::new(config.layout);
+        backend.latch_inputs(&mut image).unwrap();
+        assert_eq!(image.read_bits(1, 0, 64), Some(u64::MAX));
     }
 
     #[test]

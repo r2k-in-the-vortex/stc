@@ -561,7 +561,9 @@ pub fn project(
     sources: &[String],
     options: &ModuleOptions<'_>,
 ) -> Result<ModuleArtifacts, Vec<ModuleError>> {
-    hir.check_invariants()
+    // This is the shared boundary for artifact-only and full LLVM builds.
+    // Recovery HIR can be inspected by the IDE but must never be emitted.
+    hir.check_codegen_invariants()
         .map_err(|message| vec![ModuleError::error(codes::CODEGEN_INTERNAL, message)])?;
     if options.module_name.is_empty() {
         return Err(vec![ModuleError::error(
@@ -579,7 +581,7 @@ pub fn project(
     let types = TypeSystem::new(hir, &options.target).map_err(map_codegen_errors)?;
     let used_std = crate::types::used_standard_fbs(hir);
     let layouts = config::program_layouts(hir, &plan, &types).map_err(map_codegen_errors)?;
-    let _image = config::image_layout(hir, &plan, &layouts).map_err(map_codegen_errors)?;
+    let _image = config::image_layout(hir, &plan).map_err(map_codegen_errors)?;
     let retain = config::retain_layout(hir, &plan, &layouts, &types).map_err(map_codegen_errors)?;
     let source_paths = match options.source_paths {
         Some(paths) => paths.to_vec(),

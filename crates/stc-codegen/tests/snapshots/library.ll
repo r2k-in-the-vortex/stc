@@ -38,8 +38,8 @@ bb0:
   store i32 %a1, ptr %t2
   %t3 = alloca i32
   store i32 0, ptr %t3
-  %t4 = load i32, ptr %t1
-  %t5 = load i32, ptr %t2
+  %t4 = load i32, ptr %t1, align 1
+  %t5 = load i32, ptr %t2, align 1
   %t6 = call { i32, i1 } @llvm.sadd.with.overflow.i32(i32 %t4, i32 %t5)
   %t7 = extractvalue { i32, i1 } %t6, 0
   %t8 = extractvalue { i32, i1 } %t6, 1
@@ -51,7 +51,7 @@ bb3:
   call void %t11(i32 1, i32 6)
   unreachable
 bb2:
-  store i32 %t7, ptr %t3
+  store i32 %t7, ptr %t3, align 1
   br label %bb1
 bb1:
   %t12 = load i32, ptr %t3
@@ -216,14 +216,14 @@ bb0:
   %t0 = load ptr, ptr @stc_module_slots, align 8
   %t1 = getelementptr inbounds [1 x ptr], ptr %fields, i64 0, i64 0
   %t2 = load ptr, ptr %t1, align 8
-  %t3 = load i32, ptr %t2
+  %t3 = load i32, ptr %t2, align 1
   %t4 = getelementptr ptr, ptr %t0, i64 3
   %t5 = load ptr, ptr %t4, align 8
   %t6 = load ptr, ptr %t5, align 8
   %t7 = call i32 %t6(i32 %t3, i32 1)
   %t8 = getelementptr inbounds [1 x ptr], ptr %fields, i64 0, i64 0
   %t9 = load ptr, ptr %t8, align 8
-  store i32 %t7, ptr %t9
+  store i32 %t7, ptr %t9, align 1
   br label %bb1
 bb1:
   ret void

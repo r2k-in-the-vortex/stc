@@ -1,16 +1,9 @@
 # WL-7 Plan — EtherCAT engineering and device configuration
 
-**Status:** Phase 0 approved by the owner on 2026-11-23. Revised proposal incorporating the owner's
-architectural direction, reviewed against the branch on 2026-11-15 and aligned to
-[Feature Development Workflow](workflows/FEATURE-DEVELOPMENT.md). Phases 1–6 are accepted on
-green CI runs (§14); Phase 3 was accepted on 2026-11-27 with the recorded capability limit
-(live PDO read-back and device-refused remap unavailable on the mailbox-less DIEWU, so effective
-configuration stays `unverified`). Phase 4 was accepted on 2026-11-28 with the same mailbox-less
-limitation (no live SDO value was read or written on the bench, and none is claimed). Phase 5 was
-accepted on 2026-11-28 with the durable engineering file, selected-mode projection and observed
-diff/capture commands (live reads land in Phase 7). Phase 6 was accepted on 2026-11-30 with the
-compiler/artifact integration (build-time `STC-E-PROJECT-014`, retired-key rejection, embedded
-engineering summary, Q26 hash coverage); Phase 7 is next.
+**Status as of 2026-12-15.** The owner approved Phase 0 on 2026-11-23.
+Phases 1–7 are accepted (§14). Phase 8 evidence is in progress. Phase 9
+walkthrough, owner review and PR closeout remain open. See the recommended
+work order in §10, Phase 8 and the [Feature Development Workflow](workflows/FEATURE-DEVELOPMENT.md).
 
 - Date: 2026-11-15
 - Branch: `WL-7`, branched from `v3.0.0-planning` at `7e053a4`
@@ -249,7 +242,7 @@ An ESI may describe multiple PDOs and alternative mappings. A device may expose 
 
 Selection is **constrained selection plus declared-entry remapping** (D-269, Q5). The engineer selects declared PDOs and sync managers and may remap a selected PDO only from entries the accepted ESI declares for that device and direction: optional declared entries may be omitted, included entries reordered, and a declared entry may be placed in another declared PDO of the same direction. Entry index/subindex/bit length come from the ESI and are not editable; PDO indices are not synthesized; objects the ESI does not declare in a PDO are not mappable. This is not a general object-dictionary mapping editor.
 
-Respect the declared constraints exactly: `Fixed` PDOs/entries cannot be reassigned, omitted, reordered or moved; `Mandatory` PDOs/entries must remain included; `Exclude`/`ExcludedSm` combinations are hard errors; and `PdoAssign`/`PdoConfig` gate whether a remap is possible. Missing `Fixed`/`Mandatory` flags take the schema default (false), a PDO without an explicit SM declaration is not assigned by inference, and an unsupported constraint form is rejected rather than ignored. ESI constraints and live capabilities combine as the most restrictive union: live evidence may narrow a selection but never widen it beyond the ESI. Offline selection is validated against the ESI; online commissioning additionally checks identity/revision, SII/CoE flags and the live assignment/mapping, and a live refusal is a fail-closed diagnostic for that device (D-278).
+Respect the declared constraints exactly: Use the unique usable vendor default mapping (D-282) when present. Otherwise use PDOs with an explicit `Sm`. `Fixed` freezes a selected PDO's contents and order. `Mandatory` requires assignment to the default sync manager. `Exclude`/`ExcludedSm` combinations are hard errors; and `PdoAssign`/`PdoConfig` gate whether a remap is possible. Missing `Fixed`/`Mandatory` flags take the schema default (false), a PDO without an explicit SM declaration is not assigned by inference, and an unsupported constraint form is rejected rather than ignored. ESI constraints and live capabilities combine as the most restrictive union: live evidence may narrow a selection but never widen it beyond the ESI. Offline selection is validated against the ESI; online commissioning additionally checks identity/revision, SII/CoE flags and the live assignment/mapping, and a live refusal is a fail-closed diagnostic for that device (D-278).
 
 Persist the effective selection together with the declared-entry remap and the constraint facts needed to revalidate it without the ESI. The compiler validates those persisted facts; any change follows the cold-download rule (D-267, Q26). The persisted ESI source reference and identity establish which description the selection was based on; they are not proof that the live device has the selected configuration.
 
@@ -618,6 +611,8 @@ Existing stable diagnostic codes keep their meanings; `STC-E-IO-ETH-008` is reti
 
 Diagnostics distinguish at least:
 
+- `STC-W-IO-ETH-012` indicates a startup plan that the native IgH queue cannot execute. See D-291 and the driver test `saved_startup_survives_projection_and_build`. Unsupported plans remain editable offline.
+- `STC-W-IO-ETH-011` from the engineering CLI/API when an entry in a selected PDO exceeds the IgH descriptor limit of 255 bits. Offline operations continue. Covered by `wide_entries_warn_without_invalidating_offline_configuration` in `ethercat_config_cli.rs` and the 255/256 boundary in `ethercat_esi.rs`.
 - ESI missing/unreadable/outside project root;
 - unsupported ESI document/version/field or an external resource;
 - malformed or resource-limit-exceeding ESI;
@@ -912,10 +907,10 @@ entries with their originating PDO, and the `Fixed`/`Mandatory`/`Exclude`/
 modes. `PdoSelection::validate` rejects an undeclared PDO or entry, a
 synthesized PDO index, an edited entry identity or bit length, a missing PDO
 sync-manager declaration (no inference), a constraint-fact disagreement with
-the ESI, an exclusion conflict, a fixed or mandatory PDO omission, and a remap
+the ESI, an exclusion conflict, a mandatory PDO omission or fixed mapping change, and a remap
 that the device's `PdoAssign`/`PdoConfig` gates do not allow. Optional entries
 may be omitted or reordered, and a declared entry may move to another declared
-PDO of the same direction; fixed and mandatory PDO entries stay in place.
+PDO of the same direction; selected fixed mappings stay intact and mandatory PDOs stay assigned.
 `validate_facts` revalidates the persisted facts without the ESI for the
 compiler-facing path (Phase 6).
 
@@ -1351,6 +1346,58 @@ WL-7, not a runtime result.
 
 ### Phase 8 — Corpus, simulator, HIL and acceptance evidence
 
+#### Current evidence (2026-12-15)
+
+- The CLI and runtime are installed on `ecat`. Engineering supports named modes,
+  PDO selection, custom slices and profile projection. Project routes remain
+  authoritative in `stc.toml`. Physical loopback, fan-out and the one-scan
+  PLC feedback delay were exercised on the DIEWU fixture.
+- D-290–D-291 cover persisted dictionary validation and startup execution.
+  Verification reads and compares without writing. Unsupported requirements
+  warn offline and block the IgH build. The current queue supports PREOP
+  downloads of 8, 16 or 32 bits with a 1000 ms response timeout.
+- D-292 adds 64-bit channels and scalar slices across arbitrary entry widths.
+  IgH builds reject entries over 255 bits, including padding. Linux simulation
+  passed 141 EtherCAT tests. The installed CLI built a synthetic 128/255-bit
+  project and exposed all 383 bit positions. Wide transfers were simulated.
+- The Windows library audit covered 387 files, with zero file errors and
+  4,242 of 4,244 declarations passing import through default projection.
+  Both rejections are closed by owner decision (§11). The audit does not
+  establish that every profile compiles or every mode transition works.
+- The fixture lacks CoE. IgH returned protocol unsupported for a real SDO
+  request. Successful CoE, physical startup readback and remap refusal remain
+  unverified. Retain the existing capability limits in the acceptance record.
+
+#### Recommended work order
+
+Complete items 1–4 before manual PDO/SDO workflow review. These are proposed
+follow-ups within the existing phases. Record acceptance separately in §14.
+
+1. **Profile validation.** Accept repeated padding while retaining duplicate
+   data-entry checks. Extend the corpus audit through machine-profile parsing
+   and compilation, reporting IgH incompatibilities separately.
+2. **Mode switching and reconciliation.** Preview changes to PDOs, custom
+   slices and bindings. Preserve compatible mappings, manually edited profiles,
+   fan-out and other backends. Identify missing or incompatible endpoints
+   before writing. Test switching away and back without losing edits.
+3. **PDO authoring.** Expose constrained entry remapping and explicit SM
+   selection for ambiguous alternatives in the CLI. Exercise valid and
+   forbidden transitions under D-269, including fixed and mandatory PDOs.
+4. **Startup plan editing.** List, add, edit, reorder, remove and validate
+   operations with stable IDs independent of object address. Allow repeated
+   addresses and verification-only actions. Test save, reload, projection,
+   build and simulated execution, including failures and unavailable readback.
+5. **Vendor configuration.** Review applicable ESI InitCmds before importing
+   them and expose DC operating-mode selection. Keep PDO-owned objects out
+   of generic startup writes. SoE remains in FutureWishlist.
+6. **Mode tools and diagnostics.** Add rename, delete, description editing,
+   mode comparison and an inspectable equivalent CoE mapping sequence.
+7. **Live evidence.** With a compatible slave and backend support, verify
+   successful CoE transfers, startup behavior, effective PDO readback and
+   device refusal. Record unsupported capabilities explicitly.
+
+#### Original phase scope
+
 **Goal:** demonstrate the engineering workflow with synthetic, vendor-format and hardware evidence.
 
 Work:
@@ -1423,6 +1470,28 @@ Tests must cover the engineering model as well as the parser and runtime:
   terminal-format assumptions), since the remote/UI layer calls the same operations (D-259).
 - Runtime startup ordering and device-scoped fail-closed behavior.
 - Regression of existing static DIEWU profile, status layout, online-change behavior and current CI matrix.
+
+### TwinCAT offline reference checks (2026-12-14)
+
+Compare the product and revision in the exported EtherCAT XTI with the ESI
+before treating a device as a reference. The local Test1 project and vendor
+XML files are external test inputs.
+
+| Device | Observation |
+| --- | --- |
+| EL2602-0010, 0x0010000a | TxPDO 0x1a00 has two unnamed one-bit entries with subindex 1 before Status at 0x6000:1. Preserve both gaps. |
+| EL2252 | ESI revision 0x00110000 shares 0x1602 between virtual DC Sync Activate on SM0 and physical Reserved on SM2. The XTI uses revision 0x00140000 with Reserved at 0x1604. |
+| ATH2000 | The XTI uses ATH2000-0250. The 512-bit BinaryData example comes from the ATH2000-5250 ESI. |
+| EL6688 | ESI revision 0x00100000 uses 0x10f4 subindex 15 for both update toggles. Revisions from 0x00110000 in this library use 14 and 15, as does the XTI at 0x00160000. Do not rewrite the older declaration. |
+| EP5001-0002, 0x00100002 | TwinCAT assigns 0x1a00 to SM3 and preserves its self-exclusion in ExcludePdo. STC preserves the reference and permits the assignment (D-287). EPP5001-0002 has the same ESI pattern but was absent from the XTI. |
+| EL0000 | No product code or explicit Invisible flag in the supplied ESI. The device was unavailable in TwinCAT's picker. Keep it out of configuration. |
+
+**Closed corpus exceptions (owner decision, 2026-12-15).** No implementation
+work or parser exceptions are planned for the malformed EL0000 declaration
+or EL6688 revision 0x00100000. Both were removed from the working library
+at `ecat:~/esi`. Preserve the five later EL6688 revisions. When refreshing
+from TwinCAT, exclude only those two declarations from the fixture and
+retain the original Windows library for reproducible full-corpus comparisons.
 
 ## 12. Dependencies and risks
 
@@ -1560,6 +1629,8 @@ consequence that shaped each answer.
 | 3 | 2026-11-27 | `b685b37` | [run 45890691095](https://github.com/r2k-in-the-vortex/stc/actions/runs/45890691095) green | Capability model, constrained PDO selection with declared-entry remap, engineer-authored named mode bundles, channel exposure, explicit DC selection with factor-resolved cycles, and diagnostics `STC-E-IO-ETH-020`–`024`/`041`. Live paths run through `MockEngineeringHost` and the CLI fails closed with `043` until the ABI 2 shim lands in Phase 7. IgH 1.6.13 prototype on the `ecat` bench (`tools/ethercat/phase3_probe.c`, four modes) recorded in the Phase 3 record. **Owner-approved capability limit:** the attached DIEWU has no CoE mailbox (`sdo_count=0`, all uploads `-93`), so live assignment/mapping read-back and device-refused remap cannot be demonstrated on it; the effective configuration is always `unverified`, never `match`, and no refusal is claimed. A CoE-capable slave can repeat those cases without changing this phase's implementation. Attempt 1 of the green run had one unrelated macOS-Intel `debug_protocol` flake, which passed on rerun; watch item. |
 | 4 | 2026-11-28 | `3889226` | [run 46102663841](https://github.com/r2k-in-the-vortex/stc/actions/runs/46102663841) green | Merged ESI and online object dictionary with field-level provenance and recorded conflicts; online-only objects stay inspectable but never mappable. Typed `SdoType`/`SdoData` values with declared-width encode/decode and fail-closed write access; `object_dictionary`/`sdo_read`/`sdo_write` require an active owning setup session, and a write never persists and reports its read-back. CLI `sdo list|inspect|read|write`; offline browsing works from the ESI and live transfers fail closed with `043` until the ABI 2 shim lands in Phase 7. ESI reader fix: a `<SubItem>` inherits its parent object index. Diagnostics `030`–`036`/`W-009`, traceability 290/290. IgH 1.6.13 probe on the `ecat` bench recorded in the Phase 4 record. **Owner-approved capability limit:** the attached DIEWU has no mailbox/CoE (`sdo_count=0`, seven uploads and one download all rc `-93` `EPROTONOSUPPORT`), so no live SDO value was read or written and none is claimed; a CoE-capable slave can repeat those cases without changing the implementation. |
 | 5 | 2026-11-28 | `12f659b` | [run 46224602683](https://github.com/r2k-in-the-vortex/stc/actions/runs/46224602683) green | Durable engineering file (`stc-ethercat-config/1`) with exact identity, optional serial/alias, named mode bundles with explicit selection, declared-entry remap and constraint facts, ordered typed startup operations, and explicit DC choice with factor-resolved values; `startup-timeout` retired (`STC-E-IO-ETH-025`); `STC-E-IO-ETH-026` for persistence failures. Deterministic canonicalization, `config save|project|diff|capture`, `config validate --profile` cross-check, and `sdo save-startup`. Profile projection carries `serial`, `mode`, `startup` and channel `width` (`stc-manifest` profile keys). Observed document `stc-ethercat-observed/1` with `position` validation; diff states match/different/unverified/not applicable; captured startup values never edit the source. Traceability 292/292. Live reads, capture and application land in Phase 7. |
+| 6 | 2026-11-30 | `847e9b3` | [run 46324570711](https://github.com/r2k-in-the-vortex/stc/actions/runs/46324570711) passed after rerun | Offline compiler validation, projection checks and embedded engineering digest (§15). |
+| 7 | 2026-12-04 | `ebe4fff` | [run 47249326697](https://github.com/r2k-in-the-vortex/stc/actions/runs/47249326697) green | ABI 2 is the only shim ABI (ABI 1 retired); position-authoritative identity, PDO configuration, SDO/startup queuing with the explicit D-274 width, DC read-back, per-device domain/WC status and structured results. Runtime applies the saved desired configuration and isolates mismatched or offline devices with zero writes while healthy devices and PLC cycles continue; per-device `slave<N>.input_stale` and transition-only `STC-W-IO-ETH-004`–`019`. Bench: the DIEWU does not enter OP (the unchanged phase-3 probe now stops in PREOP, WC 3), so the runtime reports `present`, `wc_state=2` and stale inputs; three HIL tests pass on the real slave. No CoE on the slave, so live SDO/remap/read-back stay mock/unit-tested only. The first run (47246197649) failed only on `ethercat_config_persistence_cli`, which still omitted the explicit startup width; `ebe4fff` fixed the test and the rerun is green. |
 
 **Owner acceptance and CI waiver (2026-11-25).** The owner accepted the phase 2 result with
 `VS Code extension smoke (macos-15)` cancelled because GitHub had no macOS runner available to take
@@ -1598,9 +1669,9 @@ and a waiver is never applied retroactively to hide a failure.
 | 2026-11-28 | WL-7 Phase 4 accepted with the owner-approved capability limit: object-dictionary merge with provenance and conflicts, typed SDO encode/decode with access checks, `sdo list|inspect|read|write`, diagnostics `030`–`036`/`W-009`, and the IgH 1.6.13 SDO Information/upload/download probe. No live SDO value was read or written because the attached DIEWU has no mailbox (`-93`); the offline and mock suites carry the phase, and a CoE-capable slave can repeat the live cases later. A CLI tokenizer fix so `sdo write` accepts negative values landed with it. Accepted on run 46102663841 at `3889226`. |
 | 2026-11-28 | WL-7 Phase 5 accepted: durable engineering configuration with exact identity, optional serial/alias, named mode bundles and explicit selection, declared-entry remap and constraint facts, ordered typed startup operations, and explicit DC selection with factor-resolved values. `startup-timeout` retired (`STC-E-IO-ETH-025`); `STC-E-IO-ETH-026` for persistence failures. CLI `config save|project|diff|capture`, `config validate --profile`, `sdo save-startup`; profile projection carries `serial`, `mode`, `startup` and channel `width`; observed document `stc-ethercat-observed/1` with policy-free diff and explicit capture. Traceability 292/292. Accepted on run 46224602683 at `12f659b`. |
 | 2026-11-30 | WL-7 Phase 6 accepted: the compiler consumes `[io].engineering` without discovery or ESI access — it parses the persisted document, validates dense positions and exact identity, revalidates the persisted constraint facts offline, cross-checks the `config project` profile, and enforces one-to-one channel mapping with direction, width, entry fit, byte alignment and overlap as the new build-time `STC-E-PROJECT-014` (failing and passing fixtures). `startup-timeout` and `startup_timeout` are rejected as retired (`STC-E-PROJECT-009`) and the bench profiles drop the key. The engineering summary (path, protocol, canonical digest, per-device identity, ESI source/digest, selected mode) is embedded in the metadata sidecar, and its digest joins the effective-configuration hash so re-authoring forces a cold download (Q26). Repeated builds are byte-identical and the static-profile projects stay green. Accepted on run 46324570711 at `847e9b3`; one Windows `state_io_cli` launcher link failed once with clang exit 1104 and passed on rerunning the failed job. |
-| 7 | 2026-12-04 | `ebe4fff` | [run 47249326697](https://github.com/r2k-in-the-vortex/stc/actions/runs/47249326697) green | ABI 2 is the only shim ABI (ABI 1 retired); position-authoritative identity, PDO configuration, SDO/startup queuing with the explicit D-274 width, DC read-back, per-device domain/WC status and structured results. Runtime applies the saved desired configuration and isolates mismatched or offline devices with zero writes while healthy devices and PLC cycles continue; per-device `slave<N>.input_stale` and transition-only `STC-W-IO-ETH-004`–`019`. Bench: the DIEWU does not enter OP (the unchanged phase-3 probe now stops in PREOP, WC 3), so the runtime reports `present`, `wc_state=2` and stale inputs; three HIL tests pass on the real slave. No CoE on the slave, so live SDO/remap/read-back stay mock/unit-tested only. The first run (47246197649) failed only on `ethercat_config_persistence_cli`, which still omitted the explicit startup width; `ebe4fff` fixed the test and the rerun is green. |
-
 | 2026-12-04 | WL-7 Phase 7 accepted: ABI 2 is the only shim ABI (ABI 1 retired); runtime applies the persisted desired configuration, preflights exact identity before any write, queues startup SDOs at their declared states with the explicit D-274 width, applies PDO/DC through the native path, isolates mismatched or failed devices with zero writes while healthy devices and PLC cycles continue, keeps the process image fixed and adds per-device `slave<N>.input_stale`. Bench: the DIEWU no longer enters OP (the unchanged phase-3 probe now stops in PREOP), so the runtime reports `present`, WC 3, `wc_state=2` and stale inputs; three HIL tests pass on the real slave, and live SDO/remap/read-back stay mock-only (no CoE). Accepted on run 47249326697 at `ebe4fff`; the earlier run 47246197649 failed only on the persistence CLI test, which was updated for the explicit width. |
+| 2026-12-15 | Updated Phase 8 evidence and recommended work order. Closed two rejected vendor declarations by owner decision (§11). |
+
 ## 16. Phase checklist
 
 Use this for every phase ([Feature Development Workflow](workflows/FEATURE-DEVELOPMENT.md) §4–§6):

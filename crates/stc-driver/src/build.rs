@@ -274,9 +274,19 @@ impl ProjectSettings {
         sources: &mut SourceMap,
         diagnostics: &mut DiagnosticSink,
     ) -> bool {
+        // A raw table alone cannot establish the object's access or type.
+        let startup_devices: Vec<_> = self.devices.iter().filter(|device| {
+            device.kind == "ethercat" && matches!(&device.config, Some(Json::Object(table))
+                if table.get("startup").is_some_and(|value| !matches!(value, Json::Array(items) if items.is_empty())))
+        }).collect();
         let loaded = match stc_manifest::load_project_engineering(root_dir, manifest) {
             Ok(Some(loaded)) => loaded,
-            Ok(None) => return true,
+            Ok(None) if startup_devices.is_empty() => return true,
+            Ok(None) => {
+                let file = sources.add_file("stc.toml", String::new());
+                diagnostics.error("STC-E-PROJECT-009","EtherCAT startup operations require [io].engineering with accepted object metadata".to_owned(),Span::new(file,0,0));
+                return false;
+            }
             Err(error) => {
                 let file = sources.add_file(error.selected.clone(), String::new());
                 diagnostics.error(error.code, error.message, Span::new(file, 0, 0));
@@ -363,6 +373,41 @@ impl ProjectSettings {
             }
             return false;
         }
+        for device in startup_devices {
+            let Some(configured) = configuration.devices.iter().find(|d| d.name == device.name)
+            else {
+                diagnostics.error(
+                    "STC-E-PROJECT-009",
+                    format!("device `{}` has no engineering startup plan", device.name),
+                    origin,
+                );
+                return false;
+            };
+            let mode = configured.selected_mode().expect("validated selected mode");
+            if mode.startup.is_empty()
+                || configured
+                    .esi
+                    .as_ref()
+                    .and_then(|esi| esi.objects.as_ref())
+                    .is_none()
+            {
+                diagnostics.error("STC-E-PROJECT-009",format!("device `{}` requires a startup plan with checked object metadata. Run stc ethercat config save --config {selected} --esi-dir <library> and re-project",device.name),origin);
+                return false;
+            }
+            for op in &mode.startup {
+                if let Err(reason) = op.check_igh() {
+                    diagnostics.error(
+                        "STC-E-PROJECT-009",
+                        format!(
+                            "device `{}` startup `{}` at 0x{:04x}:{} cannot run. {reason}",
+                            device.name, op.id, op.index, op.subindex
+                        ),
+                        origin,
+                    );
+                    return false;
+                }
+            }
+        }
         match crate::ethercat::projection_differences(&configuration, profile) {
             Ok(differences) if differences.is_empty() => {}
             Ok(differences) => {
@@ -436,10 +481,6 @@ fn validate_pdo_exposure(
 ) -> bool {
     let mut valid = true;
     for device in &profile.devices {
-        let exposures = stc_manifest::pdo_channel_exposures(&device.config);
-        if exposures.is_empty() {
-            continue;
-        }
         let Some(declared) = manifest
             .io
             .devices
@@ -448,6 +489,25 @@ fn validate_pdo_exposure(
         else {
             continue;
         };
+        if declared.kind == "ethercat" {
+            for (index, subindex, bits) in stc_manifest::pdo_entry_widths(&device.config) {
+                let reason = if bits > u32::from(u8::MAX) {
+                    "IgH uses an 8-bit PDO entry length and cannot represent more than 255 bits"
+                } else {
+                    continue;
+                };
+                valid = false;
+                diagnostics.error(
+                    "STC-E-PROJECT-014",
+                    format!("device `{}` PDO entry 0x{index:04x}:{subindex} is {bits} bits. {reason}. Select a compatible mapping before building", device.name),
+                    device.span,
+                );
+            }
+        }
+        let exposures = stc_manifest::pdo_channel_exposures(&device.config);
+        if exposures.is_empty() {
+            continue;
+        }
         let mut spans: EntrySpans<'_> = BTreeMap::new();
         for exposure in &exposures {
             let Some(channel) = declared
@@ -497,13 +557,13 @@ fn validate_pdo_exposure(
                     device.span,
                 );
             }
-            if !matches!(width, 1 | 8 | 16 | 32) {
+            if !matches!(width, 1 | 8 | 16 | 32 | 64) {
                 valid = false;
                 diagnostics.error(
                     "STC-E-PROJECT-014",
                     format!(
                         "profile device `{}` channel `{}` is {width} bits wide; expected 1, 8, \
-                         16, or 32",
+                         16, 32, or 64",
                         device.name, channel.name
                     ),
                     device.span,

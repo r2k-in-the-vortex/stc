@@ -5,6 +5,28 @@ fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_stc")
 }
 
+#[test]
+fn closed_stdout_is_not_an_internal_error() {
+    let config = TempFile::new("pipe", b"");
+    std::fs::remove_file(config.path()).unwrap();
+    let path = config.path().to_str().unwrap();
+    let init = run(&["ethercat", "config", "init", "--config", path]);
+    assert!(init.status.success(), "{init:?}");
+    for extra in [&[][..], &["--message-format", "json"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(binary())
+            .args(["ethercat", "config", "show", "--config", path])
+            .args(extra)
+            .stdout(writer)
+            .env("RUST_BACKTRACE", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+}
+
 struct TempFile {
     path: PathBuf,
 }
@@ -133,7 +155,8 @@ fn missing_file_and_usage_errors_exit_two() {
     assert_eq!(output.status.code(), Some(2));
 
     let output = run(&[]);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), stdout(&run(&["--help"])));
 
     let output = run(&["parse"]);
     assert_eq!(output.status.code(), Some(2));
@@ -260,7 +283,10 @@ fn help_and_version_succeed() {
 fn run_help_names_the_host_rt_facility() {
     let help = run(&["run", "--help"]);
     assert_eq!(help.status.code(), Some(0));
-    let text = stdout(&help);
+    let text = stdout(&help)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     #[cfg(target_os = "linux")]
     {
         assert!(
@@ -352,4 +378,71 @@ fn parse_with_errors_still_prints_the_dump_and_exits_one() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stdout(&output).contains("SourceFile"));
     assert!(stderr(&output).contains("STC-E-GRAM-105"));
+}
+
+#[test]
+fn every_documented_path_has_contextual_help() {
+    let markdown = include_str!("../../../CLI.md");
+    for name in markdown
+        .lines()
+        .filter_map(|line| line.strip_prefix("## `stc ")?.strip_suffix('`'))
+    {
+        let words = name.split_whitespace().collect::<Vec<_>>();
+        let mut trailing = words.clone();
+        trailing.push("--help");
+        let mut leading = vec!["help"];
+        leading.extend(words);
+        let long = run(&trailing);
+        assert!(long.status.success(), "{name}: {}", stderr(&long));
+        let text = stdout(&long);
+        assert_eq!(text.lines().next(), Some(format!("stc {name}").as_str()));
+        assert!(!text.contains('\x1b'), "{name}");
+        assert_eq!(text, stdout(&run(&leading)), "{name}");
+        *trailing.last_mut().unwrap() = "-h";
+        assert_eq!(text, stdout(&run(&trailing)), "{name}");
+    }
+}
+
+#[test]
+fn help_layout_color_and_error_context() {
+    let overview = stdout(&run(&["help"]));
+    assert_eq!(overview, stdout(&run(&["-h"])));
+    assert!(overview.lines().count() <= 40);
+    for group in ["PROJECT", "ENGINEERING", "TOOLS", "OPTIONS"] {
+        assert!(overview.lines().any(|line| line == group));
+    }
+    assert!(!overview.contains("--manifest-path"));
+    let narrow = Command::new(binary())
+        .args(["ethercat", "sdo", "read", "--help"])
+        .env("COLUMNS", "48")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let text = stdout(&narrow);
+    assert!(
+        text.lines()
+            .filter(|line| !line.starts_with("https://"))
+            .all(|line| line.chars().count() <= 48),
+        "{text}"
+    );
+    let example = text
+        .split_once("EXAMPLE\n")
+        .unwrap()
+        .1
+        .split_once("\n\n")
+        .unwrap()
+        .0;
+    let joined = example.replace(" `\n", " ").replace(" \\\n", " ");
+    assert_eq!(
+        joined.split_whitespace().collect::<Vec<_>>().join(" "),
+        "stc ethercat sdo read 0 0x1000 0 --config engineering.json --esi-dir ./esi"
+    );
+    assert!(!text.contains('\x1b'));
+    assert!(stdout(&run(&["--color", "always", "--help"])).contains("\x1b["));
+    assert!(!stdout(&run(&["build", "--color=never", "--help"])).contains('\x1b'));
+    assert!(stderr(&run(&["ethrcat"])).contains("Did you mean `stc ethercat`?"));
+    let missing = run(&["ethercat", "sdo", "read"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(stderr(&missing).contains("stc ethercat sdo read --help"));
+    assert_eq!(run(&["help", "ethercat", "phantom"]).status.code(), Some(2));
 }

@@ -68,7 +68,44 @@ impl Analyzer<'_> {
         };
         match result {
             Some((ty, value)) => match expected {
-                Some(expected) => self.adapt_const(expected, ty, value, span),
+                Some(expected) => {
+                    // A type prefix fixes the source type even when the payload
+                    // would fit a different literal type at the destination.
+                    if let Expr::Literal(literal) = expr
+                        && !Self::contextual_literal(literal)
+                        && matches!(
+                            self.can_assign(expected, ty),
+                            crate::types::Conv::Explicit | crate::types::Conv::No
+                        )
+                    {
+                        self.error(
+                            crate::codes::TYPE_MISMATCH,
+                            format!(
+                                "cannot implicitly convert typed literal {} to {}",
+                                self.type_name(ty),
+                                self.type_name(expected)
+                            ),
+                            span,
+                        );
+                        return None;
+                    }
+                    if matches!(self.hir.types.get(self.scalar_base(expected)), Ty::Int(_))
+                        && matches!(self.hir.types.get(self.scalar_base(ty)), Ty::Int(_))
+                        && self.can_assign(expected, ty) == crate::types::Conv::Explicit
+                    {
+                        self.error(
+                            crate::codes::CONV_EXPLICIT,
+                            format!(
+                                "cannot implicitly convert {} to {}",
+                                self.type_name(ty),
+                                self.type_name(expected)
+                            ),
+                            span,
+                        );
+                        return None;
+                    }
+                    self.adapt_const(expected, ty, value, span)
+                }
                 None => Some((ty, value)),
             },
             None => None,
@@ -109,6 +146,15 @@ impl Analyzer<'_> {
         let inner = paren.inner()?;
         let (ty, value) = self.eval_const_expr(&inner, expected, ns)?;
         Some((ty, value))
+    }
+
+    /// A written type prefix binds even if the payload fits another type.
+    pub(crate) fn contextual_literal(literal: &LiteralExpr) -> bool {
+        literal.token().is_some_and(|token| match token.literal() {
+            Some(Literal::Numeric(_)) => true,
+            Some(Literal::String(s)) => token.text().starts_with(s.delimiter),
+            _ => false,
+        })
     }
 
     fn eval_literal(
@@ -234,7 +280,7 @@ impl Analyzer<'_> {
         }
     }
 
-    fn int_const(
+    pub(crate) fn int_const(
         &mut self,
         value: i128,
         expected: Option<TyId>,
@@ -478,6 +524,20 @@ impl Analyzer<'_> {
     ) -> Option<(TyId, ConstValue)> {
         let operator = unary.operator()?;
         let operand = unary.operand()?;
+        if matches!(
+            operator.kind(),
+            SyntaxKind::PunctMinus | SyntaxKind::PunctPlus
+        ) && let Expr::Literal(literal) = &operand
+            && Self::contextual_literal(literal)
+            && let Some((_, ConstValue::Int(n))) = self.eval_literal(literal, None)
+        {
+            let n = if operator.kind() == SyntaxKind::PunctMinus {
+                -n
+            } else {
+                n
+            };
+            return self.int_const(n, expected, unary.token_span());
+        }
         let (ty, value) = self.eval_const_expr(&operand, expected, ns)?;
         let span = unary.token_span();
         match operator.kind() {
@@ -574,6 +634,24 @@ impl Analyzer<'_> {
         let (rhs_ty, rhs_value) = self.eval_const_expr(&rhs, None, ns)?;
         let span = binary.token_span();
         let op = bin_op(operator.kind())?;
+        let mut integer_type = None;
+        if let (Some((ls, lw)), Some((rs, rw)), ConstValue::Int(a), ConstValue::Int(b)) = (
+            self.int_layout_of(lhs_ty),
+            self.int_layout_of(rhs_ty),
+            &lhs_value,
+            &rhs_value,
+        ) {
+            let pair = match (Self::untyped_integer(&lhs), Self::untyped_integer(&rhs)) {
+                (true, false) if fits_int(*a, rs, rw) => [rhs_ty, rhs_ty],
+                (false, true) if fits_int(*b, ls, lw) => [lhs_ty, lhs_ty],
+                _ => [lhs_ty, rhs_ty],
+            };
+            let ty = self.promoted_int(&pair, span);
+            if ty == self.hir.types.error() {
+                return None;
+            }
+            integer_type = Some(ty);
+        }
         let lhs = int_value(&lhs_value);
         let rhs = int_value(&rhs_value);
         match op {
@@ -641,7 +719,7 @@ impl Analyzer<'_> {
                     );
                     return None;
                 }
-                let ty = self.promote_int(lhs_ty, rhs_ty);
+                let ty = integer_type?;
                 let Some((signed, width)) = self.int_layout_of(ty) else {
                     self.error(
                         crate::codes::CONST_FAILURE,
@@ -852,17 +930,18 @@ impl Analyzer<'_> {
         }
     }
 
-    fn promote_int(&self, lhs: TyId, rhs: TyId) -> TyId {
-        let lhs = self.scalar_base(lhs);
-        let rhs = self.scalar_base(rhs);
-        match (self.hir.types.get(lhs), self.hir.types.get(rhs)) {
-            (Ty::Int(a), Ty::Int(b)) => {
-                let width = a.width.max(b.width);
-                self.hir.types.int(a.signed || b.signed, width)
+    fn untyped_integer(expr: &Expr) -> bool {
+        match expr {
+            Expr::Literal(lit) => Self::contextual_literal(lit),
+            Expr::Paren(p) => p.inner().is_some_and(|e| Self::untyped_integer(&e)),
+            Expr::Unary(u)
+                if u.operator().is_some_and(|t| {
+                    matches!(t.kind(), SyntaxKind::PunctMinus | SyntaxKind::PunctPlus)
+                }) =>
+            {
+                u.operand().is_some_and(|e| Self::untyped_integer(&e))
             }
-            (Ty::Int(_), _) => lhs,
-            (_, Ty::Int(_)) => rhs,
-            _ => lhs,
+            _ => false,
         }
     }
 
@@ -913,7 +992,7 @@ impl Analyzer<'_> {
         };
         let (source_ty, value) = self.eval_const_expr(&value_expr, Some(from), ns)?;
         let _ = expected;
-        if !self.can_convert(to, source_ty) {
+        if !self.hir.can_convert(to, source_ty) {
             self.error(
                 crate::codes::CONV_NONE,
                 format!(
@@ -1198,7 +1277,7 @@ impl Analyzer<'_> {
                     );
                     return None;
                 }
-                Some((expected_base, ConstValue::Int(*value)))
+                Some((expected, ConstValue::Int(*value)))
             }
             (Ty::BitString(width), Ty::Int(_), ConstValue::Int(value)) => {
                 if !fits_int(*value, false, width) {
@@ -1249,7 +1328,10 @@ impl Analyzer<'_> {
                 ))
             }
             _ => {
-                if self.can_assign(expected, ty) != crate::types::Conv::No {
+                if matches!(
+                    self.can_assign(expected, ty),
+                    crate::types::Conv::Exact | crate::types::Conv::Implicit
+                ) {
                     Some((expected, value))
                 } else {
                     self.error(
@@ -1476,13 +1558,18 @@ impl Analyzer<'_> {
             Initializer::Expr(expr) => {
                 if let Expr::RefValue(reference) = expr {
                     if reference.is_null() {
-                        let ty = if self.is_class_like(expected)
+                        let ty = if self.hir.is_class_like(expected)
                             || matches!(self.hir.types.get(expected), Ty::Ref(_))
                             || self.is_pointer_ty(expected)
                         {
                             expected
                         } else {
-                            self.hir.types.null()
+                            self.error(
+                                crate::codes::TYPE_MISMATCH,
+                                "`NULL` requires a reference or pointer destination",
+                                span,
+                            );
+                            return None;
                         };
                         return Some(self.hir.alloc_expr(ExprKindHir::Null, ty, span));
                     }
@@ -1542,7 +1629,7 @@ impl Analyzer<'_> {
         let mut fields = Vec::new();
         for field_init in structure.fields() {
             let names = field_init.names();
-            let Some((field, field_ty)) = self.resolve_field_path(expected, &names) else {
+            let Some((path, field_ty)) = self.resolve_field_path(expected, &names) else {
                 let text = names
                     .iter()
                     .map(stc_syntax::ast::Name::text)
@@ -1558,7 +1645,24 @@ impl Analyzer<'_> {
             let Some(value) = field_init.value() else {
                 continue;
             };
-            if let Some(id) = self.lower_initializer(&value, field_ty, ns) {
+            if let Some(mut id) = self.lower_initializer(&value, field_ty, ns) {
+                // Keep dotted paths separate in source order, even when
+                // another path shares the same first field. Grouping them
+                // could reorder intervening initializer expressions.
+                let mut iter = path.into_iter().rev();
+                let Some(mut field) = iter.next() else {
+                    continue;
+                };
+                for parent in iter {
+                    id = self.hir.alloc_expr(
+                        ExprKindHir::StructInit {
+                            fields: vec![(field, id)],
+                        },
+                        self.hir.field(parent).ty,
+                        field_init.token_span(),
+                    );
+                    field = parent;
+                }
                 fields.push((field, id));
             }
         }
@@ -1572,16 +1676,15 @@ impl Analyzer<'_> {
         &self,
         mut ty: TyId,
         names: &[stc_syntax::ast::Name],
-    ) -> Option<(FieldId, TyId)> {
-        let mut last = None;
+    ) -> Option<(Vec<FieldId>, TyId)> {
+        let mut path = Vec::with_capacity(names.len());
         for name in names {
             let symbol = self.hir.interner.get(name.text())?;
             let field = self.field_lookup(ty, symbol)?;
-            let field_ty = self.hir.fields[field.index()].ty;
-            ty = field_ty;
-            last = Some((field, field_ty));
+            ty = self.hir.field(field).ty;
+            path.push(field);
         }
-        last
+        (!path.is_empty()).then_some((path, ty))
     }
 
     pub(crate) fn field_lookup(&self, ty: TyId, symbol: stc_hir::Symbol) -> Option<FieldId> {

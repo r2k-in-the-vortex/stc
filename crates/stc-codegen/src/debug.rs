@@ -1357,7 +1357,14 @@ impl Lowerer<'_> {
             };
             let span = self.hir.param(*param).span;
             self.set_debug_location(f, span);
-            f.debug_declare(variable, storage);
+            if storage.ty == Self::alias_type() {
+                // A split value has no contiguous debug address. Never present
+                // table bytes as ST data. A null base denotes unavailable storage.
+                let base = f.extract_value(storage, 0, crate::ir::IrType::Ptr);
+                f.debug_declare(variable, &base);
+            } else {
+                f.debug_declare(variable, storage);
+            }
         }
         f.set_debug_location(previous);
     }

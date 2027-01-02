@@ -14,6 +14,7 @@
 //! and retained state) and are kept here with the place model.
 #![allow(dead_code)]
 
+mod alias;
 use std::collections::BTreeMap;
 
 use stc_hir::{
@@ -143,6 +144,13 @@ enum PersistentBase {
 /// its base-first leaf ordinals.
 #[derive(Clone, Debug)]
 enum Cursor {
+    /// An aggregate viewed through its contiguous base or its leaf addresses.
+    Alias {
+        ty: TyId,
+        base: Value,
+        table: Value,
+        dim: usize,
+    },
     /// Contiguous transient/local storage.
     Contiguous {
         /// Current type.
@@ -226,7 +234,7 @@ enum Cursor {
 impl Cursor {
     fn ty(&self) -> TyId {
         match self {
-            Self::Contiguous { ty, .. } => *ty,
+            Self::Contiguous { ty, .. } | Self::Alias { ty, .. } => *ty,
             Self::Table { ty, .. } => *ty,
             Self::Persistent { ty, .. } => *ty,
             Self::Object { ty, .. } => *ty,
@@ -292,9 +300,17 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Returns `true` when a place's base type is or contains an object.
-    fn path_has_class(&self, path: &PlacePath) -> bool {
+    /// Objects and aggregate aliases require cursor-based storage resolution.
+    fn needs_cursor(&self, path: &PlacePath) -> bool {
         match &path.base {
+            PlaceBase::Param(id)
+                if self.hir.param(*id).direction == stc_hir::ArgDirection::InOut
+                    && self
+                        .uses_alias_view(self.hir.param(*id).ty)
+                        .unwrap_or(false) =>
+            {
+                true
+            }
             PlaceBase::ObjectDeref { .. } => true,
             PlaceBase::This(owner) => match &self.hir.defs[owner.index()].kind {
                 DefKind::Program { fields, .. } => fields
@@ -351,7 +367,12 @@ impl Lowerer<'_> {
                     if self.types.named(*owner)?.is_class() {
                         Cursor::ClassValue { ty, handle }
                     } else {
-                        let table = Self::object_table_pointer(f, &handle);
+                        let table = info
+                            .fields
+                            .as_ref()
+                            .ok_or_else(|| CodegenError::internal("FB body has no field table"))?
+                            .pointer
+                            .clone();
                         Cursor::Object {
                             object: ObjectRef {
                                 def: *owner,
@@ -416,6 +437,14 @@ impl Lowerer<'_> {
                 let Some(storage) = info.params.get(param).cloned() else {
                     return Ok(None);
                 };
+                if storage.ty == Self::alias_type() {
+                    return Ok(Some(Cursor::Alias {
+                        ty,
+                        base: f.extract_value(&storage, 0, IrType::Ptr),
+                        table: f.extract_value(&storage, 1, IrType::Ptr),
+                        dim: 0,
+                    }));
+                }
                 let facts = self.types.facts(ty)?.clone();
                 if facts.is_class() {
                     Cursor::ClassSlot { ty, slot: storage }
@@ -615,6 +644,12 @@ impl Lowerer<'_> {
         let last = steps.len() == 1;
         let cursor = self.deref_class_cursor(f, cursor, span)?;
         let next = match cursor {
+            Cursor::Alias {
+                ty,
+                base,
+                table,
+                dim,
+            } => self.alias_step(f, info, ty, base, table, dim, step, last, span)?,
             Cursor::Contiguous {
                 ty,
                 pointer,
@@ -733,6 +768,9 @@ impl Lowerer<'_> {
         let facts = self.types.facts(ty)?.clone();
         if facts.is_class() {
             let slot = match cursor {
+                Cursor::Alias { .. } => {
+                    return Err(CodegenError::internal("class slot requires one address"));
+                }
                 Cursor::ClassSlot { slot, .. } => slot.clone(),
                 Cursor::ClassValue { handle, .. } => {
                     return Ok(Some(PlaceValue::ClassValue(handle.clone())));
@@ -788,6 +826,7 @@ impl Lowerer<'_> {
             return Ok(Some(PlaceValue::FbRecord(record)));
         }
         Ok(match cursor {
+            Cursor::Alias { .. } => None,
             Cursor::Leaf {
                 pointer, direct, ..
             } => Some(PlaceValue::Leaf(ResolvedPointer {
@@ -856,8 +895,37 @@ impl Lowerer<'_> {
             return Ok(None);
         };
         let mut position = 0;
+        if let Some(alias) = self.fb_alias_cursor(f, info, path)? {
+            cursor = alias;
+            position = 1;
+        }
         while position < path.steps.len() {
             let remaining = &path.steps[position..];
+            // A runtime-selected split element still needs all of its leaf
+            // addresses. Select its slice with one bounds-checked index.
+            if let PlaceStep::Index(index) = remaining[0]
+                && matches!(
+                    cursor,
+                    Cursor::Persistent { dim: 0, .. }
+                        | Cursor::Table { dim: 0, .. }
+                        | Cursor::Object { dim: 0, .. }
+                )
+                && !self.types.is_single_root(cursor.ty())?
+                && matches!(
+                    self.types.category(cursor.ty())?,
+                    TypeCategory::Array { .. }
+                )
+                && self.const_int(index).is_none()
+            {
+                let ty = cursor.ty();
+                let table = self.alias_table(f, info, ty, &cursor)?;
+                cursor = Cursor::Alias {
+                    ty,
+                    base: Value::null_ptr(),
+                    table,
+                    dim: 0,
+                };
+            }
             let Some((next, consumed)) =
                 self.apply_place_step(f, info, cursor, remaining, path.span)?
             else {
@@ -933,6 +1001,17 @@ impl Lowerer<'_> {
         class_handle: bool,
     ) -> Res<ResolvedPointer> {
         match cursor {
+            Cursor::Alias {
+                ty, base, table, ..
+            } => {
+                let index = self.alias_ordinal(*ty, extra)?;
+                let slot = f.gep("ptr", table, &[format!("i64 {index}")], false);
+                let pointer = self.aggregate_pointer(f, *ty, base, extra)?;
+                Ok(ResolvedPointer {
+                    pointer: Self::alias_leaf(f, base, pointer, slot),
+                    direct: None,
+                })
+            }
             Cursor::Contiguous {
                 ty,
                 pointer,
@@ -1004,6 +1083,60 @@ impl Lowerer<'_> {
                 "a leaf path cannot continue through a resolved value",
             )),
         }
+    }
+
+    /// Capture the actual once, even when one formal spans several roots.
+    pub(crate) fn bind_fb_alias(
+        &mut self,
+        f: &mut Function,
+        info: &BodyInfo,
+        table: &Value,
+        def: DefId,
+        field: FieldId,
+        actual: ExprId,
+    ) -> Res<()> {
+        let ty = self.hir.expr(actual).ty;
+        let layout = self
+            .objects
+            .get(&def)
+            .cloned()
+            .ok_or_else(|| CodegenError::internal("FB has no leaf layout"))?;
+        let cursor = self.alias_cursor(f, info, actual)?;
+        if let Some(i) = self.fb_alias_fields(def)?.iter().position(|x| *x == field) {
+            let base = match &cursor {
+                Cursor::Alias { base, .. } | Cursor::Contiguous { pointer: base, .. } => {
+                    base.clone()
+                }
+                _ => Value::null_ptr(),
+            };
+            let slot = f.gep("ptr", table, &[format!("i64 -{}", i + 1)], true);
+            f.store(&base, &slot, Some(8));
+        }
+        let mut bound = false;
+        for (index, leaf) in layout.leaves.iter().enumerate() {
+            let Some(rest) = leaf.segments.strip_prefix(&[RootSegment::Field(field)]) else {
+                continue;
+            };
+            let pointer = match &cursor {
+                Cursor::ClassSlot { slot, .. } if rest.is_empty() => slot.clone(),
+                Cursor::Leaf { pointer, .. } if rest.is_empty() => pointer.clone(),
+                Cursor::FbRecord { record, .. } => {
+                    let ordinals = self.object_ordinals_for(self.object_def(ty)?)?;
+                    let source = Self::object_table_pointer(f, record);
+                    Self::table_value_pointer(f, &source, &ordinals, rest)?
+                }
+                _ => {
+                    self.cursor_leaf_pointer(f, info, &cursor, rest, leaf.class_handle.is_some())?
+                        .pointer
+                }
+            };
+            self.write_record_entry_cursor(f, table, index, &pointer);
+            bound = true;
+        }
+        if !bound {
+            return Err(CodegenError::internal("FB alias has no field leaves"));
+        }
+        Ok(())
     }
 
     /// Builds a class/FB record over a contiguous instance.
@@ -2416,7 +2549,7 @@ impl Lowerer<'_> {
         info: &BodyInfo,
         path: &PlacePath,
     ) -> Res<Option<ResolvedPointer>> {
-        if self.path_has_class(path) {
+        if self.needs_cursor(path) {
             let Some(cursor) = self.walk_place_cursor(f, info, path)? else {
                 return Ok(None);
             };
@@ -2446,6 +2579,35 @@ impl Lowerer<'_> {
         self.expanded_leaf_pointer(f, info, path)
     }
 
+    /// Whole-object ADR/REF is allowed only for a proven contiguous actual.
+    pub(crate) fn addressable_place(
+        &mut self,
+        f: &mut Function,
+        info: &BodyInfo,
+        path: &PlacePath,
+    ) -> Res<Option<ResolvedPointer>> {
+        if matches!(path.base,PlaceBase::Param(param) if info.params.get(&param).is_some_and(|v|v.ty==Self::alias_type()))
+            || matches!(path.base, PlaceBase::This(_))
+                && matches!(path.steps.first(),Some(PlaceStep::Field(field)) if self.hir.field(*field).direction()==Some(stc_hir::ArgDirection::InOut) && self.uses_alias_view(self.hir.field(*field).ty)?)
+        {
+            let Some(cursor) = self.walk_place_cursor(f, info, path)? else {
+                return Ok(None);
+            };
+            if let Cursor::Alias { base, .. } = cursor {
+                self.check_pointer(f, &base, path.span)?;
+                return Ok(Some(ResolvedPointer {
+                    pointer: base,
+                    direct: None,
+                }));
+            }
+            return Ok(match self.classify_cursor(f, info, &cursor)? {
+                Some(PlaceValue::Leaf(addr)) => Some(addr),
+                _ => None,
+            });
+        }
+        self.resolve_place_pointer(f, info, path)
+    }
+
     /// Resolves a place to the storage form its type needs.
     pub(crate) fn resolve_place_value(
         &mut self,
@@ -2453,7 +2615,7 @@ impl Lowerer<'_> {
         info: &BodyInfo,
         path: &PlacePath,
     ) -> Res<Option<PlaceValue>> {
-        if !self.path_has_class(path) {
+        if !self.needs_cursor(path) {
             return Ok(self
                 .resolve_place_pointer_plain(f, info, path)?
                 .map(PlaceValue::Leaf));
@@ -2472,7 +2634,7 @@ impl Lowerer<'_> {
         path: &PlacePath,
     ) -> Res<Value> {
         let facts = self.types.facts(path.ty)?.clone();
-        if !self.path_has_class(path) {
+        if !self.needs_cursor(path) {
             if let Some(kind) = facts.scalar() {
                 let Some(resolved) = self.resolve_place_pointer_plain(f, info, path)? else {
                     return Err(CodegenError::unsupported(
@@ -2524,7 +2686,7 @@ impl Lowerer<'_> {
         value: Value,
     ) -> Res<()> {
         let facts = self.types.facts(path.ty)?.clone();
-        if !self.path_has_class(path) {
+        if !self.needs_cursor(path) {
             if let Some(kind) = facts.scalar() {
                 let Some(resolved) = self.resolve_place_pointer_plain(f, info, path)? else {
                     return Err(CodegenError::unsupported(
@@ -2533,12 +2695,12 @@ impl Lowerer<'_> {
                         path.span,
                     ));
                 };
+                self.check_subrange(f, path.ty, &value, path.span)?;
                 if let Some(address) = &resolved.direct {
                     Self::reject_input_write(address, path.span)?;
                     let bit = direct_bit(address, kind)?;
                     return self.write_direct_pointer(f, &resolved.pointer, kind, value, bit);
                 }
-                self.check_subrange(f, path.ty, &value, path.span)?;
                 Self::write_scalar(f, &resolved.pointer, kind, &value);
                 return Ok(());
             }
@@ -2553,7 +2715,7 @@ impl Lowerer<'_> {
         };
         match self.classify_cursor(f, info, &cursor)? {
             Some(PlaceValue::ClassSlot(slot)) => {
-                f.store(&value, &slot, Some(8));
+                f.store_payload(&IrType::Ptr, &value, &slot, Some(8));
                 Ok(())
             }
             Some(PlaceValue::ClassValue(_)) => Err(CodegenError::unsupported(
@@ -2573,7 +2735,12 @@ impl Lowerer<'_> {
                     Self::write_scalar(f, &resolved.pointer, kind, &value);
                     return Ok(());
                 }
-                f.store(&value, &resolved.pointer, None);
+                f.store_payload(
+                    &self.types.llvm_storage(path.ty)?,
+                    &value,
+                    &resolved.pointer,
+                    None,
+                );
                 Ok(())
             }
             None => self.split_cursor(f, info, &cursor, path.ty, &value),
@@ -2606,7 +2773,12 @@ impl Lowerer<'_> {
             };
             let value = self.read_leaf(f, &source, leaf.ty)?;
             let destination = self.aggregate_pointer(f, ty, &temp, &leaf.segments)?;
-            f.store(&value, &destination, None);
+            f.store_payload(
+                &self.types.llvm_storage(leaf.ty)?,
+                &value,
+                &destination,
+                None,
+            );
         }
         let _ = info;
         Ok(f.load(storage, &temp, None))
@@ -2630,7 +2802,7 @@ impl Lowerer<'_> {
         let storage = self.types.llvm_storage(ty)?;
         let table = Self::object_table_pointer(f, record);
         let temp = f.alloca(storage.clone());
-        f.store(value, &temp, None);
+        f.store_payload(&storage, value, &temp, None);
         for leaf in &leaves {
             let source = self.aggregate_pointer(f, ty, &temp, &leaf.segments)?;
             let value = f.load(self.types.llvm_storage(leaf.ty)?, &source, None);
@@ -2670,7 +2842,12 @@ impl Lowerer<'_> {
             )?;
             let value = self.read_leaf(f, &resolved, leaf.ty)?;
             let destination = self.aggregate_pointer(f, ty, &temp, &leaf.segments)?;
-            f.store(&value, &destination, None);
+            f.store_payload(
+                &self.types.llvm_storage(leaf.ty)?,
+                &value,
+                &destination,
+                None,
+            );
         }
         Ok(f.load(storage, &temp, None))
     }
@@ -2690,7 +2867,7 @@ impl Lowerer<'_> {
             .map_err(|error| error.with_span(Span::empty(stc_span::FileId::new(0), 0)))?;
         let storage = self.types.llvm_storage(ty)?;
         let temp = f.alloca(storage.clone());
-        f.store(value, &temp, None);
+        f.store_payload(&storage, value, &temp, None);
         for leaf in leaves {
             let source = self.aggregate_pointer(f, ty, &temp, &leaf.segments)?;
             let value = f.load(self.types.llvm_storage(leaf.ty)?, &source, None);
@@ -2867,12 +3044,17 @@ impl Lowerer<'_> {
                     "an aggregate direct variable has no M5 representation",
                 ));
             }
-            f.store(&value, &resolved.pointer, None);
+            f.store_payload(
+                &self.types.llvm_storage(path.ty)?,
+                &value,
+                &resolved.pointer,
+                None,
+            );
             return Ok(());
         }
         let storage = self.types.llvm_storage(path.ty)?;
         let temp = f.alloca(storage.clone());
-        f.store(&value, &temp, None);
+        f.store_payload(&storage, &value, &temp, None);
         self.split_place_from_temp(f, info, path, &temp)?;
         Ok(())
     }
@@ -2914,7 +3096,12 @@ impl Lowerer<'_> {
                 self.root_pointer_for_segments(f, info, &path.base, &segments, path.span)?;
             let value = self.read_leaf(f, &source, leaf.ty)?;
             let destination = self.aggregate_pointer(f, path.ty, temp, &leaf.segments)?;
-            f.store(&value, &destination, None);
+            f.store_payload(
+                &self.types.llvm_storage(leaf.ty)?,
+                &value,
+                &destination,
+                None,
+            );
         }
         Ok(())
     }
@@ -3080,7 +3267,8 @@ impl Lowerer<'_> {
             });
         }
         let storage = self.types.llvm_storage(ty)?;
-        Ok(f.load(storage, &source.pointer, None))
+        // An indirect alias may name a byte-aligned process-image word.
+        Ok(f.load(storage, &source.pointer, Some(1)))
     }
 
     pub(crate) fn write_leaf(
@@ -3095,6 +3283,9 @@ impl Lowerer<'_> {
             let kind = self
                 .types
                 .scalar_kind(ty, Span::empty(stc_span::FileId::new(0), 0))?;
+            if kind != crate::layout::ScalarKind::Bool || value.ty != IrType::Int(1) {
+                f.require_operand(&kind.storage(), &value);
+            }
             let bit = direct_bit(address, kind)?;
             if let Some(bit) = bit {
                 let raw = f.load(IrType::Int(8), &destination.pointer, Some(1));
@@ -3108,18 +3299,24 @@ impl Lowerer<'_> {
                 };
                 let set = f.select(&condition, &mask, &Value::int(8, 0));
                 let combined = f.binop("or", &cleared, &set);
-                f.store(&combined, &destination.pointer, Some(1));
+                f.store_payload(&IrType::Int(8), &combined, &destination.pointer, Some(1));
             } else {
                 let stored = if value.ty == IrType::Int(1) {
                     f.emit_value_cast("zext", &value, IrType::Int(8))
                 } else {
                     value
                 };
-                f.store(&stored, &destination.pointer, Some(1));
+                f.store_payload(&kind.storage(), &stored, &destination.pointer, Some(1));
             }
             return Ok(());
         }
-        f.store(&value, &destination.pointer, None);
+        // The caller may have supplied byte-aligned image storage.
+        f.store_payload(
+            &self.types.llvm_storage(ty)?,
+            &value,
+            &destination.pointer,
+            Some(1),
+        );
         Ok(())
     }
 
@@ -3330,21 +3527,49 @@ impl Lowerer<'_> {
         Ok(f.load(storage, &temp, None))
     }
 
+    /// Preserve source order across interleaved dotted paths. Zero the outer
+    /// aggregate once so a later sibling does not erase an earlier leaf.
+    pub(crate) fn initializer_leaves(
+        &self,
+        fields: &[(FieldId, ExprId)],
+    ) -> Vec<(Vec<RootSegment>, ExprId)> {
+        let mut work = fields
+            .iter()
+            .rev()
+            .map(|(field, id)| (vec![RootSegment::Field(*field)], *id))
+            .collect::<Vec<_>>();
+        let mut leaves = Vec::new();
+        while let Some((path, id)) = work.pop() {
+            if let ExprKindHir::StructInit { fields } = &self.hir.expr(id).kind {
+                for (field, value) in fields.iter().rev() {
+                    let mut child = path.clone();
+                    child.push(RootSegment::Field(*field));
+                    work.push((child, *value));
+                }
+            } else {
+                leaves.push((path, id));
+            }
+        }
+        leaves
+    }
+
     /// Builds a struct initializer value.
     pub(crate) fn build_struct_init(
         &mut self,
         f: &mut Function,
         ty: TyId,
-        fields: &[(FieldId, ExprId)],
+        fields: &[(Vec<RootSegment>, ExprId)],
         supplied: &[Value],
-        _span: Span,
     ) -> Res<Value> {
         let storage = self.types.llvm_storage(ty)?;
         let temp = f.alloca(storage.clone());
         f.store(&Value::zero(storage.clone()), &temp, None);
-        for ((field, _), value) in fields.iter().zip(supplied.iter()) {
+        for ((path, _), value) in fields.iter().zip(supplied.iter()) {
+            let Some(RootSegment::Field(field)) = path.last() else {
+                return Err(CodegenError::internal("missing initializer field"));
+            };
             let field_ty = self.hir.field(*field).ty;
-            let slot = self.aggregate_pointer(f, ty, &temp, &[RootSegment::Field(*field)])?;
+            let slot = self.aggregate_pointer(f, ty, &temp, path)?;
             self.store_value_as_storage(f, &slot, field_ty, value.clone())?;
         }
         Ok(f.load(storage, &temp, None))
@@ -3358,6 +3583,7 @@ impl Lowerer<'_> {
         ty: TyId,
         value: Value,
     ) -> Res<()> {
+        self.check_subrange(f, ty, &value, Span::empty(stc_span::FileId::new(0), 0))?;
         let facts = self.types.facts(ty)?.clone();
         if let Some(kind) = facts.scalar() {
             if kind == crate::layout::ScalarKind::Bool {
@@ -3366,13 +3592,13 @@ impl Lowerer<'_> {
                 } else {
                     value
                 };
-                f.store(&stored, destination, None);
+                f.store_payload(&facts.llvm_storage, &stored, destination, None);
             } else {
-                f.store(&value, destination, None);
+                f.store_payload(&facts.llvm_storage, &value, destination, None);
             }
             return Ok(());
         }
-        f.store(&value, destination, None);
+        f.store_payload(&facts.llvm_storage, &value, destination, None);
         Ok(())
     }
 
@@ -5039,7 +5265,7 @@ impl Lowerer<'_> {
             return self.image_service_pointer(f, info, address, kind);
         }
         if let Some(path) = self.collect_place(target)
-            && let Some(resolved) = self.resolve_place_pointer(f, info, &path)?
+            && let Some(resolved) = self.addressable_place(f, info, &path)?
         {
             if let Some(address) = &resolved.direct
                 && is_bit_address(address)
@@ -5104,15 +5330,32 @@ impl Lowerer<'_> {
         span: Span,
     ) -> Res<()> {
         let facts = self.types.facts(ty)?.clone();
-        let TypeCategory::Subrange { lower, upper, .. } = facts.category else {
+        let TypeCategory::Subrange {
+            base, lower, upper, ..
+        } = facts.category
+        else {
             return Ok(());
         };
-        let bits = match value.ty {
-            IrType::Int(bits) => bits,
-            _ => return Ok(()),
+        f.require_operand(&base.storage(), value);
+        let IrType::Int(bits) = base.storage() else {
+            return Err(CodegenError::internal("subrange requires integer storage"));
         };
-        let below = f.icmp("slt", value, &Value::int(bits, lower));
-        let above = f.icmp("sgt", value, &Value::int(bits, upper));
+        if value.ty != IrType::Int(bits) {
+            return Err(CodegenError::internal(
+                "subrange check received wrong integer width",
+            ));
+        }
+        let unsigned = matches!(base, crate::layout::ScalarKind::Int { signed: false, .. });
+        let below = f.icmp(
+            if unsigned { "ult" } else { "slt" },
+            value,
+            &Value::int(bits, lower),
+        );
+        let above = f.icmp(
+            if unsigned { "ugt" } else { "sgt" },
+            value,
+            &Value::int(bits, upper),
+        );
         let bad = f.binop("or", &below, &above);
         self.trap_if(f, &bad, trap::RANGE, span)
     }

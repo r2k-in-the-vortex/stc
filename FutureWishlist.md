@@ -3,7 +3,7 @@
 Status: `stc` 2.0.0 is released (2026-11-04). The v3.0.0 target set is locked in
 [v3.0.0-plan.md](v3.0.0-plan.md): WL-1.2, WL-7, WL-14, WL-15, WL-16, WL-17, and WL-18 (F-19).
 The remaining candidates are WL-6, WL-8, WL-9, WL-11, WL-12, WL-13, WL-19, WL-20, WL-21,
-WL-22, WL-23, WL-24, and WL-25; they stay here for a later release. This file is deliberately not a
+WL-22, WL-23, WL-24, WL-25, and WL-26; they stay here for a later release. This file is deliberately not a
 roadmap, a commitment, or a release plan. The delivered v2.0.0 scope and evidence are in [RELEASE-NOTES.md](RELEASE-NOTES.md) and
 [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md).
 
@@ -113,6 +113,7 @@ components.
 | WL-23 | Direct addresses as per-variable identities, without process-image aliasing | Runtime/IO, compiler metadata | L/XL | WL-15 MQTT client; binding/route and process-image contracts; host ABI; online change | Candidate |
 | WL-24 | ESI 1.0/1.1 ingestion support | Runtime/IO | S | WL-7 ESI reader; older vendor ESI samples | Candidate |
 | WL-25 | Live Globals browsing and periodically refreshed watches in VS Code | Tooling/debug | S/M | WL-1.1 delivered; runtime `watch.*` API; DAP refresh/lifecycle | Candidate |
+| WL-26 | Servo over EtherCAT (SoE) | EtherCAT | L | WL-7 | Candidate |
 
 ## 5. Candidate items
 
@@ -1949,6 +1950,13 @@ WL-8, WL-1.2.
 
 **Tentative size.** S/M: the frame/scope gate and watch refresh are bounded adapter work; the
 rate limiting, generation handling, and manual evidence are the bulk.
+
+### WL-26 — Servo over EtherCAT (SoE)
+
+Future work outside WL-7. Use the Beckhoff AX5101 as a reference for discovering SoE
+mailboxes, resolving external drive dictionaries, browsing SERCOS IDNs and commissioning
+drive parameters. Keep SoE addressing and access rules separate from CoE SDOs.
+Verify offline browsing with vendor files and live transfers on a suitable drive fixture.
 
 ## 6. Cross-cutting notes
 

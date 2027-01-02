@@ -14,6 +14,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod cli_reference;
+
 /// Rules that are not evidence-bearing rules.
 const ALLOWLIST: &str = "tools/ci/traceability-allowlist.toml";
 
@@ -35,6 +37,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "traceability" => traceability(rest),
         "package" => package(rest),
         "host-audit" => host_audit(rest),
+        "cli-reference" => cli_reference::run(rest),
         "--help" | "-h" | "help" => {
             println!("{}", usage());
             Ok(())
@@ -48,7 +51,8 @@ fn usage() -> &'static str {
      cargo xtask test --suite ui|conformance|execution|projects|debug|cross-target|macos [--locked] [-- <args>]\n  \
      cargo xtask package [--out <dir>]\n  \
      cargo xtask traceability [--check]\n  \
-     cargo xtask host-audit [--check]"
+     cargo xtask host-audit [--check]\n  \
+     cargo xtask cli-reference [--check]"
 }
 
 /// One test target: a workspace package and an integration test file.
@@ -415,7 +419,8 @@ fn paren_balance(text: &str) -> i32 {
 }
 
 /// Names of the documentation files shipped in every release package.
-const PACKAGE_DOCS: [&str; 5] = [
+const PACKAGE_DOCS: [&str; 6] = [
+    "CLI.md",
     "README.md",
     "USER-GUIDE.md",
     "RELEASE-NOTES.md",

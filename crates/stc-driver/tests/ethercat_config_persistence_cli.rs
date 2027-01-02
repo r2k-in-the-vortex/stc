@@ -354,9 +354,68 @@ fn config_validate_cross_checks_the_engineering_projection() {
 }
 
 #[test]
+fn saved_startup_checks_access_type_width_and_range_before_persisting() {
+    let directory = workdir("startup-facts");
+    let input = CONFIG.replace(
+        r#""digest": "synthetic""#,
+        r#""digest":"synthetic","objects":[
+        {"index":4096,"subindex":0,"type":"UDINT","access":"ro"},
+        {"index":32768,"subindex":1,"type":"USINT","access":"rw"},
+        {"index":32768,"subindex":2,"type":"UINT","access":"rw"},
+        {"index":32768,"subindex":3,"type":"UINT"}]"#,
+    );
+    let path = write(&directory, "config.json", &input);
+    for (index, sub, value, ty, width, code) in [
+        ("0x1000", "0", "1", "unsigned", "32", "034"),
+        ("0x8000", "1", "300", "unsigned", "8", "035"),
+        ("0x8000", "1", "-1", "signed", "8", "035"),
+        ("0x8000", "2", "1", "unsigned", "8", "035"),
+        ("0x8000", "3", "1", "unsigned", "16", "034"),
+        ("0x8000", "4", "1", "unsigned", "16", "030"),
+    ] {
+        let out = run(&[
+            "ethercat",
+            "sdo",
+            "save-startup",
+            "0",
+            index,
+            sub,
+            value,
+            "--type",
+            ty,
+            "--width",
+            width,
+            "--config",
+            path_string(&path),
+        ]);
+        assert!(!out.status.success(), "{}", text(&out));
+        assert!(
+            text(&out).contains(&format!("STC-E-IO-ETH-{code}")),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+    }
+    let out = run(&[
+        "ethercat",
+        "sdo",
+        "save-startup",
+        "0",
+        "0x8000",
+        "1",
+        "255",
+        "--width",
+        "8",
+        "--config",
+        path_string(&path),
+    ]);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+#[test]
 fn save_startup_appends_to_the_selected_mode_and_rejects_pdo_objects() {
     let directory = workdir("startup");
-    let config = write(&directory, "config.json", CONFIG);
+    let config = write(&directory,"config.json",&CONFIG.replace(r#""digest": "synthetic""#,r#""digest":"synthetic","objects":[{"index":24672,"subindex":0,"type":"USINT","access":"rw"}]"#));
 
     // The startup SDO width is explicit, never inferred (D-274): without
     // `--width` the operation is rejected and the source stays untouched.
@@ -415,7 +474,39 @@ fn save_startup_appends_to_the_selected_mode_and_rejects_pdo_objects() {
     assert!(saved.contains("\"state\": \"safeop\""), "{saved}");
     assert!(saved.contains("\"verify\": \"required\""), "{saved}");
     assert!(saved.contains("\"timeout_ms\": 2500"), "{saved}");
+    assert!(
+        text(&output).contains("STC-W-IO-ETH-012"),
+        "{}",
+        text(&output)
+    );
     assert!(saved.contains("\"width\": 8"), "{saved}");
+    let projected = directory.join("machine.toml");
+    let output = run(&[
+        "ethercat",
+        "config",
+        "project",
+        "--config",
+        path_string(&config),
+        "--out",
+        path_string(&projected),
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+
+    let output = run(&[
+        "ethercat",
+        "config",
+        "validate",
+        "--config",
+        path_string(&config),
+        "--profile",
+        path_string(&projected),
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        text(&output).contains("projection: matches"),
+        "{}",
+        text(&output)
+    );
 
     let output = run(&[
         "ethercat",
@@ -465,4 +556,128 @@ fn save_startup_appends_to_the_selected_mode_and_rejects_pdo_objects() {
         !unchanged.contains("\"startup_0_0x1600_0\""),
         "a rejected operation is never persisted: {unchanged}"
     );
+}
+
+#[test]
+fn author_devices_and_modes_without_editing_json() {
+    let root = workdir("author");
+    let esi =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../stc-runtime/tests/fixtures/esi/library");
+    let config = root.join("draft.json");
+    let invoke = |line: &str, success: bool| {
+        let output = stc()
+            .current_dir(&root)
+            .args(["ethercat", "config"])
+            .args(line.split_whitespace())
+            .args(["--config", "draft.json", "--esi-dir"])
+            .arg(&esi)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{line}: {}",
+            text(&output)
+        );
+    };
+    let read =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&config).unwrap()).unwrap();
+    invoke("init", true);
+    assert_eq!(read()["devices"], serde_json::json!([]));
+    invoke(
+        "add alpha --vendor 0x7d8 --product 0x3052 --revision 0x110000",
+        true,
+    );
+    invoke(
+        "add beta --vendor 0x7d8 --product 0x3052 --revision 0x110000",
+        true,
+    );
+    invoke("pin 0 42 7", true);
+    invoke("move 0 1", true);
+    invoke("edit 1 digital", true);
+    let draft = read();
+    assert_eq!(draft["devices"][0]["name"], "beta");
+    assert_eq!(draft["devices"][1]["serial"], 42);
+    assert_eq!(draft["devices"][1]["alias"], 7);
+    assert_eq!(draft["devices"][1]["position"], 1);
+    invoke("clone-mode 1 split", true);
+    invoke("pdos 1 0x1600,0x1a00", true);
+    invoke("expose 1 bits 4", true);
+    invoke("hide 1 IN0", true);
+    invoke("channel 1 Pump input 0x1a00 0x6000 1 0 1", true);
+    invoke("validate", true);
+    invoke("project --out machine.toml", true);
+    invoke("validate --profile machine.toml", true);
+    let before = std::fs::read(&config).unwrap();
+    for bad in [
+        "init",
+        "edit 1 beta",
+        "remove 2",
+        "move 1 9",
+        "select 1 missing",
+        "clone-mode 1 split",
+        "channel 1 duplicate input 0x1a00 0x6000 1 0 1",
+        "pdos 1 0x1600",
+        "add bad --vendor 1 --product 2",
+    ] {
+        invoke(bad, false);
+        assert_eq!(std::fs::read(&config).unwrap(), before, "{bad}");
+    }
+    invoke("select 1 default", true);
+    invoke("remove 0", true);
+    assert_eq!(read()["devices"][0]["position"], 0);
+    assert_eq!(
+        read()["devices"][0]["modes"][1]["channels"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
+    invoke(
+        "replace 0 --vendor 0x7d8 --product 0x3052 --revision 0x110000",
+        true,
+    );
+    assert!(read()["devices"][0]["serial"].is_null());
+    invoke("remove 0", true);
+    assert_eq!(read()["devices"], serde_json::json!([]));
+}
+
+#[test]
+fn topology_import_preserves_identity_and_rejects_an_unresolved_draft() {
+    let root = workdir("from-topology");
+    let library =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../stc-runtime/tests/fixtures/esi/library");
+    let config = root.join("ethercat/engineering.json");
+    let topology = r#"{"format":1,"protocol":"stc-ethercat-topology/1","master":2,
+        "devices":[{"name":"device","position":0,"vendor_id":2008,"product_code":12370,"revision":1114112,"alias":3,"serial":99}]}"#;
+    let import = || {
+        stc()
+            .current_dir(&root)
+            .args([
+                "ethercat",
+                "config",
+                "init",
+                "--topology",
+                "bus.json",
+                "--esi-dir",
+            ])
+            .arg(&library)
+            .output()
+            .unwrap()
+    };
+    write(&root, "bus.json", &topology.replace("1114112", "1"));
+    assert!(!import().status.success());
+    assert!(!config.exists());
+    write(&root, "bus.json", topology);
+    let out = import();
+    assert!(out.status.success(), "{}", text(&out));
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+    assert_eq!(json["master"], 2);
+    let device = &json["devices"][0];
+    assert_eq!(device["serial"], 99);
+    assert_eq!(device["alias"], 3);
+    assert_eq!(device["name"], "device");
+    assert_eq!(device["esi"]["digest"].as_str().unwrap().len(), 64);
+    assert_eq!(device["modes"][0]["pdos"].as_array().unwrap().len(), 3);
+    assert_eq!(device["modes"][0]["startup"], serde_json::json!([]));
 }

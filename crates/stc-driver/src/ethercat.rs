@@ -44,6 +44,10 @@ use stc_runtime::ethercat::topology::{
 
 use crate::cli::{EthercatAction, Invocation};
 
+#[cfg(target_os = "linux")]
+mod driver;
+pub(crate) mod managed_profile;
+
 /// Runs one `stc ethercat` action and returns the process exit code.
 pub(crate) fn run(invocation: &Invocation) -> u8 {
     let Some(action) = invocation.ethercat.action.as_ref() else {
@@ -57,11 +61,118 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
         },
         None => EngineeringService::standalone(),
     };
-    // The ABI 2 shim binding is Phase 7 work (D-279). Until then the CLI host
-    // reports no capabilities, so a hardware operation fails closed with
-    // `STC-E-IO-ETH-043` instead of claiming an empty or configured bus.
     service.set_host(MockEngineeringHost::default());
+    #[cfg(target_os = "linux")]
+    {
+        use EthercatAction::*;
+        let setup = session(invocation);
+        let live = match action {
+            TopologyScan | SlavePdos { .. } => true,
+            TopologyDiff | TopologyCapture { .. } | SlaveInspect { .. } => {
+                invocation.ethercat.observed.is_none()
+            }
+            SdoList { .. } | SdoInspect { .. } | SdoRead { .. } | SdoWrite { .. } => {
+                setup.is_some()
+            }
+            SetupEnter => {
+                stc_runtime::io_ethercat::shim_path().is_file()
+                    || std::env::var_os("STC_ETHERCAT_LIBRARY").is_some()
+            }
+            _ => false,
+        };
+        if live {
+            let master = invocation
+                .ethercat
+                .master
+                .or_else(|| setup.as_ref().map(|s| s.master))
+                .unwrap_or(0);
+            if let Err(error) = service.connect_igh(master, setup.as_ref()) {
+                let capability = match action {
+                    SlavePdos { .. } => "pdo-read-back",
+                    SdoRead { .. } => "sdo-upload",
+                    SdoWrite { .. } => "sdo-download",
+                    _ => "identity",
+                };
+                return reject(
+                    &error
+                        .with_capability(capability)
+                        .with_expected(format!("IgH {capability}")),
+                );
+            }
+        }
+    }
     match action {
+        EthercatAction::DriverStatus | EthercatAction::DriverInstall(_) => {
+            #[cfg(target_os = "linux")]
+            {
+                let source = match action {
+                    EthercatAction::DriverInstall(path) => Some(path.as_deref()),
+                    _ => None,
+                };
+                match driver::run(source, invocation.format.is_json()) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("stc: EtherCAT driver: {e}");
+                        1
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                eprintln!(
+                    "stc: the live IgH driver requires Linux. Offline engineering remains available."
+                );
+                1
+            }
+        }
+        EthercatAction::ConfigInit | EthercatAction::ConfigEdit(_) => {
+            let result = match action {
+                EthercatAction::ConfigInit if invocation.ethercat.topology.is_some() => {
+                    load_topology(invocation).and_then(|t| service.from_topology(&t))
+                }
+                EthercatAction::ConfigEdit(edit) => {
+                    load_config(invocation).and_then(|c| service.edit_configuration(&c, edit))
+                }
+                _ => Ok(EngineeringConfiguration::new(
+                    invocation.ethercat.master.unwrap_or(0),
+                )),
+            };
+            let draft = match result {
+                Ok(c) => c,
+                Err(d) => return reject(&d),
+            };
+            let path = Path::new(
+                invocation
+                    .ethercat
+                    .config
+                    .as_deref()
+                    .expect("configuration path"),
+            );
+            if let Err(e) = persist_edit(path, &draft, matches!(action, EthercatAction::ConfigInit))
+            {
+                return reject(
+                    &EngineeringDiagnostic::new(
+                        codes::CONFIG_IO,
+                        "config.edit",
+                        "choose a writable path. Initialization never overwrites an existing file",
+                    )
+                    .with_source(path.display().to_string())
+                    .with_observed(e.to_string()),
+                );
+            }
+            emit_warnings(&draft.igh_warnings());
+            if invocation.format.is_json() {
+                println!("{}", draft.to_json().render());
+            } else {
+                println!("saved {} ({} devices)", path.display(), draft.slot_count());
+                if draft.slot_count() == 0 {
+                    println!(
+                        "Empty draft. Use `stc ethercat config add --help` to add the first device."
+                    );
+                }
+            }
+            0
+        }
         EthercatAction::List | EthercatAction::Search { .. } => {
             let descriptions = match action {
                 EthercatAction::Search { query } => service.search(query),
@@ -206,8 +317,7 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                 Ok(device) => device,
                 Err(diagnostic) => return reject(&diagnostic),
             };
-            match service.object_dictionary(*position, Some(identity), session(invocation).as_ref())
-            {
+            match offline_dictionary(&service, invocation, &configuration, *position, identity) {
                 Ok(dictionary) => {
                     emit_dictionary(invocation, &device, &dictionary);
                     emit_warnings(&dictionary.warnings);
@@ -230,14 +340,12 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                 Ok(device) => device,
                 Err(diagnostic) => return reject(&diagnostic),
             };
-            let dictionary = match service.object_dictionary(
-                *position,
-                Some(identity),
-                session(invocation).as_ref(),
-            ) {
-                Ok(dictionary) => dictionary,
-                Err(diagnostic) => return reject(&diagnostic),
-            };
+            let dictionary =
+                match offline_dictionary(&service, invocation, &configuration, *position, identity)
+                {
+                    Ok(dictionary) => dictionary,
+                    Err(diagnostic) => return reject(&diagnostic),
+                };
             emit_warnings(&dictionary.warnings);
             match dictionary.object(*index, *subindex) {
                 Some(object) => {
@@ -292,6 +400,9 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                 Ok(configuration) => configuration,
                 Err(diagnostic) => return reject(&diagnostic),
             };
+            if let Err(error) = service.check_sdo_target(&configuration, *position) {
+                return reject(&error);
+            }
             let (device, identity) = match device_identity(&configuration, *position, "sdo.read") {
                 Ok(device) => device,
                 Err(diagnostic) => return reject(&diagnostic),
@@ -320,6 +431,9 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                 Ok(configuration) => configuration,
                 Err(diagnostic) => return reject(&diagnostic),
             };
+            if let Err(error) = service.check_sdo_target(&configuration, *position) {
+                return reject(&error);
+            }
             let (device, identity) = match device_identity(&configuration, *position, "sdo.write") {
                 Ok(device) => device,
                 Err(diagnostic) => return reject(&diagnostic),
@@ -380,6 +494,7 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                 Ok(configuration) => configuration,
                 Err(diagnostic) => return reject(&diagnostic),
             };
+            emit_warnings(&configuration.igh_warnings());
             emit_config(invocation, &configuration);
             0
         }
@@ -393,6 +508,9 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                 &bound_channels(invocation),
                 invocation.ethercat.cycle_ns.unwrap_or(1_000_000),
             );
+            if !invocation.format.is_json() {
+                emit_warnings(&report.warnings);
+            }
             let mut code = if report.is_valid() { 0 } else { 1 };
             match invocation.ethercat.profile.as_deref() {
                 None => emit_config_report(invocation, &report),
@@ -462,7 +580,7 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
             }
         }
         EthercatAction::ConfigSave => {
-            let configuration = match load_config(invocation) {
+            let mut configuration = match load_config(invocation) {
                 Ok(configuration) => configuration,
                 Err(diagnostic) => return reject(&diagnostic),
             };
@@ -471,6 +589,13 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                 .config
                 .as_deref()
                 .expect("validated by the parser");
+            if service.library().is_some() {
+                for device in &mut configuration.devices {
+                    if let Err(e) = service.import_startup_facts(device) {
+                        return reject(&e);
+                    }
+                }
+            }
             match configuration.save(Path::new(path)) {
                 Ok(()) => {
                     println!("saved {path}");
@@ -484,32 +609,35 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                 Ok(configuration) => configuration,
                 Err(diagnostic) => return reject(&diagnostic),
             };
+            emit_warnings(&configuration.igh_warnings());
             let projection = match ProfileProjection::from_configuration(&configuration) {
                 Ok(projection) => projection,
                 Err(diagnostic) => return reject(&diagnostic),
             };
             match &invocation.ethercat.out {
-                Some(path) => match std::fs::write(path, projection.to_text()) {
-                    Ok(()) => {
-                        println!("wrote {path}");
-                        0
+                Some(path) => {
+                    match managed_profile::write(Path::new(path), &configuration, &projection) {
+                        Ok(()) => {
+                            println!("wrote {path}");
+                            0
+                        }
+                        Err(error) => {
+                            let diagnostic = EngineeringDiagnostic::new(
+                                codes::CONFIG_IO,
+                                "config.project",
+                                "check the destination or project to a new file for comparison",
+                            )
+                            .with_source(path.as_str())
+                            .with_observed(format!("cannot write the projection: {error}"));
+                            reject(&diagnostic)
+                        }
                     }
-                    Err(error) => {
-                        let diagnostic = EngineeringDiagnostic::new(
-                            codes::CONFIG_IO,
-                            "config.project",
-                            "pass a writable output path for the projection",
-                        )
-                        .with_source(path.as_str())
-                        .with_observed(format!("cannot write the projection: {error}"));
-                        reject(&diagnostic)
-                    }
-                },
+                }
                 None => {
                     if invocation.format.is_json() {
                         println!("{}", projection.to_json().render());
                     } else {
-                        print!("{}", projection.to_text());
+                        print!("{}", managed_profile::render(&projection));
                     }
                     0
                 }
@@ -525,24 +653,27 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                 Ok(configuration) => configuration,
                 Err(diagnostic) => return reject(&diagnostic),
             };
-            let (device, identity) =
-                match device_identity(&configuration, *position, "startup.save") {
-                    Ok(device) => device,
-                    Err(diagnostic) => return reject(&diagnostic),
-                };
+            let (device, _) = match device_identity(&configuration, *position, "startup.save") {
+                Ok(device) => device,
+                Err(diagnostic) => return reject(&diagnostic),
+            };
+            let target = configuration
+                .devices
+                .iter_mut()
+                .find(|d| d.position == *position)
+                .expect("device_identity resolved this position");
+            if let Err(e) = service.import_startup_facts(target) {
+                return reject(&e);
+            }
+            let facts = target.esi.as_ref().and_then(|e| e.objects.as_deref());
             let type_name = match invocation.ethercat.value_type.clone() {
                 Some(name) => name,
                 None => {
-                    let dictionary = match service.object_dictionary(
-                        *position,
-                        Some(identity),
-                        session(invocation).as_ref(),
-                    ) {
-                        Ok(dictionary) => dictionary,
-                        Err(diagnostic) => return reject(&diagnostic),
-                    };
-                    emit_warnings(&dictionary.warnings);
-                    let Some(object) = dictionary.object(*index, *subindex) else {
+                    let Some(object) = facts.and_then(|objects| {
+                        objects
+                            .iter()
+                            .find(|o| o.index == *index && o.subindex == *subindex)
+                    }) else {
                         return reject(&sdo::object_unavailable(
                             "startup.save",
                             &device,
@@ -552,7 +683,7 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                         ));
                     };
                     match SdoType::from_declaration(object.data_type.as_deref())
-                        .and_then(startup_type_name)
+                        .map(SdoType::startup_name)
                     {
                         Some(name) => name.to_owned(),
                         None => {
@@ -587,20 +718,6 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                     );
                 }
             };
-            let Some(target) = configuration
-                .devices
-                .iter_mut()
-                .find(|configured| configured.position == *position)
-            else {
-                return reject(
-                    &EngineeringDiagnostic::new(
-                        codes::CONFIG_PERSISTENCE,
-                        "startup.save",
-                        "pass a configuration that defines the device at this position",
-                    )
-                    .with_position(*position),
-                );
-            };
             let Some(width) = invocation.ethercat.width else {
                 return reject(
                     &EngineeringDiagnostic::new(
@@ -632,6 +749,9 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
                 },
                 timeout_ms: invocation.ethercat.timeout_ms.unwrap_or(1000),
             };
+            if facts.is_none() {
+                return reject(&EngineeringDiagnostic::new(codes::SDO_OBJECT_UNAVAILABLE,"startup.save","pass --esi-dir <library> to import the device's startup access and type facts").with_device(&device).with_object(*index,*subindex));
+            }
             if let Err(diagnostic) = target.save_startup(operation.clone()) {
                 return reject(&diagnostic);
             }
@@ -643,6 +763,7 @@ pub(crate) fn run(invocation: &Invocation) -> u8 {
             if let Err(diagnostic) = configuration.save(Path::new(path)) {
                 return reject(&diagnostic);
             }
+            emit_warnings(&configuration.igh_warnings());
             emit_startup_saved(invocation, &device, *position, &operation, path);
             0
         }
@@ -690,8 +811,35 @@ fn reject(diagnostic: &EngineeringDiagnostic) -> u8 {
 
 fn emit_warnings(warnings: &[EngineeringDiagnostic]) {
     for warning in warnings {
-        eprintln!("warning[{}]: {}", warning.code, warning.message());
+        let message = warning.message();
+        let detail = message
+            .strip_prefix(warning.code)
+            .and_then(|s| s.strip_prefix(": "))
+            .unwrap_or(&message);
+        eprintln!("warning[{}]: {detail}", warning.code);
     }
+}
+
+fn offline_dictionary(
+    service: &EngineeringService,
+    invocation: &Invocation,
+    configuration: &EngineeringConfiguration,
+    position: u16,
+    identity: (u32, u32, u32),
+) -> Result<sdo::ObjectDictionary, EngineeringDiagnostic> {
+    let setup = session(invocation);
+    if service.library().is_none()
+        && setup.is_none()
+        && let Some(objects) = configuration
+            .devices
+            .iter()
+            .find(|d| d.position == position)
+            .and_then(|d| d.esi.as_ref())
+            .and_then(|e| e.objects.as_deref())
+    {
+        return Ok(sdo::ObjectDictionary::merge(position, objects, None, None));
+    }
+    service.object_dictionary(position, Some(identity), setup.as_ref())
 }
 
 fn device_identity(
@@ -855,6 +1003,47 @@ fn now_unix() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+// Complete all checks before writing. Publish a completed file in the same
+// directory so failed edits cannot truncate a user's working configuration.
+fn persist_edit(
+    path: &Path,
+    draft: &EngineeringConfiguration,
+    create: bool,
+) -> std::io::Result<()> {
+    use std::{fs, io::Write};
+    if create {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)?;
+        let result = file
+            .write_all(draft.to_text().as_bytes())
+            .and_then(|_| file.sync_all());
+        if result.is_err() {
+            drop(file);
+            let _ = fs::remove_file(path);
+        }
+        return result;
+    }
+    let tmp = path.with_extension(format!("stc-{}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    let result = (|| {
+        file.set_permissions(fs::metadata(path)?.permissions())?;
+        file.write_all(draft.to_text().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    let _ = fs::remove_file(tmp);
+    result
+}
+
 fn load_config(invocation: &Invocation) -> Result<EngineeringConfiguration, EngineeringDiagnostic> {
     let path = invocation
         .ethercat
@@ -865,7 +1054,7 @@ fn load_config(invocation: &Invocation) -> Result<EngineeringConfiguration, Engi
         EngineeringDiagnostic::new(
             codes::MODE_INVALID,
             "config.parse",
-            "pass a readable engineering configuration draft",
+            "pass a readable draft or create it with `stc ethercat config init`",
         )
         .with_source(path)
         .with_observed(format!("cannot read the configuration: {error}"))
@@ -904,18 +1093,6 @@ fn load_observed_config(
         .with_observed(format!("cannot read the observation: {error}"))
     })?;
     ObservedConfiguration::parse(&text)
-}
-
-fn startup_type_name(ty: SdoType) -> Option<&'static str> {
-    match ty {
-        SdoType::Bool => Some("bool"),
-        SdoType::I8 | SdoType::I16 | SdoType::I32 | SdoType::I64 => Some("signed"),
-        SdoType::U8 | SdoType::U16 | SdoType::U32 | SdoType::U64 => Some("unsigned"),
-        SdoType::F32 => Some("f32"),
-        SdoType::F64 => Some("f64"),
-        SdoType::String => Some("string"),
-        SdoType::Octets => Some("bytes"),
-    }
 }
 
 fn emit_config_diff(invocation: &Invocation, diff: &ConfigurationDiff) {
@@ -1291,7 +1468,11 @@ fn profile_device_json(config: &stc_manifest::ConfigValue) -> Json {
                     Json::object([
                         ("id".into(), field("id", false)),
                         ("action".into(), field("action", false)),
-                        ("index".into(), field("index", true)),
+                        (
+                            "index".into(),
+                            operation.get("index").map_or(Json::Null, profile_index),
+                        ),
+                        ("width".into(), field("width", true)),
                         ("subindex".into(), field("subindex", true)),
                         ("type".into(), field("type", false)),
                         ("value".into(), field("value", false)),
@@ -1517,6 +1698,17 @@ fn emit_descriptions(
             return;
         }
         for description in descriptions {
+            if description.invisible {
+                println!(
+                    "{}#{}: {} ({}) vendor=#x{:08x} invisible (no bus position)",
+                    description.source.display(),
+                    description.device_index,
+                    description.type_name,
+                    description.name,
+                    description.vendor_id
+                );
+                continue;
+            }
             println!(
                 "{}#{}: {} ({}) vendor=#x{:08x} product=#x{:08x} revision=#x{:08x}",
                 description.source.display(),
@@ -1855,9 +2047,29 @@ fn emit_config(invocation: &Invocation, configuration: &EngineeringConfiguration
     println!(
         "configuration: master {}, {} device(s)",
         configuration.master,
-        configuration.devices.len()
+        configuration.slot_count()
     );
-    for device in &configuration.devices {
+    for slot in 0..configuration.slot_count() {
+        if let Some(m) = configuration
+            .invisible
+            .iter()
+            .find(|m| usize::from(m.slot) == slot)
+        {
+            println!(
+                "  slot {slot}: {} {} (invisible, no bus position)",
+                m.name, m.type_name
+            );
+            continue;
+        }
+        let Some(pos) = configuration.bus_position(slot as u16) else {
+            continue;
+        };
+        let Some(device) = configuration.devices.iter().find(|d| d.position == pos) else {
+            continue;
+        };
+        if !configuration.invisible.is_empty() {
+            print!("  slot {slot},");
+        }
         println!(
             "  position {}: {} identity={} selected={} modes={}",
             device.position,
@@ -1877,6 +2089,9 @@ fn emit_config(invocation: &Invocation, configuration: &EngineeringConfiguration
             } else {
                 " "
             };
+            if let Some(description) = &mode.description {
+                println!("      {}: {description}", mode.name);
+            }
             let dc = match &mode.dc {
                 DcChoice::FreeRun => "free-run".to_owned(),
                 DcChoice::OpMode(timing) => {

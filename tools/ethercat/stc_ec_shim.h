@@ -129,6 +129,14 @@ STC_EC_API uint32_t stc_ec_abi_version(void);
 STC_EC_API const char *stc_ec_abi_name(void);
 STC_EC_API const char *stc_ec_shim_version(void);
 
+/* Optional engineering extensions. Queries return master, slave, SM, PDO
+ * or entry facts in a caller-owned array of eight 32-bit words. */
+STC_EC_API int stc_ec_query(stc_ec_master *master, uint8_t kind,
+        uint16_t position, uint8_t sm, uint16_t pdo, uint16_t entry,
+        uint32_t out[8]);
+STC_EC_API int stc_ec_transfer(stc_ec_master *master, uint16_t position,
+        uint16_t index, uint8_t subindex, uint8_t write, uint8_t *data,
+        size_t size, size_t *actual, uint32_t *abort_code);
 STC_EC_API int stc_ec_master_open(uint16_t master_index, stc_ec_master **out,
         char *err, size_t err_len);
 STC_EC_API int stc_ec_master_close(stc_ec_master *master);

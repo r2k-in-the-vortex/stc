@@ -488,7 +488,8 @@ int stc_ec_slave_startup_sdo(stc_ec_master *master, uint32_t slave,
     ec_slave_config_t *config;
     int rc;
 
-    if (index == 0u || (width != 8u && width != 16u && width != 32u)) {
+    if (index == 0u || (width != 8u && width != 16u && width != 32u) ||
+            (value >> width) != 0u) {
         set_error(err, err_len, "invalid startup SDO argument");
         return STC_EC_E_ARGUMENT;
     }
@@ -600,4 +601,68 @@ int stc_ec_sync_clocks(stc_ec_master *master)
     }
     return ecrt_master_sync_slave_clocks(master->master) == 0
         ? STC_EC_OK : STC_EC_E_IO;
+}
+
+int stc_ec_query(stc_ec_master *master, uint8_t kind, uint16_t position,
+        uint8_t sm, uint16_t pdo, uint16_t entry, uint32_t out[8])
+{
+    ec_master_info_t bus;
+    ec_slave_info_t slave;
+    ec_sync_info_t sync;
+    ec_pdo_info_t mapping;
+    ec_pdo_entry_info_t item;
+    int rc;
+
+    if (!master || !master->master || !out) return STC_EC_E_ARGUMENT;
+    switch (kind) {
+    case 0:
+        if ((rc = ecrt_master(master->master, &bus))) return rc;
+        out[0] = bus.slave_count;
+        out[1] = bus.scan_busy;
+        break;
+    case 1:
+        if ((rc = ecrt_master_get_slave(master->master, position, &slave))) return rc;
+        out[0] = slave.vendor_id;
+        out[1] = slave.product_code;
+        out[2] = slave.revision_number;
+        out[3] = slave.serial_number;
+        out[4] = slave.alias;
+        out[5] = slave.al_state;
+        out[6] = slave.sync_count;
+        out[7] = slave.sdo_count;
+        break;
+    case 2:
+        if ((rc = ecrt_master_get_sync_manager(master->master, position, sm, &sync))) return rc;
+        out[0] = sync.n_pdos;
+        break;
+    case 3:
+        if ((rc = ecrt_master_get_pdo(master->master, position, sm, pdo, &mapping))) return rc;
+        out[0] = mapping.index;
+        out[1] = mapping.n_entries;
+        break;
+    case 4:
+        if ((rc = ecrt_master_get_pdo_entry(master->master, position, sm, pdo, entry, &item))) return rc;
+        out[0] = item.index;
+        out[1] = item.subindex;
+        out[2] = item.bit_length;
+        break;
+    default:
+        return STC_EC_E_ARGUMENT;
+    }
+    return 0;
+}
+
+int stc_ec_transfer(stc_ec_master *master, uint16_t position, uint16_t index,
+        uint8_t subindex, uint8_t write, uint8_t *data, size_t size,
+        size_t *actual, uint32_t *abort_code)
+{
+    if (!master || !master->master || !data || !size || !actual || !abort_code)
+        return STC_EC_E_ARGUMENT;
+    *abort_code = 0;
+    *actual = 0;
+    if (write)
+        return ecrt_master_sdo_download(master->master, position, index,
+                subindex, data, size, abort_code);
+    return ecrt_master_sdo_upload(master->master, position, index,
+            subindex, data, size, actual, abort_code);
 }

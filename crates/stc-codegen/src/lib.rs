@@ -25,6 +25,7 @@ mod mangle;
 mod metadata;
 pub mod module;
 mod oop;
+mod output;
 mod place;
 mod reference;
 mod stdlib;
@@ -41,6 +42,56 @@ use stc_hir::HirCrate;
 use stc_span::{FileId, SourceMap, Span};
 
 pub use launcher::{generate_launcher, generate_test_launcher};
+
+/// A direct PLC input or output in the selected project configuration.
+pub struct DirectVariable {
+    /// Accepted binding paths, including qualified aliases.
+    pub names: Vec<String>,
+    /// Optional source pragma before manifest overrides.
+    pub hint: Option<(String, u32)>,
+    /// First process-image bit used for detecting aliased input sinks.
+    pub offset: u64,
+    /// Binding path, including the instance name for program fields.
+    pub name: String,
+    /// Canonical process-image address including the percent sign.
+    pub address: String,
+    /// Canonical scalar type.
+    pub ty: String,
+    /// Process-image width in bits.
+    pub width: u64,
+    /// PLC-facing direction.
+    pub direction: &'static str,
+}
+
+/// Resolve direct declarations without generating code or writing artifacts.
+///
+/// # Errors
+/// Returns the compiler's configuration selection and process-image layout errors.
+pub fn direct_variables(hir: &HirCrate) -> Result<Vec<DirectVariable>, Vec<CodegenError>> {
+    let plan = config::select_plan(hir)?;
+    let image = config::image_layout(hir, &plan)?;
+    Ok(image
+        .bindings
+        .into_iter()
+        .filter_map(|b| {
+            let direction = match b.area.as_char() {
+                'I' => "input",
+                'Q' => "output",
+                _ => return None,
+            };
+            Some(DirectVariable {
+                names: config::binding_names(hir, &b),
+                hint: b.hint.and_then(|hint| Some((hint.device?, hint.channel?))),
+                offset: b.start_bit,
+                name: b.variable,
+                address: format!("%{}", b.address),
+                ty: b.kind.canonical_name(),
+                width: b.kind.occupancy_bits(),
+                direction,
+            })
+        })
+        .collect())
+}
 pub use metadata::{
     ChannelMetadata, DebugCheckpointMetadata, DebugMetadata, DeviceMetadata,
     EngineeringDeviceMetadata, IoEngineeringMetadata, IoProfileMetadata, IoRoute, IoRouteEndpoint,
@@ -447,8 +498,8 @@ pub fn generate(hir: &HirCrate, options: &Options<'_>) -> Result<Output, Vec<Cod
             "statement coverage is only available in a test build",
         )]);
     }
-    hir.check_invariants()
-        .map_err(|message| vec![CodegenError::internal(message)])?;
+    // module::project validates the complete HIR before lowering. Certificates
+    // are self-contained and can be checked without traversing the HIR graph.
     crate::certificate::verify_certificates(&hir.certificates).map_err(|failures| {
         failures
             .into_iter()
@@ -481,10 +532,16 @@ fn project_errors(errors: Vec<ModuleError>) -> Vec<CodegenError> {
     // carried in `ModuleArtifacts::diagnostics` on success.
     errors
         .into_iter()
-        .map(|error| CodegenError::Unsupported {
-            code: error.code,
-            message: error.message,
-            span: error.span.unwrap_or_else(|| Span::empty(FileId::new(0), 0)),
+        .map(|error| {
+            if error.code == codes::CODEGEN_INTERNAL {
+                CodegenError::internal(error.message)
+            } else {
+                CodegenError::Unsupported {
+                    code: error.code,
+                    message: error.message,
+                    span: error.span.unwrap_or_else(|| Span::empty(FileId::new(0), 0)),
+                }
+            }
         })
         .collect()
 }

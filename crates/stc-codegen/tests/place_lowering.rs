@@ -6,6 +6,34 @@ mod common;
 use common::{generate, verify_with_clang};
 use stc_codegen::Mode;
 
+#[test]
+fn subrange_checks_follow_base_signedness() {
+    let source = r#"
+TYPE
+  Window : USINT (0..200);
+  Delta : SINT (-100..100);
+END_TYPE
+PROGRAM Example
+VAR a : USINT; b : SINT; END_VAR
+VAR x : Window; y : Delta; END_VAR
+  x := a;
+  y := b;
+END_PROGRAM
+"#;
+    let module = generate(source, Mode::Executable).module;
+    // LLVM prints i8 200 as its signed bit-equivalent, -56.
+    for (predicate, bound) in [("ult", 0), ("ugt", -56), ("slt", -100), ("sgt", 100)] {
+        assert!(
+            module
+                .lines()
+                .any(|line| line.contains(&format!("icmp {predicate} i8 "))
+                    && line.ends_with(&format!(", {bound}"))),
+            "{module}"
+        );
+    }
+    verify_with_clang("subrange_checks", &module);
+}
+
 const PERSISTENT_AGGREGATE: &str = r#"
 TYPE Pair : STRUCT
   a : DINT;

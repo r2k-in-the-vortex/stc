@@ -425,6 +425,13 @@ fn setup_mode_is_recorded_and_cleared() {
 
 #[test]
 fn hardware_operations_fail_closed_without_the_abi_2_host() {
+    let run = |args: &[&str]| {
+        stc()
+            .env("STC_ETHERCAT_LIBRARY", "/dev/null/missing.so")
+            .args(args)
+            .output()
+            .unwrap()
+    };
     let directory = workdir("live");
     let topology = write(&directory, "topology.json", TOPOLOGY);
 

@@ -709,11 +709,7 @@ pub(crate) fn object_layouts(
 /// # Errors
 ///
 /// Reports wildcard/area-less `AT` addresses and non-scalar leaves.
-pub(crate) fn image_layout(
-    hir: &HirCrate,
-    plan: &Plan,
-    _layouts: &BTreeMap<DefId, ProgramLayout>,
-) -> Result<ImageLayout, Vec<CodegenError>> {
+pub(crate) fn image_layout(hir: &HirCrate, plan: &Plan) -> Result<ImageLayout, Vec<CodegenError>> {
     let mut bindings = Vec::new();
     let mut errors = Vec::new();
     let mut overrides: BTreeMap<(Symbol, FieldId), ExprId> = BTreeMap::new();
@@ -1517,7 +1513,7 @@ pub(crate) fn apply_project_bindings(
 }
 
 /// Returns every source spelling a project binding may use for one variable.
-fn binding_names(hir: &HirCrate, binding: &IoBinding) -> Vec<String> {
+pub(crate) fn binding_names(hir: &HirCrate, binding: &IoBinding) -> Vec<String> {
     let Some(target) = &binding.target else {
         return vec![binding.variable.clone()];
     };

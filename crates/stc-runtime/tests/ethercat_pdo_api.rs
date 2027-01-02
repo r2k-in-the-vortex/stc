@@ -53,6 +53,7 @@ fn diewu_configuration(capabilities: &PdoCapabilities) -> EngineeringConfigurati
         dc: DcChoice::FreeRun,
     };
     EngineeringConfiguration {
+        invisible: vec![],
         master: 0,
         devices: vec![DeviceModeSet {
             name: "io".into(),
@@ -63,6 +64,7 @@ fn diewu_configuration(capabilities: &PdoCapabilities) -> EngineeringConfigurati
                 capabilities.revision,
             ),
             esi: Some(EsiReference {
+                objects: None,
                 source: "diewu_16io.xml".into(),
                 digest: capabilities.digest.clone(),
             }),
@@ -118,6 +120,7 @@ fn a_mode_bundle_validates_offline_against_the_resolved_esi() {
     // A stale digest is reported as a re-import requirement.
     let mut stale = configuration.clone();
     stale.devices[0].esi = Some(EsiReference {
+        objects: None,
         source: "diewu_16io.xml".into(),
         digest: "stale".into(),
     });

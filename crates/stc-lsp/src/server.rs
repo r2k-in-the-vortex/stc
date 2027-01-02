@@ -1610,38 +1610,67 @@ mod tests {
         ));
     }
 
-    /// A reader that supplies one frame-sized chunk per `read` after a delay.
-    /// It lets a test space messages in time without a real client.
-    struct PacedReader {
-        chunks: Vec<Vec<u8>>,
-        delays: Vec<Duration>,
-        index: usize,
+    // Feed the server one batch at a time. The timeout only bounds a stalled
+    // test. It never decides when the client sends shutdown.
+    struct ClientInput {
+        batch: Cursor<Vec<u8>>,
+        next: mpsc::Receiver<Vec<u8>>,
     }
 
-    impl std::io::Read for PacedReader {
+    impl Read for ClientInput {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            if self.index >= self.chunks.len() {
-                return Ok(0);
+            if self.batch.position() == self.batch.get_ref().len() as u64 {
+                let Ok(batch) = self.next.recv_timeout(Duration::from_secs(10)) else {
+                    return Ok(0);
+                };
+                self.batch = Cursor::new(batch);
             }
-            let delay = self.delays.get(self.index).copied().unwrap_or_default();
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
-            let chunk = &mut self.chunks[self.index];
-            let count = chunk.len().min(buffer.len());
-            buffer[..count].copy_from_slice(&chunk[..count]);
-            chunk.drain(..count);
-            if chunk.is_empty() {
-                self.index += 1;
-            }
-            Ok(count)
+            self.batch.read(buffer)
         }
     }
 
-    fn frame_bytes(value: &Value) -> Vec<u8> {
-        let mut output = Vec::new();
-        frame(value, &mut output);
-        output
+    struct ClientOutput {
+        input: mpsc::Sender<Vec<u8>>,
+        edits: Vec<u8>,
+        main_uri: String,
+        bytes: Vec<u8>,
+        messages: Vec<Value>,
+    }
+
+    impl Write for ClientOutput {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes.write(bytes)
+        }
+
+        // write_message flushes after each complete LSP frame.
+        fn flush(&mut self) -> std::io::Result<()> {
+            for message in frames(&self.bytes) {
+                if message["id"] == json!(1) && message["result"]["capabilities"].is_object() {
+                    self.input
+                        .send(std::mem::take(&mut self.edits))
+                        .expect("send edits");
+                } else if is_edit_diagnostic(&message, &self.main_uri) {
+                    let mut stop = Vec::new();
+                    frame(
+                        &json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown" }),
+                        &mut stop,
+                    );
+                    frame(&json!({ "jsonrpc": "2.0", "method": "exit" }), &mut stop);
+                    self.input.send(stop).expect("send shutdown");
+                }
+                self.messages.push(message);
+            }
+            self.bytes.clear();
+            Ok(())
+        }
+    }
+
+    fn is_edit_diagnostic(message: &Value, main_uri: &str) -> bool {
+        message["method"] == json!("textDocument/publishDiagnostics")
+            && message["params"]["uri"].as_str() == Some(main_uri)
+            && message["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
     }
 
     #[test]
@@ -1653,15 +1682,24 @@ mod tests {
         )
         .expect("example source");
         let main_uri = path_to_uri(&main_path).expect("source URI").to_string();
-        let chunks = vec![
-            frame_bytes(&json!({
+        let mut init = Vec::new();
+        let mut edits = Vec::new();
+        // Send both versions together once the initialize response arrives.
+        frame(
+            &json!({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
                 "params": {},
-            })),
-            frame_bytes(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} })),
-            frame_bytes(&json!({
+            }),
+            &mut init,
+        );
+        frame(
+            &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+            &mut edits,
+        );
+        frame(
+            &json!({
                 "jsonrpc": "2.0",
                 "method": "textDocument/didOpen",
                 "params": {
@@ -1672,34 +1710,32 @@ mod tests {
                         "text": source,
                     },
                 },
-            })),
-            frame_bytes(&json!({
+            }),
+            &mut edits,
+        );
+        frame(
+            &json!({
                 "jsonrpc": "2.0",
                 "method": "textDocument/didChange",
                 "params": {
                     "textDocument": { "uri": main_uri, "version": 2 },
                     "contentChanges": [ { "text": changed } ],
                 },
-            })),
-            frame_bytes(&json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown" })),
-            frame_bytes(&json!({ "jsonrpc": "2.0", "method": "exit" })),
-        ];
-        let delays = vec![
-            Duration::ZERO,
-            Duration::from_millis(10),
-            Duration::from_millis(10),
-            Duration::from_millis(10),
-            // Long enough for the debounced analysis to run once before the
-            // shutdown request.
-            Duration::from_millis(400),
-            Duration::ZERO,
-        ];
-        let reader = PacedReader {
-            chunks,
-            delays,
-            index: 0,
+            }),
+            &mut edits,
+        );
+        let (input, next) = mpsc::channel();
+        let reader = ClientInput {
+            batch: Cursor::new(init),
+            next,
         };
-        let mut output = Vec::new();
+        let mut output = ClientOutput {
+            input,
+            edits,
+            main_uri: main_uri.clone(),
+            bytes: Vec::new(),
+            messages: Vec::new(),
+        };
         let code = serve(
             reader,
             &mut output,
@@ -1710,16 +1746,10 @@ mod tests {
             },
         );
         assert_eq!(code, 0);
-        let messages = frames(&output);
+        let messages = output.messages;
         let published: Vec<&Value> = messages
             .iter()
-            .filter(|message| {
-                message["method"] == json!("textDocument/publishDiagnostics")
-                    && message["params"]["uri"].as_str() == Some(main_uri.as_str())
-                    && !message["params"]["diagnostics"]
-                        .as_array()
-                        .is_none_or(Vec::is_empty)
-            })
+            .filter(|message| is_edit_diagnostic(message, &main_uri))
             .collect();
         assert_eq!(
             published.len(),

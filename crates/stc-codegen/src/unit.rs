@@ -159,7 +159,7 @@ pub(crate) fn generate(
         })
         .collect();
     let used_std = crate::types::used_standard_fbs(hir);
-    let mut image = config::image_layout(hir, &plan, &layouts)?;
+    let mut image = config::image_layout(hir, &plan)?;
     let mut retain = config::retain_layout(hir, &plan, &layouts, &types)?;
     // The retained layout hash is the state-file contract, so it covers the
     // profile/ABI/size header and each leaf's stable root identity (State §3.1).
@@ -890,6 +890,23 @@ impl Lowerer<'_> {
 
     // ---- functions --------------------------------------------------------
 
+    pub(crate) fn check_call_abi(
+        &self,
+        f: &mut Function,
+        params: &[ParamId],
+        actuals: &[Value],
+    ) -> Result<(), CodegenError> {
+        if params.len() != actuals.len() {
+            return Err(CodegenError::internal(
+                "argument count disagrees with callable ABI",
+            ));
+        }
+        for (param, actual) in params.iter().zip(actuals) {
+            f.require_operand(&self.abi_param(*param)?.llvm, actual);
+        }
+        Ok(())
+    }
+
     fn abi_params(&self, params: &[ParamId]) -> Result<Vec<AbiParam>, CodegenError> {
         params
             .iter()
@@ -925,7 +942,9 @@ impl Lowerer<'_> {
         }
         let by_pointer = data.direction != ArgDirection::Input || facts.is_contiguous_aggregate();
         let storage = facts.llvm_storage.clone();
-        let llvm = if by_pointer {
+        let llvm = if data.direction == ArgDirection::InOut && self.uses_alias_view(data.ty)? {
+            Self::alias_type()
+        } else if by_pointer {
             IrType::Ptr
         } else {
             storage.clone()
@@ -949,10 +968,11 @@ impl Lowerer<'_> {
         for (index, param) in params.iter().enumerate() {
             let incoming = f.param_value(offset + index);
             if param.fb || param.by_pointer {
+                f.require_operand(&param.llvm, &incoming);
                 info.params.insert(param.id, incoming);
             } else {
                 let slot = f.alloca(param.storage.clone());
-                f.store(&incoming, &slot, None);
+                f.store_payload(&param.storage, &incoming, &slot, None);
                 info.params.insert(param.id, slot);
             }
         }
@@ -1947,7 +1967,7 @@ impl Lowerer<'_> {
             let storage = self.types.llvm_storage(ty)?;
             let value = self.lower_expr(f, info, init)?;
             let temp = f.alloca(storage.clone());
-            f.store(&value, &temp, None);
+            self.store_value_as_storage(f, &temp, ty, value)?;
             let leaves = self
                 .types
                 .root_leaves(ty, &name, retain)
@@ -2008,7 +2028,7 @@ impl Lowerer<'_> {
                 let storage = self.types.llvm_storage(data.ty)?;
                 let value = self.lower_expr(f, info, init)?;
                 let temp = f.alloca(storage.clone());
-                f.store(&value, &temp, None);
+                self.store_value_as_storage(f, &temp, data.ty, value)?;
                 let leaves = self
                     .types
                     .root_leaves(data.ty, &field_name, data.retain)
@@ -2205,15 +2225,15 @@ impl Lowerer<'_> {
             direct,
         });
         for binding in instance.bindings.iter().filter(|binding| !binding.output) {
-            let value = self.lower_expr(f, &local, binding.source)?;
-            self.write_place(f, &local, binding.target, value)?;
+            let value = self.lower_expr(f, &local, binding.value())?;
+            self.write_place(f, &local, binding.destination(), value)?;
         }
         let slot = self.function_slot(FunctionTarget::ProgramBody(instance.program))?;
         let body = Self::slot_storage(f, &local, slot);
         f.call_ptr(IrType::Void, &body, &[field_pointer]);
         for binding in instance.bindings.iter().filter(|binding| binding.output) {
-            let value = self.lower_expr(f, &local, binding.target)?;
-            self.write_place(f, &local, binding.source, value)?;
+            let value = self.lower_expr(f, &local, binding.value())?;
+            self.write_place(f, &local, binding.destination(), value)?;
         }
         Ok(())
     }
@@ -2414,20 +2434,20 @@ impl Lowerer<'_> {
         else {
             return Ok(());
         };
-        let mut param_data = Vec::new();
+        // Preserve the scalar-only export surface. Direction comes from the callable ABI.
         for param in &params {
             let data = self.hir.param(*param).clone();
-            let kind = layout::scalar_kind_at(self.hir, data.ty, data.span)?;
-            param_data.push(kind);
+            layout::scalar_kind_at(self.hir, data.ty, data.span)?;
         }
         let result_kind = result
             .map(|ty| layout::scalar_kind_at(self.hir, ty, self.hir.defs[def.index()].span))
             .transpose()?;
         let ret_ty = result_kind.map_or(IrType::Void, ScalarKind::storage);
-        let fn_params = param_data
+        let fn_params = self
+            .abi_params(&params)?
             .iter()
             .enumerate()
-            .map(|(index, kind)| (kind.storage(), format!("%a{index}")))
+            .map(|(index, param)| (param.llvm.clone(), format!("%a{index}")))
             .collect();
         let mut f = Function::new(
             symbol,
@@ -2439,7 +2459,7 @@ impl Lowerer<'_> {
         let slots = self.slots_global(&mut f);
         let info = Self::unit_info(&mut f, slots.clone());
         let previous = self.current_slots.replace(slots);
-        let result = self.emit_export_body(&mut f, &info, def, ret_ty, param_data.len());
+        let result = self.emit_export_body(&mut f, &info, def, ret_ty, &params);
         self.current_slots = previous;
         match result {
             Ok(()) => {
@@ -2460,7 +2480,7 @@ impl Lowerer<'_> {
         info: &BodyInfo,
         def: DefId,
         ret_ty: IrType,
-        argc: usize,
+        params: &[ParamId],
     ) -> Result<(), CodegenError> {
         let slots_null = f.icmp("eq", &info.slots, &Value::null_ptr());
         let call = f.next_block_label();
@@ -2474,9 +2494,10 @@ impl Lowerer<'_> {
         f.start_block(&call);
         let slot = self.function_slot(FunctionTarget::Function(def))?;
         let callee = Self::slot_storage(f, info, slot);
-        let args = (0..argc)
+        let args = (0..params.len())
             .map(|index| f.param_value(index))
             .collect::<Vec<_>>();
+        self.check_call_abi(f, params, &args)?;
         let value = f.call_ptr(ret_ty.clone(), &callee, &args);
         match (&ret_ty, value) {
             (IrType::Void, _) => f.ret(None),

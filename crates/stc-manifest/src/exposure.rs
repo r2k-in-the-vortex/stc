@@ -41,7 +41,10 @@ pub fn pdo_channel_exposures(config: &ConfigValue) -> Vec<PdoChannelExposure> {
     let ConfigValue::Table(device) = config else {
         return Vec::new();
     };
-    let entries = declared_entries(device);
+    let mut entries = std::collections::BTreeMap::new();
+    visit_entries(device, |index, subindex, bits, direction| {
+        entries.insert((index, subindex), (bits, direction));
+    });
     let Some(ConfigValue::Array(channels)) = device.get("pdo-channels") else {
         return Vec::new();
     };
@@ -83,13 +86,25 @@ pub fn pdo_channel_exposures(config: &ConfigValue) -> Vec<PdoChannelExposure> {
     exposures
 }
 
-/// Returns the declared `(index, subindex) -> (bits, direction)` map.
-fn declared_entries(
+/// All mapped entries, including padding and entries without exposed channels.
+/// Each tuple is (object index, subindex, width in bits).
+#[must_use]
+pub fn pdo_entry_widths(config: &ConfigValue) -> Vec<(u32, u8, u32)> {
+    let mut widths = Vec::new();
+    if let ConfigValue::Table(device) = config {
+        visit_entries(device, |index, subindex, bits, _| {
+            widths.push((index, subindex, bits));
+        });
+    }
+    widths
+}
+
+fn visit_entries(
     device: &std::collections::BTreeMap<String, ConfigValue>,
-) -> std::collections::BTreeMap<(u32, u8), (u32, Option<&'static str>)> {
-    let mut entries = std::collections::BTreeMap::new();
+    mut visit: impl FnMut(u32, u8, u32, Option<&'static str>),
+) {
     let Some(ConfigValue::Array(syncs)) = device.get("syncs") else {
-        return entries;
+        return;
     };
     for sync in syncs {
         let ConfigValue::Table(sync) = sync else {
@@ -124,11 +139,10 @@ fn declared_entries(
                 let Ok(subindex) = u8::try_from(subindex) else {
                     continue;
                 };
-                entries.insert((index, subindex), (bits, direction));
+                visit(index, subindex, bits, direction);
             }
         }
     }
-    entries
 }
 
 fn config_str(value: &ConfigValue) -> Option<&str> {

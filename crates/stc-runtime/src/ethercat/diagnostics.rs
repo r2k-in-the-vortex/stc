@@ -86,6 +86,10 @@ pub mod codes {
     /// The connected device or host cannot provide SDO Information; the
     /// ESI-only dictionary view stays usable (D-272).
     pub const SDO_INFO_UNAVAILABLE: &str = "STC-W-IO-ETH-009";
+    /// The selected mapping cannot be represented by IgH.
+    pub const IGH_ENTRY_WIDTH: &str = "STC-W-IO-ETH-011";
+    /// The offline plan needs a capability the native startup queue lacks.
+    pub const IGH_STARTUP: &str = "STC-W-IO-ETH-012";
 
     /// A runtime, application or other engineering session owns the master.
     pub const OWNERSHIP_CONFLICT: &str = "STC-E-IO-ETH-040";
@@ -276,7 +280,10 @@ impl EngineeringDiagnostic {
     /// One-line human summary; never parsed for control flow.
     #[must_use]
     pub fn message(&self) -> String {
-        let mut text = format!("{}: {} failed", self.code, self.operation);
+        let mut text = format!("{}: {}", self.code, self.operation);
+        if self.severity() != Severity::Warning {
+            text.push_str(" failed");
+        }
         if let Some(source) = &self.source {
             text.push_str(&format!(" for `{source}`"));
         }

@@ -28,9 +28,10 @@ fn alternative(
     sm: u8,
     fixed: bool,
     mandatory: bool,
-    entries: &[(u16, u8, u8)],
+    entries: &[(u16, u8, u16)],
 ) -> PdoAlternative {
     PdoAlternative {
+        virtual_pdo: false,
         direction,
         index,
         sm: Some(sm),
@@ -55,6 +56,7 @@ fn alternative(
 
 fn capabilities() -> PdoCapabilities {
     PdoCapabilities {
+        mappings: vec![],
         name: "Servo".into(),
         type_name: "SERVO".into(),
         vendor_id: 6,
@@ -114,6 +116,7 @@ fn capabilities() -> PdoCapabilities {
                 assign_activate: 0x0300,
                 sync0_cycle: 0,
                 sync0_factor: Some(2),
+                sync1_factor: None,
                 sync0_shift: 0,
                 sync1_cycle: None,
                 sync1_shift: None,
@@ -125,6 +128,7 @@ fn capabilities() -> PdoCapabilities {
                 assign_activate: 0x0300,
                 sync0_cycle: 500_000,
                 sync0_factor: None,
+                sync1_factor: None,
                 sync0_shift: 0,
                 sync1_cycle: Some(2_000_000),
                 sync1_shift: Some(0),
@@ -175,6 +179,7 @@ fn device_set(capabilities: &PdoCapabilities, modes: Vec<Mode>, selected: &str) 
             capabilities.revision,
         ),
         esi: Some(EsiReference {
+            objects: None,
             source: "esi/servo.xml".into(),
             digest: capabilities.digest.clone(),
         }),
@@ -188,6 +193,7 @@ fn device_set(capabilities: &PdoCapabilities, modes: Vec<Mode>, selected: &str) 
 
 fn configuration(capabilities: &PdoCapabilities, selected: &str) -> EngineeringConfiguration {
     EngineeringConfiguration {
+        invisible: vec![],
         master: 0,
         devices: vec![device_set(
             capabilities,
@@ -343,6 +349,7 @@ fn mode_selection_is_explicit_and_alternates_do_not_affect_the_effective_configu
     );
 
     let config = EngineeringConfiguration {
+        invisible: vec![],
         master: 0,
         devices: vec![device],
     };
@@ -394,6 +401,7 @@ fn a_declared_entry_remap_round_trips_and_revalidates_without_the_esi() {
     assert!(!is_declared_default(&remapped.pdos, &capabilities));
 
     let config = EngineeringConfiguration {
+        invisible: vec![],
         master: 3,
         devices: vec![device_set(
             &capabilities,

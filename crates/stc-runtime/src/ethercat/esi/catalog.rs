@@ -44,6 +44,8 @@ fn limit_exceeded(source: &Path, observed: String, limit: usize) -> EngineeringD
 /// One device description inside the library.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibraryEntry {
+    /// Physical-only device.
+    pub invisible: bool,
     /// Source file.
     pub source: PathBuf,
     /// Declaration index inside the source document.
@@ -113,8 +115,11 @@ impl EsiLibrary {
         let mut documents = Vec::with_capacity(files.len());
         let mut problems = Vec::new();
         for file in files {
-            match parse_file_with(&file, limits) {
-                Ok(document) => documents.push(document),
+            match super::reader::parse_catalog_file(&file, limits) {
+                Ok(document) => {
+                    problems.extend(document.rejected.iter().map(|(_, e)| e.clone()));
+                    documents.push(document)
+                }
                 Err(problem) => problems.push(problem),
             }
         }
@@ -150,11 +155,9 @@ impl EsiLibrary {
             .documents
             .iter()
             .flat_map(|document| {
-                document
-                    .devices
-                    .iter()
-                    .enumerate()
-                    .map(move |(index, device)| LibraryEntry {
+                (0..document.devices.len() + document.rejected.len()).filter_map(move |index| {
+                    document.device(index).map(|device| LibraryEntry {
+                        invisible: device.invisible,
                         source: document.source.clone(),
                         device_index: index,
                         vendor_id: device.vendor_id,
@@ -165,6 +168,7 @@ impl EsiLibrary {
                         type_name: device.type_name.clone(),
                         digest: device.digest.clone(),
                     })
+                })
             })
             .collect();
         entries.sort_by(|left, right| {
@@ -215,7 +219,8 @@ impl EsiLibrary {
             .entries()
             .into_iter()
             .filter(|entry| {
-                entry.vendor_id == vendor_id
+                !entry.invisible
+                    && entry.vendor_id == vendor_id
                     && entry.product_code == product_code
                     && revision.is_none_or(|revision| entry.revision == revision)
             })

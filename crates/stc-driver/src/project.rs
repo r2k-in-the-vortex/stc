@@ -301,115 +301,12 @@ fn prepare(
     log.info(format!("profile {}", stc_manifest::PROFILE_ID));
 
     let relaxed = request.relaxed || root.manifest.build.syntax == SyntaxMode::Relaxed;
-    let mut sources = SourceMap::new();
-    let mut diagnostics = DiagnosticSink::new();
-    let mut entries: Vec<SourceEntry> = Vec::new();
-    let mut parsed_files = Vec::new();
-    let mut ranges = Vec::new();
-    let mut line_count = 0_usize;
-    let mut lex_time = std::time::Duration::ZERO;
-    let mut parse_time = std::time::Duration::ZERO;
-    let mut read_error = false;
-    for (index, package) in graph.packages.iter().enumerate() {
-        let start = parsed_files.len();
-        for source in &package.sources {
-            let display = match diagnostic_paths {
-                DiagnosticPaths::Package => format!("{}/{}", package.name, source.relative),
-                DiagnosticPaths::Absolute => absolute_path(&source.path),
-            };
-            let file = FileId::new(u32::try_from(parsed_files.len()).expect("too many sources"));
-            let bytes = match std::fs::read(&source.path) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    let mapped = sources.add_file(display, String::new());
-                    diagnostics.error(
-                        "STC-E-BUILD-002",
-                        format!("cannot read `{}`: {error}", source.path.to_string_lossy()),
-                        Span::new(mapped, 0, 0),
-                    );
-                    read_error = true;
-                    continue;
-                }
-            };
-            line_count += bytes.iter().filter(|byte| **byte == b'\n').count();
-            let lex_start = Instant::now();
-            let lexed = tokenize_bytes(file, &bytes, &mut diagnostics);
-            let lex_elapsed = lex_start.elapsed();
-            lex_time += lex_elapsed;
-            let mapped = sources.add_file(display, lexed.text.clone());
-            debug_assert_eq!(mapped, file);
-            let parse_start = Instant::now();
-            let parsed = parse(
-                file,
-                lexed.text.as_str(),
-                &lexed.stream,
-                ParseOptions {
-                    relaxed_semicolons: relaxed,
-                    ..ParseOptions::default()
-                },
-                &mut diagnostics,
-            );
-            let parse_elapsed = parse_start.elapsed();
-            parse_time += parse_elapsed;
-            log.detail(format!(
-                "{} lex {} parse {}",
-                sources.file_path(file).unwrap_or("<unknown>"),
-                duration(lex_elapsed),
-                duration(parse_elapsed)
-            ));
-            entries.push(SourceEntry {
-                package: index,
-                path: source.path.to_string_lossy().into_owned(),
-                relative: source.relative.clone(),
-                bytes,
-            });
-            parsed_files.push(parsed);
-        }
-        ranges.push((start, parsed_files.len()));
-    }
-
-    log.info(format!(
-        "sources {} files, {line_count} lines",
-        entries.len()
-    ));
-    log.info(format!(
-        "lex {}  parse {}",
-        duration(lex_time),
-        duration(parse_time)
-    ));
-
-    // D-070: do not analyze recovered trees when syntax errors exist.
-    if diagnostics.has_errors() || read_error {
-        report_sink(&diagnostics, &sources, reporter, log);
-        return Err(diagnostic_exit(&diagnostics));
-    }
-
-    let packages: Vec<PackageSession<'_>> = graph
-        .packages
-        .iter()
-        .enumerate()
-        .map(|(index, package)| PackageSession {
-            name: package.name.clone(),
-            root_namespace: package.namespace.clone(),
-            dependencies: package
-                .dependencies
-                .iter()
-                .map(|dependency| dependency.package.0)
-                .collect(),
-            files: &parsed_files[ranges[index].0..ranges[index].1],
-            is_root: package.is_root,
-        })
-        .collect();
-    let session = ProjectSession {
-        packages,
-        configuration: root.manifest.project.configuration.clone(),
-        stdlib: root.manifest.project.stdlib,
-        test_build: false,
-        test_files: &[],
-    };
-    let analyze_start = Instant::now();
-    let analysis = stc_sema::analyze_project(&session, &mut diagnostics);
-    log.info(format!("analyze {}", elapsed(analyze_start)));
+    let AnalyzedSources {
+        analysis,
+        mut sources,
+        mut diagnostics,
+        entries,
+    } = analyze_sources(&graph, relaxed, diagnostic_paths, reporter, log)?;
 
     if mode == Mode::Check {
         report_sink(&diagnostics, &sources, reporter, log);
@@ -576,6 +473,176 @@ fn prepare(
         source_paths,
         fingerprint,
         build_mode,
+    })
+}
+
+struct AnalyzedSources {
+    analysis: stc_sema::Analysis,
+    sources: SourceMap,
+    diagnostics: DiagnosticSink,
+    entries: Vec<SourceEntry>,
+}
+
+fn analyze_sources(
+    graph: &stc_manifest::ProjectGraph,
+    relaxed: bool,
+    diagnostic_paths: DiagnosticPaths,
+    reporter: &mut Reporter,
+    log: Log,
+) -> Result<AnalyzedSources, u8> {
+    let root = graph.root_package();
+    let mut sources = SourceMap::new();
+    let mut diagnostics = DiagnosticSink::new();
+    let mut entries: Vec<SourceEntry> = Vec::new();
+    let mut parsed_files = Vec::new();
+    let mut ranges = Vec::new();
+    let mut line_count = 0_usize;
+    let mut lex_time = std::time::Duration::ZERO;
+    let mut parse_time = std::time::Duration::ZERO;
+    let mut read_error = false;
+    for (index, package) in graph.packages.iter().enumerate() {
+        let start = parsed_files.len();
+        for source in &package.sources {
+            let display = match diagnostic_paths {
+                DiagnosticPaths::Package => format!("{}/{}", package.name, source.relative),
+                DiagnosticPaths::Absolute => absolute_path(&source.path),
+            };
+            let file = FileId::new(u32::try_from(parsed_files.len()).expect("too many sources"));
+            let bytes = match std::fs::read(&source.path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let mapped = sources.add_file(display, String::new());
+                    diagnostics.error(
+                        "STC-E-BUILD-002",
+                        format!("cannot read `{}`: {error}", source.path.to_string_lossy()),
+                        Span::new(mapped, 0, 0),
+                    );
+                    read_error = true;
+                    continue;
+                }
+            };
+            line_count += bytes.iter().filter(|byte| **byte == b'\n').count();
+            let lex_start = Instant::now();
+            let lexed = tokenize_bytes(file, &bytes, &mut diagnostics);
+            let lex_elapsed = lex_start.elapsed();
+            lex_time += lex_elapsed;
+            let mapped = sources.add_file(display, lexed.text.clone());
+            debug_assert_eq!(mapped, file);
+            let parse_start = Instant::now();
+            let parsed = parse(
+                file,
+                lexed.text.as_str(),
+                &lexed.stream,
+                ParseOptions {
+                    relaxed_semicolons: relaxed,
+                    ..ParseOptions::default()
+                },
+                &mut diagnostics,
+            );
+            let parse_elapsed = parse_start.elapsed();
+            parse_time += parse_elapsed;
+            log.detail(format!(
+                "{} lex {} parse {}",
+                sources.file_path(file).unwrap_or("<unknown>"),
+                duration(lex_elapsed),
+                duration(parse_elapsed)
+            ));
+            entries.push(SourceEntry {
+                package: index,
+                path: source.path.to_string_lossy().into_owned(),
+                relative: source.relative.clone(),
+                bytes,
+            });
+            parsed_files.push(parsed);
+        }
+        ranges.push((start, parsed_files.len()));
+    }
+
+    log.info(format!(
+        "sources {} files, {line_count} lines",
+        entries.len()
+    ));
+    log.info(format!(
+        "lex {}  parse {}",
+        duration(lex_time),
+        duration(parse_time)
+    ));
+
+    // D-070: do not analyze recovered trees when syntax errors exist.
+    if diagnostics.has_errors() || read_error {
+        report_sink(&diagnostics, &sources, reporter, log);
+        return Err(diagnostic_exit(&diagnostics));
+    }
+
+    let packages: Vec<PackageSession<'_>> = graph
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(index, package)| PackageSession {
+            name: package.name.clone(),
+            root_namespace: package.namespace.clone(),
+            dependencies: package
+                .dependencies
+                .iter()
+                .map(|dependency| dependency.package.0)
+                .collect(),
+            files: &parsed_files[ranges[index].0..ranges[index].1],
+            is_root: package.is_root,
+        })
+        .collect();
+    let session = ProjectSession {
+        packages,
+        configuration: root.manifest.project.configuration.clone(),
+        stdlib: root.manifest.project.stdlib,
+        test_build: false,
+        test_files: &[],
+    };
+    let analyze_start = Instant::now();
+    let analysis = stc_sema::analyze_project(&session, &mut diagnostics);
+    log.info(format!("analyze {}", elapsed(analyze_start)));
+    Ok(AnalyzedSources {
+        analysis,
+        sources,
+        diagnostics,
+        entries,
+    })
+}
+
+pub(crate) fn io_variables(
+    inv: &crate::cli::Invocation,
+    reporter: &mut Reporter,
+    log: Log,
+) -> Result<Vec<stc_codegen::DirectVariable>, u8> {
+    let graph = stc_manifest::load_project_readonly(
+        inv.manifest.as_deref().unwrap_or("stc.toml"),
+        &LoadOptions { locked: inv.locked },
+    )
+    .map_err(|error| {
+        reporter.diagnostics(&error.diagnostics, &error.sources);
+        2u8
+    })?;
+    if graph.root_package().sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let manifest = &graph.root_package().manifest;
+    reporter.merge_manifest_lints(&manifest.lints);
+    reporter.diagnostics(&graph.warnings, &graph.sources);
+    let result = analyze_sources(
+        &graph,
+        manifest.build.syntax == SyntaxMode::Relaxed,
+        inv.diagnostic_paths,
+        reporter,
+        log,
+    )?;
+    report_sink(&result.diagnostics, &result.sources, reporter, log);
+    if result.diagnostics.has_errors() || reporter.denied() {
+        return Err(1);
+    }
+    stc_codegen::direct_variables(&result.analysis.hir).map_err(|errors| {
+        for e in errors {
+            reporter.plain(e.code(), stc_diag::Severity::Error, e.message());
+        }
+        1u8
     })
 }
 

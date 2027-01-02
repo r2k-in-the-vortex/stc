@@ -33,6 +33,8 @@ use super::topology::{
 /// One searchable device description.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DescriptionSummary {
+    /// Physical-only module.
+    pub invisible: bool,
     /// Source file.
     pub source: PathBuf,
     /// Declaration index inside the source.
@@ -56,6 +58,7 @@ pub struct DescriptionSummary {
 impl DescriptionSummary {
     fn from_entry(entry: &LibraryEntry) -> Self {
         Self {
+            invisible: entry.invisible,
             source: entry.source.clone(),
             device_index: entry.device_index,
             vendor_id: entry.vendor_id,
@@ -72,6 +75,7 @@ impl DescriptionSummary {
     #[must_use]
     pub fn to_json(&self) -> Json {
         Json::object([
+            ("invisible".into(), Json::Bool(self.invisible)),
             (
                 "source".into(),
                 Json::string(self.source.display().to_string()),
@@ -334,6 +338,8 @@ impl SdoWriteResult {
 pub struct EngineeringService {
     library: Option<EsiLibrary>,
     host: MockEngineeringHost,
+    #[cfg(target_os = "linux")]
+    connection: Option<crate::io_ethercat::engineering::Connection>,
 }
 
 impl EngineeringService {
@@ -346,6 +352,8 @@ impl EngineeringService {
         Ok(Self {
             library: Some(EsiLibrary::load(root)?),
             host: MockEngineeringHost::complete(),
+            #[cfg(target_os = "linux")]
+            connection: None,
         })
     }
 
@@ -358,6 +366,8 @@ impl EngineeringService {
         Ok(Self {
             library: Some(EsiLibrary::load_with(root, limits)?),
             host: MockEngineeringHost::complete(),
+            #[cfg(target_os = "linux")]
+            connection: None,
         })
     }
 
@@ -368,6 +378,8 @@ impl EngineeringService {
         Self {
             library: None,
             host: MockEngineeringHost::complete(),
+            #[cfg(target_os = "linux")]
+            connection: None,
         }
     }
 
@@ -391,7 +403,94 @@ impl EngineeringService {
 
     /// Replaces the host boundary, for tests and future clients.
     pub fn set_host(&mut self, host: MockEngineeringHost) {
+        #[cfg(target_os = "linux")]
+        {
+            self.connection = None;
+        }
         self.host = host;
+    }
+
+    /// Reserve an IgH master for this command and populate its observation cache.
+    ///
+    /// # Errors
+    /// Returns a diagnostic for missing shim support, ownership or discovery failure.
+    #[cfg(target_os = "linux")]
+    pub fn connect_igh(
+        &mut self,
+        master: u16,
+        setup: Option<&SetupSession>,
+    ) -> Result<(), EngineeringDiagnostic> {
+        let connection = crate::io_ethercat::engineering::Connection::open(master)?;
+        let mut cache = MockEngineeringHost::new(Capabilities {
+            identity: true,
+            pdo_read_back: true,
+            sdo_upload: true,
+            sdo_download: true,
+            ..Capabilities::none()
+        });
+        cache.set_master(master);
+        for slave in connection.scan()? {
+            cache.insert_slave(slave);
+        }
+        if let Some(session) = setup {
+            if session.master != master {
+                return Err(ownership_conflict(
+                    "ethercat.connect",
+                    master,
+                    "session on another master",
+                ));
+            }
+            let _ = cache.claim(&session.session);
+        }
+        self.host = cache;
+        self.connection = Some(connection);
+        Ok(())
+    }
+
+    /// Check the master and optional instance pins before a configured SDO transfer.
+    /// The connection checks vendor, product and revision again at transfer time.
+    ///
+    /// # Errors
+    /// Returns a topology error if the connected instance differs from the draft.
+    pub fn check_sdo_target(
+        &self,
+        config: &EngineeringConfiguration,
+        position: u16,
+    ) -> Result<(), EngineeringDiagnostic> {
+        if !self.capabilities().identity {
+            return Ok(());
+        }
+        let expected = config.devices.iter().find(|d| d.position == position);
+        let observed = self.host.slave(position);
+        if config.master != self.master()
+            || !expected.zip(observed).is_some_and(|(d, s)| {
+                d.serial.is_none_or(|v| Some(v) == s.serial)
+                    && d.alias.is_none_or(|v| Some(v) == s.alias)
+            })
+        {
+            return Err(EngineeringDiagnostic::new(
+                codes::TOPOLOGY_IDENTITY,
+                "sdo.preflight",
+                "check master, position, serial and alias against the connected device",
+            )
+            .with_position(position));
+        }
+        Ok(())
+    }
+    fn upload(
+        &self,
+        device: &str,
+        address: ObjectAddress,
+        identity: Option<(u32, u32, u32)>,
+    ) -> Result<super::abi::SdoTransfer, EngineeringDiagnostic> {
+        #[cfg(target_os = "linux")]
+        if let Some(connection) = &self.connection {
+            return connection.exchange(device, address, identity, None);
+        }
+        let _ = (device, identity);
+        Ok(self
+            .host
+            .sdo_upload(address.position, address.index, address.subindex))
     }
 
     /// Capabilities reported by the host boundary.
@@ -519,6 +618,10 @@ impl EngineeringService {
     ) -> Result<LivePdoState, EngineeringDiagnostic> {
         self.require_host(Capability::PdoReadBack, "slave.pdos")?;
         self.ensure_inspectable(setup, "slave.pdos")?;
+        #[cfg(target_os = "linux")]
+        if let Some(connection) = &self.connection {
+            return connection.pdos(position);
+        }
         Ok(self
             .host
             .live_pdos(position)
@@ -586,7 +689,7 @@ impl EngineeringService {
         bound: &BTreeMap<String, Vec<String>>,
         runtime_cycle_ns: u64,
     ) -> ConfigurationReport {
-        configuration.validate(
+        let mut report = configuration.validate(
             |device| {
                 self.library.as_ref().and_then(|library| {
                     library
@@ -601,7 +704,56 @@ impl EngineeringService {
             },
             bound,
             runtime_cycle_ns,
-        )
+        );
+        if self.library.is_some() {
+            for (device, outcome) in configuration.devices.iter().zip(&mut report.devices) {
+                if outcome.result.is_none()
+                    && device.modes.iter().any(|m| !m.startup.is_empty())
+                    && let Err(e) = self.import_startup_facts(&mut device.clone())
+                {
+                    outcome.result = Some(e.clone());
+                    report.diagnostics.push(e);
+                }
+            }
+        }
+        report
+    }
+
+    /// Import dictionary facts only from the exact accepted device revision.
+    /// Older drafts can acquire these facts without changing their mappings.
+    ///
+    /// # Errors
+    /// A stale ESI reference or a conflicting startup plan blocks the import.
+    pub fn import_startup_facts(
+        &self,
+        device: &mut super::config::DeviceModeSet,
+    ) -> Result<(), EngineeringDiagnostic> {
+        let Some(lib) = &self.library else {
+            return Ok(());
+        };
+        let resolved = lib.resolve(
+            device.identity.vendor_id,
+            device.identity.product_code,
+            Some(device.identity.revision),
+        )?;
+        let Some(esi) = device
+            .esi
+            .as_mut()
+            .filter(|e| e.digest == resolved.entry.digest)
+        else {
+            return Err(EngineeringDiagnostic::new(
+                codes::MODE_INVALID,
+                "startup.import",
+                "re-import and review the exact accepted ESI revision",
+            )
+            .with_device(&device.name)
+            .with_observed("missing or changed ESI digest"));
+        };
+        for op in device.modes.iter().flat_map(|m| &m.startup) {
+            op.check_object(&resolved.device.dictionary, &device.name, device.position)?;
+        }
+        esi.objects = Some(resolved.device.dictionary);
+        Ok(())
     }
 
     /// Builds the merged object dictionary of one position (D-272).
@@ -704,7 +856,7 @@ impl EngineeringService {
         let object_name = object.name.clone();
         let declared_type = object.data_type.clone();
         let source = object.source;
-        let transfer = self.host.sdo_upload(position, index, subindex);
+        let transfer = self.upload(device, address, identity)?;
         if transfer.result.category != ResultCategory::Ok {
             return Err(transfer_error(
                 "sdo.read",
@@ -806,6 +958,16 @@ impl EngineeringService {
                 &message,
             )
         })?;
+        #[cfg(target_os = "linux")]
+        let result = if let Some(connection) = &self.connection {
+            connection
+                .exchange(device, address, identity, Some(&raw))?
+                .result
+        } else {
+            self.host
+                .sdo_download(position, index, subindex, raw.clone())
+        };
+        #[cfg(not(target_os = "linux"))]
         let result = self
             .host
             .sdo_download(position, index, subindex, raw.clone());
@@ -822,7 +984,9 @@ impl EngineeringService {
         let mut verified = None;
         let mut read_back_unavailable = true;
         if self.host.capabilities().sdo_upload && access.allows_read() {
-            let upload = self.host.sdo_upload(position, index, subindex);
+            let upload = self.upload(device, address, identity).unwrap_or_else(|_| {
+                super::abi::SdoTransfer::new(OperationResult::unavailable(Some(position)))
+            });
             if upload.result.category == ResultCategory::Ok
                 && let Some(bytes) = upload.data
             {
@@ -1063,7 +1227,11 @@ impl EngineeringService {
             vendor_id: document.vendor.id,
             vendor_name: document.vendor.name,
             devices: document.devices,
-            unsupported: document.unsupported,
+            unsupported: document
+                .unsupported
+                .into_iter()
+                .chain(document.rejected.into_iter().map(|(_, e)| e.message()))
+                .collect(),
             pinned: false,
         })
     }
@@ -1305,6 +1473,7 @@ mod tests {
     #[test]
     fn summaries_and_inspections_project_structured_json() {
         let summary = DescriptionSummary {
+            invisible: false,
             source: PathBuf::from("esi/device.xml"),
             device_index: 0,
             vendor_id: 2,

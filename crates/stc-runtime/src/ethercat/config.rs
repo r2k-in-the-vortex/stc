@@ -38,6 +38,8 @@ pub const CONFIG_PROTOCOL: &str = "stc-ethercat-config/1";
 /// re-import and forces a cold download (D-263, D-267).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EsiReference {
+    /// Imported startup access and type facts. Legacy documents may lack these.
+    pub objects: Option<Vec<super::esi::model::ObjectEntry>>,
     /// Project-relative source path of the accepted description.
     pub source: String,
     /// Digest of that description.
@@ -49,6 +51,34 @@ impl EsiReference {
     #[must_use]
     pub fn to_json(&self) -> Json {
         Json::object([
+            (
+                "objects".into(),
+                Json::optional(self.objects.as_ref().map(|items| {
+                    Json::Array(
+                        items
+                            .iter()
+                            .map(|o| {
+                                Json::object([
+                                    ("index".into(), Json::unsigned(u64::from(o.index))),
+                                    ("subindex".into(), Json::unsigned(u64::from(o.subindex))),
+                                    (
+                                        "type".into(),
+                                        Json::optional(o.data_type.as_deref().map(Json::string)),
+                                    ),
+                                    (
+                                        "access".into(),
+                                        Json::optional(o.access.as_deref().map(Json::string)),
+                                    ),
+                                    (
+                                        "name".into(),
+                                        Json::optional(o.name.as_deref().map(Json::string)),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    )
+                })),
+            ),
             ("source".into(), Json::string(self.source.as_str())),
             ("digest".into(), Json::string(self.digest.as_str())),
         ])
@@ -221,10 +251,15 @@ impl DcChoice {
                 }
             }
             (Some(cycle), Some(effective)) => {
-                let expected =
-                    resolve_cycle(cycle, None, runtime_cycle_ns).map_err(|observed| {
-                        dc_error(device, position, "a resolvable Sync1 cycle", &observed)
-                    })?;
+                let expected = resolve_sync1(
+                    cycle,
+                    declared.sync1_factor,
+                    expected_sync0,
+                    runtime_cycle_ns,
+                )
+                .map_err(|observed| {
+                    dc_error(device, position, "a resolvable Sync1 cycle", &observed)
+                })?;
                 if effective != expected {
                     return Err(dc_error(
                         device,
@@ -368,7 +403,7 @@ impl DcTiming {
         let sync0_cycle = resolve_cycle(mode.sync0_cycle, mode.sync0_factor, runtime_cycle_ns)?;
         let sync1_cycle = mode
             .sync1_cycle
-            .map(|cycle| resolve_cycle(cycle, None, runtime_cycle_ns))
+            .map(|cycle| resolve_sync1(cycle, mode.sync1_factor, sync0_cycle, runtime_cycle_ns))
             .transpose()?;
         Ok(Self {
             name: mode.name.clone(),
@@ -382,7 +417,21 @@ impl DcTiming {
     }
 }
 
-fn resolve_cycle(declared: u32, factor: Option<u32>, runtime_cycle_ns: u64) -> Result<u64, String> {
+// ETG.2000 table 49 uses the sign to choose the reference period.
+fn resolve_sync1(cycle: u32, factor: Option<i32>, sync0: u64, bus: u64) -> Result<u64, String> {
+    let Some(factor) = factor else {
+        return resolve_cycle(cycle, None, bus);
+    };
+    let base = if factor < 0 { bus } else { sync0 };
+    let ns = base
+        .checked_mul(u64::from(factor.unsigned_abs()))
+        .ok_or("SYNC1 cycle overflow")?;
+    if ns == 0 || sync0 == 0 || !ns.is_multiple_of(sync0) {
+        return Err("SYNC1 must be a positive multiple of SYNC0".into());
+    }
+    Ok(ns)
+}
+fn resolve_cycle(declared: u32, factor: Option<i32>, runtime_cycle_ns: u64) -> Result<u64, String> {
     match factor {
         Some(factor) => {
             if factor == 0 {
@@ -391,11 +440,18 @@ fn resolve_cycle(declared: u32, factor: Option<u32>, runtime_cycle_ns: u64) -> R
             if runtime_cycle_ns == 0 {
                 return Err("the configured runtime cycle is zero".into());
             }
-            runtime_cycle_ns
-                .checked_mul(u64::from(factor))
-                .ok_or_else(|| {
-                    format!("cycle {runtime_cycle_ns} ns times factor {factor} overflows")
-                })
+            let magnitude = u64::from(factor.unsigned_abs());
+            if factor < 0 {
+                if !runtime_cycle_ns.is_multiple_of(magnitude) {
+                    return Err(format!(
+                        "cycle {runtime_cycle_ns} ns is not divisible by {magnitude}"
+                    ));
+                }
+                return Ok(runtime_cycle_ns / magnitude);
+            }
+            runtime_cycle_ns.checked_mul(magnitude).ok_or_else(|| {
+                format!("cycle {runtime_cycle_ns} ns times factor {factor} overflows")
+            })
         }
         None => {
             if declared == 0 {
@@ -489,7 +545,15 @@ pub fn validate_channels(
                 &format!("duplicate channel name `{}`", channel.name),
             ));
         }
-        let Some(pdo) = pdos.pdo(channel.pdo, channel.direction) else {
+        let mut candidates = pdos
+            .pdos
+            .iter()
+            .filter(|p| p.index == channel.pdo && p.direction == channel.direction);
+        let Some(pdo) = candidates
+            .clone()
+            .find(|p| p.entries.iter().any(|e| e.key() == channel.entry))
+            .or_else(|| candidates.next())
+        else {
             return Err(channel_error(
                 device,
                 position,
@@ -504,7 +568,7 @@ pub fn validate_channels(
         let Some(entry) = pdo
             .entries
             .iter()
-            .find(|entry| entry.key() == channel.entry)
+            .find(|entry| entry.index != 0 && entry.key() == channel.entry)
         else {
             return Err(channel_error(
                 device,
@@ -716,6 +780,44 @@ impl SdoValue {
         }
     }
 
+    /// Encode a value without narrowing it. Signed values use two's complement.
+    ///
+    /// # Errors
+    /// Returns a diagnostic reason for an unsupported width or a value that does not fit.
+    pub fn wire_word(&self, width: u16) -> Result<u32, String> {
+        if !matches!(width, 8 | 16 | 32) {
+            return Err("startup width must be 8, 16 or 32 bits".into());
+        }
+        let mask = (1_u64 << width) - 1;
+        let limit = 1_i64 << (width - 1);
+        let bytes: &[u8] = match self {
+            Self::Bool(b) if width == 8 => return Ok(u32::from(*b)),
+            Self::Unsigned(n) if *n <= mask => return Ok(*n as u32),
+            Self::Signed(n) if (-limit..limit).contains(n) => {
+                return Ok((n.cast_unsigned() & mask) as u32);
+            }
+            Self::Float32(bits) if width == 32 => return Ok(*bits),
+            Self::Bytes(b) => b,
+            Self::Text(s) => s.as_bytes(),
+            _ => {
+                return Err(format!(
+                    "{} value {} cannot be represented at {width} bits",
+                    self.type_name(),
+                    self.profile_text()
+                ));
+            }
+        };
+        if bytes.len() != usize::from(width / 8) {
+            return Err(format!(
+                "{} wire bytes do not fit exactly in {width} bits",
+                bytes.len()
+            ));
+        }
+        let mut word = [0; 4];
+        word[..bytes.len()].copy_from_slice(bytes);
+        Ok(u32::from_le_bytes(word))
+    }
+
     /// Parses a typed literal for an explicit startup setting.
     ///
     /// Unsigned and signed integers also accept `0x` hexadecimal spellings;
@@ -843,6 +945,94 @@ impl SdoValue {
 }
 
 impl StartupOperation {
+    /// Check the selected native queue before embedding this operation.
+    ///
+    /// # Errors
+    /// The IgH startup queue cannot emulate a different state, timeout or required upload.
+    pub fn check_igh(&self) -> Result<(), &'static str> {
+        check_igh_startup(self.state.as_str(), self.timeout_ms, self.verify.as_str())
+    }
+
+    /// Validate the operation against the accepted object metadata.
+    ///
+    /// # Errors
+    /// Reject missing objects, access conflicts and incompatible scalar encodings.
+    pub fn check_object(
+        &self,
+        objects: &[super::esi::model::ObjectEntry],
+        device: &str,
+        position: u16,
+    ) -> Result<(), EngineeringDiagnostic> {
+        use super::sdo::{self, Access, SdoType};
+        let mut candidates = objects
+            .iter()
+            .filter(|o| o.index == self.index && o.subindex == self.subindex);
+        let Some(o) = candidates.next() else {
+            return Err(sdo::object_unavailable(
+                "startup.validate",
+                device,
+                position,
+                self.index,
+                self.subindex,
+            ));
+        };
+        let error = |reason: &str| {
+            sdo::value_error(
+                "startup.validate",
+                device,
+                position,
+                self.index,
+                self.subindex,
+                "one compatible object type and wire width",
+                reason,
+            )
+        };
+        if candidates.any(|other| other.data_type != o.data_type || other.access != o.access) {
+            return Err(error("conflicting dictionary entries"));
+        }
+        let access = Access::parse(o.access.as_deref());
+        let allowed = match self.action {
+            StartupAction::Write => access.allows_write(),
+            StartupAction::Verify => matches!(access, Access::ReadOnly | Access::ReadWrite),
+        };
+        if !allowed {
+            return Err(sdo::access_denied(
+                "startup.validate",
+                device,
+                position,
+                self.index,
+                self.subindex,
+                o.access.as_deref(),
+            )
+            .with_expected(if self.action == StartupAction::Verify {
+                "read access"
+            } else {
+                "read/write access"
+            }));
+        }
+        let Some(ty) = SdoType::from_declaration(o.data_type.as_deref()) else {
+            return Err(error("unknown object data type"));
+        };
+        if self.value.type_name() != ty.startup_name()
+            || ty
+                .width()
+                .is_some_and(|bytes| bytes * 8 != usize::from(self.width))
+        {
+            let bits = ty
+                .width()
+                .map(|bytes| format!(" ({} bits)", bytes * 8))
+                .unwrap_or_default();
+            return Err(error(&format!(
+                "{}{} declared, requested {} at {} bits",
+                ty.as_str(),
+                bits,
+                self.value.type_name(),
+                self.width
+            )));
+        }
+        Ok(())
+    }
+
     /// Structured projection.
     #[must_use]
     pub fn to_json(&self) -> Json {
@@ -877,6 +1067,26 @@ pub fn is_pdo_configuration_object(index: u16) -> bool {
     matches!(index, 0x1600..=0x17ff | 0x1a00..=0x1bff | 0x1c10..=0x1c2f)
 }
 
+/// IgH 1.6.13 queues configuration downloads in PREOP with a fixed
+/// 1000 ms response timeout. The queue has no ordered upload primitive.
+///
+/// # Errors
+/// Returns the capability preventing this operation from being executed.
+pub fn check_igh_startup(state: &str, timeout_ms: u32, verify: &str) -> Result<(), &'static str> {
+    if state != "preop" {
+        return Err("IgH startup downloads support PREOP only. SAFEOP cannot be scheduled");
+    }
+    if timeout_ms != 1000 {
+        return Err("IgH startup downloads use a fixed 1000 ms response timeout");
+    }
+    if verify == "required" {
+        return Err(
+            "IgH cannot provide required ordered startup read-back. The device would be isolated",
+        );
+    }
+    Ok(())
+}
+
 /// Validates an ordered startup plan.
 ///
 /// # Errors
@@ -889,6 +1099,7 @@ pub fn validate_startup(
     device: &str,
 ) -> Result<(), EngineeringDiagnostic> {
     let mut ids = BTreeSet::new();
+    let mut safeop = false;
     for operation in startup {
         if operation.id.trim().is_empty() {
             return Err(mode_error(
@@ -924,6 +1135,39 @@ pub fn validate_startup(
                 position,
                 "a declared width of 8, 16 or 32 bits",
                 &format!("width {} bits", operation.width),
+            ));
+        }
+        if safeop && operation.state == StartupState::PreOp {
+            return Err(mode_error(
+                "startup.validate",
+                device,
+                position,
+                "PREOP operations before SAFEOP",
+                &format!("operation {} returns to PREOP", operation.id),
+            ));
+        }
+        safeop |= operation.state == StartupState::SafeOp;
+        operation
+            .value
+            .wire_word(operation.width)
+            .map_err(|reason| {
+                super::sdo::value_error(
+                    "startup.validate",
+                    device,
+                    position,
+                    operation.index,
+                    operation.subindex,
+                    "a value that fits its declared wire type and width",
+                    &format!("{}: {reason}", operation.id),
+                )
+            })?;
+        if operation.index == 0 {
+            return Err(mode_error(
+                "startup.validate",
+                device,
+                position,
+                "a nonzero SDO index",
+                "index zero",
             ));
         }
         if is_pdo_configuration_object(operation.index) {
@@ -1035,28 +1279,58 @@ impl Mode {
         let mut channels = Vec::new();
         for pdo in &selection.pdos {
             for entry in &pdo.entries {
+                if entry.index == 0 {
+                    continue;
+                }
                 let key = entry.key();
                 let base = capabilities
-                    .and_then(|capabilities| capabilities.declared_entry(key, pdo.direction))
+                    .and_then(|capabilities| {
+                        (if entry.declared_in == pdo.index {
+                            capabilities.selected_alternative(pdo)
+                        } else {
+                            capabilities.alternative(entry.declared_in, pdo.direction)
+                        })
+                        .and_then(|source| source.entries.iter().find(|e| e.key == key))
+                    })
                     .and_then(|declared| declared.name.clone())
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| {
                         format!("pdo{:04x}_{:04x}_{}", pdo.index, key.index, key.subindex)
                     });
-                let mut name = base.clone();
-                let mut suffix = 1u32;
-                while !used.insert(name.clone()) {
-                    name = format!("{base}_{suffix}");
-                    suffix += 1;
+                let total = u32::from(entry.bit_len);
+                let mut bit = 0;
+                while bit < total {
+                    // Keep unsupported IgH descriptors visible as a single offline entry.
+                    let remaining = total - bit;
+                    let width = if total > u32::from(u8::MAX) {
+                        total
+                    } else {
+                        [64, 32, 16, 8, 1]
+                            .into_iter()
+                            .find(|&w| w <= remaining)
+                            .unwrap()
+                    };
+                    let stem = if width == total {
+                        base.clone()
+                    } else {
+                        format!("{base}_bit{bit}")
+                    };
+                    let mut name = stem.clone();
+                    let mut suffix = 1u32;
+                    while !used.insert(name.clone()) {
+                        name = format!("{stem}_{suffix}");
+                        suffix += 1;
+                    }
+                    channels.push(ChannelExposure {
+                        name,
+                        pdo: pdo.index,
+                        entry: key,
+                        direction: pdo.direction,
+                        bit,
+                        width,
+                    });
+                    bit += width;
                 }
-                channels.push(ChannelExposure {
-                    name,
-                    pdo: pdo.index,
-                    entry: key,
-                    direction: pdo.direction,
-                    bit: 0,
-                    width: u32::from(entry.bit_len),
-                });
             }
         }
         channels
@@ -1152,7 +1426,7 @@ impl DeviceModeSet {
     }
 
     /// The explicitly selected mode, mutably.
-    fn selected_mode_mut(&mut self) -> Result<&mut Mode, EngineeringDiagnostic> {
+    pub(super) fn selected_mode_mut(&mut self) -> Result<&mut Mode, EngineeringDiagnostic> {
         let selected = self.selected.clone();
         if selected.trim().is_empty() {
             return Err(mode_error(
@@ -1196,6 +1470,10 @@ impl DeviceModeSet {
     ) -> Result<&StartupOperation, EngineeringDiagnostic> {
         let position = self.position;
         let device = self.name.clone();
+        validate_startup(std::slice::from_ref(&operation), position, &device)?;
+        if let Some(objects) = self.esi.as_ref().and_then(|esi| esi.objects.as_deref()) {
+            operation.check_object(objects, &device, position)?;
+        }
         {
             let mode = self.selected_mode_mut()?;
             if mode
@@ -1342,6 +1620,11 @@ impl DeviceModeSet {
 
         for mode in &self.modes {
             mode.validate(capabilities, runtime_cycle_ns, self.position, &self.name)?;
+            if let Some(objects) = &esi.objects {
+                for op in &mode.startup {
+                    op.check_object(objects, &self.name, self.position)?;
+                }
+            }
         }
 
         let exposed: BTreeSet<&str> = selected
@@ -1421,9 +1704,26 @@ impl DeviceModeSet {
     }
 }
 
+/// A rail module with no EtherCAT slave controller or bus address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvisibleModule {
+    /// Zero-based position in the physical assembly.
+    pub slot: u16,
+    /// Project-local name.
+    pub name: String,
+    /// ESI vendor ID.
+    pub vendor: u32,
+    /// Exact ESI type name.
+    pub type_name: String,
+    /// Pinned description.
+    pub esi: EsiReference,
+}
+
 /// The complete desired engineering configuration for one managed master.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineeringConfiguration {
+    /// Physical-only modules, ordered by slot.
+    pub invisible: Vec<InvisibleModule>,
     /// Managed master index.
     pub master: u16,
     /// Configured devices.
@@ -1431,13 +1731,90 @@ pub struct EngineeringConfiguration {
 }
 
 impl EngineeringConfiguration {
+    /// Nonfatal limitations of the selected modes for live IgH activation.
+    #[must_use]
+    pub fn igh_warnings(&self) -> Vec<EngineeringDiagnostic> {
+        let mut warnings = Vec::new();
+        for device in &self.devices {
+            let Ok(mode) = device.selected_mode() else {
+                continue;
+            };
+            for op in &mode.startup {
+                if let Err(reason) = op.check_igh() {
+                    warnings.push(
+                        EngineeringDiagnostic::new(
+                            codes::IGH_STARTUP,
+                            "IgH cannot execute this startup plan",
+                            "review the required startup semantics before building",
+                        )
+                        .with_device(&device.name)
+                        .with_position(device.position)
+                        .with_object(op.index, op.subindex)
+                        .with_observed(format!("{}: {reason}", op.id)),
+                    );
+                }
+            }
+            for (pdo, entry) in mode.pdos.entries() {
+                if entry.bit_len > u16::from(u8::MAX) {
+                    warnings.push(EngineeringDiagnostic::new(codes::IGH_ENTRY_WIDTH, "IgH cannot activate this mapping",
+                        "select a compatible mapping before building")
+                        .with_device(&device.name).with_position(device.position)
+                        .with_object(entry.index, entry.subindex)
+                        .with_observed(format!("mode {}, PDO 0x{:04x}, {} bits, IgH's 8-bit length field allows at most 255 bits per entry", mode.name,pdo.index,entry.bit_len)));
+                }
+            }
+        }
+        warnings
+    }
+
     /// Creates an empty configuration for one master.
     #[must_use]
     pub fn new(master: u16) -> Self {
         Self {
             master,
+            invisible: vec![],
             devices: Vec::new(),
         }
+    }
+
+    /// Total physical module count, including passive modules.
+    pub fn slot_count(&self) -> usize {
+        self.devices.len() + self.invisible.len()
+    }
+    /// Translate an engineering slot to a bus position. Passive modules have none.
+    pub fn bus_position(&self, slot: u16) -> Option<u16> {
+        let i = self.invisible.partition_point(|m| m.slot < slot);
+        if self.invisible.get(i).is_some_and(|m| m.slot == slot)
+            || usize::from(slot) >= self.slot_count()
+        {
+            return None;
+        }
+        u16::try_from(usize::from(slot).checked_sub(i)?).ok()
+    }
+    pub(super) fn check_slots(&self) -> Result<(), EngineeringDiagnostic> {
+        let mut names: std::collections::BTreeSet<_> =
+            self.devices.iter().map(|d| d.name.as_str()).collect();
+        let mut last = None;
+        for m in &self.invisible {
+            if self.slot_count() > 65536
+                || usize::from(m.slot) >= self.slot_count()
+                || last.is_some_and(|s| s >= m.slot)
+                || m.name.trim().is_empty()
+                || m.type_name.trim().is_empty()
+                || m.esi.digest.is_empty()
+                || !names.insert(&m.name)
+            {
+                return Err(mode_error(
+                    "config.slots",
+                    &m.name,
+                    m.slot,
+                    "unique names and ordered physical slots",
+                    "invalid invisible module",
+                ));
+            }
+            last = Some(m.slot);
+        }
+        Ok(())
     }
 
     /// The desired topology implied by the configuration.
@@ -1472,7 +1849,23 @@ impl EngineeringConfiguration {
         runtime_cycle_ns: u64,
     ) -> ConfigurationReport {
         let mut diagnostics = Vec::new();
-        if let Err(diagnostic) = self.topology().validate() {
+        if let Err(error) = self.check_slots() {
+            diagnostics.push(error);
+        }
+        for m in &self.invisible {
+            if bound.get(&m.name).is_some_and(|c| !c.is_empty()) {
+                diagnostics.push(mode_error(
+                    "config.slots",
+                    &m.name,
+                    m.slot,
+                    "no bindings on an invisible module",
+                    "bound channels",
+                ));
+            }
+        }
+        if (!self.devices.is_empty() || self.invisible.is_empty())
+            && let Err(diagnostic) = self.topology().validate()
+        {
             diagnostics.push(diagnostic);
         }
         let mut devices = Vec::with_capacity(self.devices.len());
@@ -1495,6 +1888,7 @@ impl EngineeringConfiguration {
             });
         }
         ConfigurationReport {
+            warnings: self.igh_warnings(),
             master: self.master,
             devices,
             diagnostics,
@@ -1504,7 +1898,7 @@ impl EngineeringConfiguration {
     /// Structured projection.
     #[must_use]
     pub fn to_json(&self) -> Json {
-        Json::object([
+        let mut result = Json::object([
             ("format".into(), Json::unsigned(u64::from(CONFIG_FORMAT))),
             ("protocol".into(), Json::string(CONFIG_PROTOCOL)),
             ("master".into(), Json::unsigned(u64::from(self.master))),
@@ -1512,7 +1906,30 @@ impl EngineeringConfiguration {
                 "devices".into(),
                 Json::Array(self.devices.iter().map(DeviceModeSet::to_json).collect()),
             ),
-        ])
+        ]);
+        if !self.invisible.is_empty()
+            && let Json::Object(ref mut map) = result
+        {
+            map.insert(
+                "invisible".into(),
+                Json::Array(
+                    self.invisible
+                        .iter()
+                        .map(|m| {
+                            Json::object([
+                                ("slot".into(), Json::unsigned(u64::from(m.slot))),
+                                ("name".into(), Json::string(m.name.as_str())),
+                                ("vendor_id".into(), Json::unsigned(u64::from(m.vendor))),
+                                ("type".into(), Json::string(m.type_name.as_str())),
+                                ("source".into(), Json::string(m.esi.source.as_str())),
+                                ("digest".into(), Json::string(m.esi.digest.as_str())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        result
     }
 
     /// Deterministic document text.
@@ -1536,7 +1953,7 @@ impl EngineeringConfiguration {
             EngineeringDiagnostic::new(
                 codes::CONFIG_IO,
                 "config.load",
-                "pass a readable engineering configuration file, or create one with `config save`",
+                "pass a readable engineering configuration file, or create one with `stc ethercat config init`",
             )
             .with_source(path.display().to_string())
             .with_observed(format!("cannot read the configuration: {error}"))
@@ -1582,7 +1999,7 @@ impl EngineeringConfiguration {
         let object = object_value(&value, "config.parse", "<config>", 0)?;
         reject_unknown_keys(
             object,
-            &["format", "protocol", "master", "devices"],
+            &["format", "protocol", "master", "devices", "invisible"],
             "config.parse",
             "<config>",
             0,
@@ -1621,7 +2038,42 @@ impl EngineeringConfiguration {
         for entry in entries {
             devices.push(parse_device(entry)?);
         }
-        Ok(Self { master, devices })
+        let mut invisible = Vec::new();
+        if object.contains_key("invisible") {
+            for v in array(object, "invisible", "config.parse", "<config>", 0)? {
+                let obj = object_value(v, "config.parse", "<module>", 0)?;
+                reject_unknown_keys(
+                    obj,
+                    &["slot", "name", "vendor_id", "type", "source", "digest"],
+                    "config.parse",
+                    "<module>",
+                    0,
+                )?;
+                let field = |k| string(obj, k, "config.parse", "<module>", 0);
+                let slot = optional_u16_field(obj, "slot", "config.parse", "<module>", 0)?
+                    .ok_or_else(|| {
+                        mode_error("config.parse", "<module>", 0, "slot", "missing slot")
+                    })?;
+                invisible.push(InvisibleModule {
+                    slot,
+                    name: field("name")?,
+                    type_name: field("type")?,
+                    vendor: u32_field(obj, "vendor_id", "config.parse", "<module>", slot)?,
+                    esi: EsiReference {
+                        objects: None,
+                        source: field("source")?,
+                        digest: field("digest")?,
+                    },
+                });
+            }
+        }
+        let cfg = Self {
+            master,
+            devices,
+            invisible,
+        };
+        cfg.check_slots()?;
+        Ok(cfg)
     }
 }
 
@@ -1668,6 +2120,8 @@ impl DeviceReport {
 /// The outcome of validating a whole configuration offline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigurationReport {
+    /// Backend limitations that do not invalidate the engineering document.
+    pub warnings: Vec<EngineeringDiagnostic>,
     /// Managed master.
     pub master: u16,
     /// Per-device outcomes, in configuration order.
@@ -1689,6 +2143,15 @@ impl ConfigurationReport {
         Json::object([
             ("master".into(), Json::unsigned(u64::from(self.master))),
             ("valid".into(), Json::Bool(self.is_valid())),
+            (
+                "warnings".into(),
+                Json::Array(
+                    self.warnings
+                        .iter()
+                        .map(EngineeringDiagnostic::to_json)
+                        .collect(),
+                ),
+            ),
             (
                 "devices".into(),
                 Json::Array(self.devices.iter().map(DeviceReport::to_json).collect()),
@@ -1752,12 +2215,61 @@ fn parse_device(value: &Json) -> Result<DeviceModeSet, EngineeringDiagnostic> {
             let reference = object_value(value, "config.parse", &name, position)?;
             reject_unknown_keys(
                 reference,
-                &["source", "digest"],
+                &["source", "digest", "objects"],
                 "config.parse",
                 &name,
                 position,
             )?;
             Some(EsiReference {
+                objects: match reference.get("objects") {
+                    None | Some(Json::Null) => None,
+                    Some(_) => Some(
+                        array(reference, "objects", "config.parse", &name, position)?
+                            .iter()
+                            .map(|v| {
+                                let o = object_value(v, "config.parse", &name, position)?;
+                                reject_unknown_keys(
+                                    o,
+                                    &["index", "subindex", "type", "access", "name"],
+                                    "config.parse",
+                                    &name,
+                                    position,
+                                )?;
+                                Ok(super::esi::model::ObjectEntry {
+                                    index: u16_field(o, "index", "config.parse", &name, position)?,
+                                    subindex: u8_field(
+                                        o,
+                                        "subindex",
+                                        "config.parse",
+                                        &name,
+                                        position,
+                                    )?,
+                                    data_type: optional_string(
+                                        o,
+                                        "type",
+                                        "config.parse",
+                                        &name,
+                                        position,
+                                    )?,
+                                    access: optional_string(
+                                        o,
+                                        "access",
+                                        "config.parse",
+                                        &name,
+                                        position,
+                                    )?,
+                                    name: optional_string(
+                                        o,
+                                        "name",
+                                        "config.parse",
+                                        &name,
+                                        position,
+                                    )?,
+                                })
+                            })
+                            .collect::<Result<Vec<_>, EngineeringDiagnostic>>()?,
+                    ),
+                },
                 source: string(reference, "source", "config.parse", &name, position)?,
                 digest: string(reference, "digest", "config.parse", &name, position)?,
             })
@@ -1872,6 +2384,7 @@ fn parse_selected_pdo(
             "index",
             "index_hex",
             "sm",
+            "virtual",
             "fixed",
             "mandatory",
             "exclude",
@@ -1903,6 +2416,7 @@ fn parse_selected_pdo(
         parsed.push(parse_selected_entry(entry, device, position)?);
     }
     Ok(SelectedPdo {
+        virtual_pdo: boolean_or_default(object, "virtual", "config.parse", device, position)?,
         direction,
         index,
         sm,
@@ -1930,7 +2444,7 @@ fn parse_selected_entry(
     Ok(super::pdo::SelectedEntry {
         index: u16_field(object, "index", "config.parse", device, position)?,
         subindex: u8_field(object, "subindex", "config.parse", device, position)?,
-        bit_len: u8_field(object, "bit_len", "config.parse", device, position)?,
+        bit_len: u16_field(object, "bit_len", "config.parse", device, position)?,
         declared_in: u16_field(object, "declared_in", "config.parse", device, position)?,
     })
 }
@@ -2674,9 +3188,10 @@ mod tests {
         sm: u8,
         fixed: bool,
         mandatory: bool,
-        entries: &[(u16, u8, u8)],
+        entries: &[(u16, u8, u16)],
     ) -> PdoAlternative {
         PdoAlternative {
+            virtual_pdo: false,
             direction,
             index,
             sm: Some(sm),
@@ -2701,6 +3216,7 @@ mod tests {
 
     fn capabilities() -> PdoCapabilities {
         PdoCapabilities {
+            mappings: vec![],
             name: "Servo".into(),
             type_name: "SERVO".into(),
             vendor_id: 6,
@@ -2760,6 +3276,7 @@ mod tests {
                     assign_activate: 0x0300,
                     sync0_cycle: 0,
                     sync0_factor: Some(2),
+                    sync1_factor: None,
                     sync0_shift: 0,
                     sync1_cycle: None,
                     sync1_shift: None,
@@ -2771,6 +3288,7 @@ mod tests {
                     assign_activate: 0x0300,
                     sync0_cycle: 500_000,
                     sync0_factor: None,
+                    sync1_factor: None,
                     sync0_shift: 0,
                     sync1_cycle: Some(2_000_000),
                     sync1_shift: Some(0),
@@ -2810,7 +3328,10 @@ mod tests {
             pdos,
             channels,
             startup: vec![
-                startup_operation("write-bool", 0x6061, SdoValue::Bool(true)),
+                StartupOperation {
+                    width: 8,
+                    ..startup_operation("write-bool", 0x6061, SdoValue::Bool(true))
+                },
                 startup_operation("write-unsigned", 0x6062, SdoValue::Unsigned(7)),
                 startup_operation("write-signed", 0x6063, SdoValue::Signed(-7)),
                 startup_operation("write-string", 0x6064, SdoValue::Text("text".into())),
@@ -2819,9 +3340,9 @@ mod tests {
                     action: StartupAction::Verify,
                     index: 0x6065,
                     subindex: 0,
-                    value: SdoValue::Bytes(vec![1, 2, 255]),
+                    value: SdoValue::Bytes(vec![1, 255]),
                     width: 16,
-                    state: StartupState::SafeOp,
+                    state: StartupState::PreOp,
                     verify: StartupVerification::Required,
                     timeout_ms: 5_000,
                 },
@@ -2848,6 +3369,7 @@ mod tests {
             position: 0,
             identity: DeviceIdentity::new(6, 0x101, 1),
             esi: Some(EsiReference {
+                objects: None,
                 source: "esi/servo.xml".into(),
                 digest: "digest".into(),
             }),
@@ -2861,6 +3383,7 @@ mod tests {
 
     fn configuration() -> EngineeringConfiguration {
         EngineeringConfiguration {
+            invisible: vec![],
             master: 0,
             devices: vec![device_set()],
         }
@@ -2901,6 +3424,7 @@ mod tests {
             assert!(text.contains(expected), "missing {expected}");
         }
         let reference = EsiReference {
+            objects: None,
             source: "esi/servo.xml".into(),
             digest: "digest".into(),
         };
@@ -2942,6 +3466,15 @@ mod tests {
     }
 
     #[test]
+    fn signed_factors_require_exact_nanoseconds() {
+        assert_eq!(resolve_sync1(0, Some(-2), 100, 500), Ok(1000));
+        assert_eq!(resolve_sync1(0, Some(2), 100, 500), Ok(200));
+        assert!(resolve_sync1(0, Some(-1), 300, 500).is_err());
+        assert_eq!(resolve_cycle(0, Some(-10), 1_000_000), Ok(100_000));
+        assert!(resolve_cycle(0, Some(-3), 1_000_000).is_err());
+        assert_eq!(resolve_cycle(0, Some(i32::MIN), 1 << 31), Ok(1));
+    }
+    #[test]
     fn dc_timing_resolution_covers_factors_and_failures() {
         let capabilities = capabilities();
         let op_mode = &capabilities.dc_op_modes.as_ref().expect("dc")[0];
@@ -2971,7 +3504,7 @@ mod tests {
                 .contains("runtime cycle is zero")
         );
         let mut overflow = op_mode.clone();
-        overflow.sync0_factor = Some(u32::MAX);
+        overflow.sync0_factor = Some(i32::MAX);
         assert!(
             DcTiming::resolve(&overflow, u64::MAX)
                 .expect_err("overflow")
@@ -3314,6 +3847,19 @@ mod tests {
     }
 
     #[test]
+    fn padding_is_never_a_channel() {
+        let mut selection = capabilities().default_selection();
+        let mut channels = Mode::propose_channels(&selection, None);
+        let entry = &mut selection.pdos[0].entries[0];
+        entry.index = 0;
+        entry.subindex = 0;
+        channels[0].entry = entry.key();
+        let proposed = Mode::propose_channels(&selection, None);
+        assert_eq!(proposed.len(), channels.len() - 1);
+        assert!(validate_channels(&channels, &selection, 0, "servo").is_err());
+    }
+
+    #[test]
     fn channel_validation_accepts_explicit_slices_and_rejects_invalid_exposure() {
         let capabilities = capabilities();
         let selection = capabilities.default_selection();
@@ -3409,6 +3955,7 @@ mod tests {
 
         let mut cross = selection.clone();
         cross.pdos.push(SelectedPdo {
+            virtual_pdo: false,
             direction: PdoDirection::Tx,
             index: 0x1600,
             sm: 3,
@@ -3443,6 +3990,57 @@ mod tests {
         ];
         validate_channels(&cross_channels, &cross, 0, "servo")
             .expect("the same index in another direction is a distinct PDO");
+    }
+
+    #[test]
+    fn startup_wire_boundaries_are_checked_before_encoding() {
+        for width in [8, 16, 32] {
+            let top = 1_u64 << width;
+            let signed = 1_i64 << (width - 1);
+            assert_eq!(
+                SdoValue::Unsigned(top - 1).wire_word(width).unwrap(),
+                (top - 1) as u32
+            );
+            assert!(SdoValue::Unsigned(top).wire_word(width).is_err());
+            assert!(SdoValue::Signed(signed).wire_word(width).is_err());
+            assert!(SdoValue::Signed(-signed - 1).wire_word(width).is_err());
+            assert_eq!(
+                SdoValue::Signed(-signed).wire_word(width).unwrap(),
+                signed as u32
+            );
+            assert_eq!(
+                SdoValue::Signed(-1).wire_word(width).unwrap(),
+                (top - 1) as u32
+            );
+        }
+        assert_eq!(SdoValue::Bytes(vec![1, 2]).wire_word(16).unwrap(), 0x0201);
+        assert!(SdoValue::Bytes(vec![1, 2, 3]).wire_word(16).is_err());
+        assert!(SdoValue::float32(1.0).wire_word(16).is_err());
+        assert!(SdoValue::float64(1.0).wire_word(32).is_err());
+        assert!(SdoValue::Bool(true).wire_word(16).is_err());
+    }
+
+    #[test]
+    fn read_only_objects_allow_comparison_and_state_cannot_go_backwards() {
+        let mut op = startup_operation("read", 0x1000, SdoValue::Unsigned(7));
+        let objects = [crate::ethercat::esi::model::ObjectEntry {
+            index: 0x1000,
+            subindex: 0,
+            name: None,
+            access: Some("ro".into()),
+            data_type: Some("UDINT".into()),
+        }];
+        assert_eq!(
+            op.check_object(&objects, "device", 0).unwrap_err().code,
+            codes::SDO_ACCESS_DENIED
+        );
+        op.action = StartupAction::Verify;
+        op.check_object(&objects, "device", 0).unwrap();
+        let mut next = op.clone();
+        next.id = "other".into();
+        next.state = StartupState::SafeOp;
+        validate_startup(&[op.clone(), next.clone()], 0, "device").unwrap();
+        assert!(validate_startup(&[next, op], 0, "device").is_err());
     }
 
     #[test]
@@ -3596,6 +4194,24 @@ mod tests {
         assert_eq!(proposed[0].name, "entry_7000_1");
         let offline = Mode::propose_channels(&capabilities.default_selection(), None);
         assert_eq!(offline[0].name, "pdo1600_7000_1");
+        for bits in 1..=255 {
+            let mut selection = capabilities.default_selection();
+            selection.pdos.truncate(1);
+            selection.pdos[0].entries.truncate(1);
+            selection.pdos[0].entries[0].bit_len = bits;
+            let slices = Mode::propose_channels(&selection, None);
+            let mut next = 0;
+            for slice in slices {
+                assert_eq!(slice.bit, next);
+                assert!(matches!(slice.width, 1 | 8 | 16 | 32 | 64));
+                assert!(slice.width == 1 || slice.bit % 8 == 0);
+                if bits == 128 {
+                    assert_eq!(slice.name, format!("pdo1600_7000_1_bit{next}"));
+                }
+                next += slice.width;
+            }
+            assert_eq!(next, u32::from(bits));
+        }
 
         let mut duplicate_capabilities = capabilities.clone();
         duplicate_capabilities.rx_pdos[1]
@@ -4317,7 +4933,7 @@ mod tests {
             (
                 "entry bit_len out of range",
                 |document| {
-                    entry(document).insert("bit_len".into(), Json::unsigned(256));
+                    entry(document).insert("bit_len".into(), Json::unsigned(65536));
                 },
                 codes::MODE_INVALID,
             ),

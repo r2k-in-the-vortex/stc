@@ -131,10 +131,20 @@ pub fn probe_shim(path: &Path) -> Result<ShimInfo> {
     Ok(shim.info())
 }
 
-fn shim_path() -> PathBuf {
+/// Per-user installation shared by the engineering CLI and generated launchers.
+pub fn user_shim_path() -> Option<PathBuf> {
+    std::env::home_dir()
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".local/lib/stc").join(SHIM_LIBRARY))
+}
+
+/// Explicit override, user installation, then the system loader search path.
+pub fn shim_path() -> PathBuf {
     match std::env::var_os(SHIM_ENV) {
         Some(value) if !value.is_empty() => PathBuf::from(value),
-        _ => PathBuf::from(SHIM_LIBRARY),
+        _ => user_shim_path()
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from(SHIM_LIBRARY)),
     }
 }
 
@@ -145,7 +155,7 @@ fn load_default_shim() -> Result<Box<dyn EcShim>> {
         Err(error) => Err(Error::new(
             codes::ETH_SHIM,
             format!(
-                "cannot load EtherCAT shim `{}` (set {SHIM_ENV}): {}",
+                "cannot load EtherCAT shim `{}` (run `stc ethercat driver status` or set {SHIM_ENV}): {}",
                 path.display(),
                 error.message
             ),
@@ -372,6 +382,16 @@ macro_rules! resolve_symbol {
             Ok(unsafe { std::mem::transmute_copy::<*mut c_void, $type>(&symbol) })
         }
     }};
+}
+
+pub(crate) mod engineering;
+
+/// Check both engineering and cyclic symbols without reserving the master.
+///
+/// # Errors
+/// Returns the loader or ABI diagnostic for an incompatible installation.
+pub fn probe_engineering_shim(path: &Path) -> std::result::Result<ShimInfo, String> {
+    engineering::probe(path)
 }
 
 impl LoadedShim {
@@ -911,6 +931,20 @@ struct SlaveIdentityInfo {
 /// The trait exists so lifecycle and policy can be tested without a master or
 /// a built shim; [`LoadedShim`] is the production implementation.
 trait EcShim: Send {
+    // A live upload before master activation would read the old value. Only a
+    // transport that orders the upload after preceding downloads may opt in.
+    fn ordered_startup_reads(&self) -> bool {
+        false
+    }
+    fn startup_read(
+        &mut self,
+        _master: *mut c_void,
+        _slave: u32,
+        _operation: &StartupSdo,
+    ) -> ShimResult<Option<u32>> {
+        Ok(None)
+    }
+
     fn master_open(&mut self, master_index: u16) -> ShimResult<*mut c_void>;
     fn master_close(&mut self, master: *mut c_void) -> ShimResult<()>;
     fn domain_create(&mut self, master: *mut c_void) -> ShimResult<()>;
@@ -1013,8 +1047,12 @@ struct ParsedDevice {
 }
 
 /// One ordered startup SDO (D-274, D-278, Phase 7).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct StartupSdo {
+    id: String,
+    write: bool,
+    timeout_ms: u32,
+
     index: u16,
     subindex: u8,
     width: u8,
@@ -1080,6 +1118,7 @@ struct Active {
     device_dc_configured: Vec<bool>,
     /// Per-device startup read-back policy (0 none, 1 best-effort, 2 required).
     device_startup_verify: Vec<u8>,
+    startup_errors: Vec<Option<String>>,
     dc_active: bool,
 }
 
@@ -1112,6 +1151,7 @@ pub struct EthercatBackend {
     /// Previous per-device stale flags, used for transition-only warning
     /// emission (D-278, Phase 7).
     previous_device_stale: Vec<bool>,
+    last_transition: Option<String>,
     recovery_streak: u32,
     recovery_cycles: u32,
     recoveries: u64,
@@ -1146,6 +1186,7 @@ impl EthercatBackend {
             device_failure_codes: Vec::new(),
             device_startup_verify: Vec::new(),
             previous_device_stale: Vec::new(),
+            last_transition: None,
             recovery_streak: 0,
             recovery_cycles: DEFAULT_RECOVERY_CYCLES,
             recoveries: 0,
@@ -1383,6 +1424,7 @@ impl DeviceBackend for EthercatBackend {
         self.device_stale = vec![false; config.devices.len()];
         self.device_failure_codes = vec![None; config.devices.len()];
         self.device_startup_verify = vec![0; config.devices.len()];
+        self.last_transition = None;
         self.previous_device_stale = vec![false; config.devices.len()];
         self.recovery_streak = 0;
         self.recoveries = 0;
@@ -1473,6 +1515,7 @@ impl DeviceBackend for EthercatBackend {
             // isolated; clear otherwise so warnings are not repeated every cycle.
             if let Some(code) = emitted_code {
                 self.status.last_warning = Some(format!("{code}: device isolated"));
+                self.last_transition.clone_from(&self.status.last_warning);
             } else {
                 self.status.last_warning = None;
             }
@@ -1541,6 +1584,9 @@ impl DeviceBackend for EthercatBackend {
 
     fn diagnostics(&self) -> BTreeMap<String, String> {
         let mut values = BTreeMap::new();
+        if let Some(warning) = &self.last_transition {
+            values.insert("last_warning".into(), warning.clone());
+        }
         values.insert(
             "master.slaves_responding".into(),
             self.snapshot.master.slaves_responding.to_string(),
@@ -1607,11 +1653,16 @@ impl DeviceBackend for EthercatBackend {
                     .copied()
                     .unwrap_or(0);
                 let startup = match verify {
+                    4 => "failed",
+                    3 => "verified",
                     2 => "required-unverified",
                     1 => "best-effort-unverified",
                     _ => "queued",
                 };
                 values.insert(format!("slave{index}.startup"), startup.into());
+                if let Some(Some(error)) = active.startup_errors.get(index) {
+                    values.insert(format!("slave{index}.startup_error"), error.clone());
+                }
             }
         }
         values.insert("master.recoveries".into(), self.recoveries.to_string());
@@ -1737,6 +1788,7 @@ fn build_active(
     let mut failure_codes = vec![None; device_count];
     let mut device_dc_configured = vec![false; device_count];
     let mut device_startup_verify = vec![0_u8; device_count];
+    let mut startup_errors = vec![None; device_count];
     let mut channels = Vec::new();
     // Phase 7 (D-278): configure each device independently. A device that
     // fails identity/configuration/PDO/DC is isolated: it receives no further
@@ -1761,8 +1813,32 @@ fn build_active(
             Err(_) => false,
         };
         let identity_failed = !identity_ok;
-        let configure_ok =
-            !identity_failed && shim.slave_configure(master, slave, &device.desc).is_ok();
+        // Preflight the entire plan before queuing even the first download.
+        let can_read = shim.ordered_startup_reads();
+        let failure = |op: &StartupSdo, reason: &str| {
+            format!("{} 0x{:04x}:{}: {reason}", op.id, op.index, op.subindex)
+        };
+        let mut startup_verify = 0;
+        if identity_ok {
+            for op in &device.startup {
+                let reason = if !op.supported {
+                    "unsupported startup state, object or wire value"
+                } else if op.timeout_ms != 1000 {
+                    "unsupported startup response timeout"
+                } else if op.verify == 2 && !can_read {
+                    startup_verify = 2;
+                    "required ordered read-back unavailable"
+                } else {
+                    continue;
+                };
+                startup_errors[index] = Some(failure(op, reason));
+                break;
+            }
+        }
+        let mut startup_failed = startup_errors[index].is_some();
+        let configure_ok = !identity_failed
+            && !startup_failed
+            && shim.slave_configure(master, slave, &device.desc).is_ok();
         let pdos_ok = configure_ok
             && (device.syncs.is_empty()
                 || shim
@@ -1781,32 +1857,57 @@ fn build_active(
                 .is_none_or(|dc| shim.slave_configure_dc(master, slave, dc).is_ok());
         let dc_failed = pdos_ok && !dc_ok;
         device_dc_configured[index] = device.dc.is_some();
-        // Phase 7 (D-274, D-278): queue the ordered generic startup SDOs at
-        // their declared states through the master's startup SDO path. An
-        // unsupported value or a queue failure isolates the device; required
-        // read-back is never claimed without a live read.
-        let mut startup_verify = 0_u8;
-        let mut startup_failed = false;
         if dc_ok {
             for operation in &device.startup {
-                startup_verify = startup_verify.max(operation.verify);
-                if operation.supported
-                    && shim
-                        .slave_startup_sdo(
-                            master,
-                            slave,
-                            operation.index,
-                            operation.subindex,
-                            operation.width,
-                            operation.value,
-                        )
-                        .is_ok()
+                if operation.write
+                    && let Err(error) = shim.slave_startup_sdo(
+                        master,
+                        slave,
+                        operation.index,
+                        operation.subindex,
+                        operation.width,
+                        operation.value,
+                    )
                 {
+                    startup_errors[index] = Some(failure(operation, &error.message));
+                    startup_failed = true;
+                    break;
+                }
+                if operation.verify == 0 {
                     continue;
                 }
-                startup_failed = true;
-                break;
+                match shim.startup_read(master, slave, operation) {
+                    Ok(Some(value)) if u64::from(value) == operation.value => {
+                        if startup_verify == 0 {
+                            startup_verify = 3;
+                        }
+                    }
+                    Ok(None) if operation.verify == 1 => startup_verify = 1,
+                    Ok(None) => {
+                        startup_errors[index] =
+                            Some(failure(operation, "required read-back unavailable"));
+                        startup_verify = 2;
+                        startup_failed = true;
+                        break;
+                    }
+                    result => {
+                        let reason = match result {
+                            Ok(Some(actual)) => format!(
+                                "read-back mismatch: expected {}, received {actual}",
+                                operation.value
+                            ),
+                            Err(e) => e.message,
+                            Ok(None) => unreachable!(),
+                        };
+                        startup_errors[index] = Some(failure(operation, &reason));
+                        startup_failed = true;
+                        break;
+                    }
+                }
             }
+        }
+        if startup_failed && startup_verify != 2 {
+            startup_verify = 4;
         }
         device_startup_verify[index] = startup_verify;
         if !dc_ok || startup_failed {
@@ -1814,7 +1915,7 @@ fn build_active(
             failure_codes[index] = Some(
                 if dc_failed {
                     codes::W_MISSING_DC_REFERENCE
-                } else if startup_failed {
+                } else if startup_failed && startup_verify == 2 {
                     codes::W_READ_BACK_UNAVAILABLE
                 } else {
                     codes::W_DEVICE_ISOLATED
@@ -1917,6 +2018,7 @@ fn build_active(
         failure_codes,
         device_dc_configured: device_dc_configured.clone(),
         device_startup_verify: device_startup_verify.clone(),
+        startup_errors,
         dc_active: parsed
             .devices
             .iter()
@@ -2145,9 +2247,9 @@ fn parse_data_device(device: &BackendDeviceConfig) -> Result<ParsedDevice> {
                 device.name, channel.name, channel.direction
             ))
         })?;
-        if !matches!(channel.width_bits, 1 | 8 | 16 | 32) {
+        if !matches!(channel.width_bits, 1 | 8 | 16 | 32 | 64) {
             return Err(cfg_error(format!(
-                "device `{}` channel `{}` has width {} bits; expected 1, 8, 16, or 32",
+                "device `{}` channel `{}` has width {} bits; expected 1, 8, 16, 32, or 64",
                 device.name, channel.name, channel.width_bits
             )));
         }
@@ -2348,17 +2450,20 @@ fn parse_syncs(
                 })?;
                 let entry_index = required_u16(entry, "index", device)?;
                 let subindex = required_u8(entry, "subindex", device, "PDO entry subindex")?;
-                let bits = required_u8(entry, "bits", device, "PDO entry bits")?;
-                if !(1..=64).contains(&bits) {
+                let width = required_u16(entry, "bits", device)?;
+                let bits = u8::try_from(width).map_err(|_|cfg_error(format!("device `{}` PDO entry 0x{entry_index:04x}:{subindex} is {width} bits; IgH PDO descriptors support at most 255 bits per entry",device.name)))?;
+                let padding = entry_index == 0 && subindex <= 1;
+                if bits == 0 {
                     return Err(cfg_error(format!(
                         "device `{}` PDO entry `0x{entry_index:04x}:{subindex}` has width {bits}; \
-                         expected 1..=64",
+                         expected 1..=255",
                         device.name
                     )));
                 }
-                if entry_info
-                    .insert((entry_index, subindex), EntryInfo { bits, direction })
-                    .is_some()
+                if !padding
+                    && entry_info
+                        .insert((entry_index, subindex), EntryInfo { bits, direction })
+                        .is_some()
                 {
                     return Err(cfg_error(format!(
                         "device `{}` declares PDO entry `0x{entry_index:04x}:{subindex}` more \
@@ -2756,8 +2861,39 @@ fn parse_startup(
                 )));
             }
         };
-        let (value, supported) = parse_startup_value(device, table)?;
+        let write = match table.get("action").and_then(Json::as_str) {
+            Some("write") => true,
+            Some("verify") => false,
+            _ => {
+                return Err(cfg_error(format!(
+                    "device `{}` has an invalid startup action",
+                    device.name
+                )));
+            }
+        };
+        let timeout_ms = optional_u32(table, "timeout-ms", device)?.unwrap_or(1000);
+        let preop = matches!(
+            table.get("state").map(Json::as_str),
+            None | Some(Some("preop"))
+        );
+        let ty = table.get("type").and_then(Json::as_str).unwrap_or("");
+        let text = table.get("value").and_then(Json::as_str).unwrap_or("");
+        let word = crate::ethercat::config::SdoValue::parse(ty, text)
+            .and_then(|v| v.wire_word(u16::from(width)));
+        let supported = word.is_ok()
+            && preop
+            && (write || verify != 0)
+            && index != 0
+            && !crate::ethercat::config::is_pdo_configuration_object(index);
+        let value = u64::from(word.unwrap_or_default());
         startup.push(StartupSdo {
+            id: table
+                .get("id")
+                .and_then(Json::as_str)
+                .unwrap_or("startup")
+                .to_owned(),
+            write,
+            timeout_ms,
             index,
             subindex,
             width,
@@ -2767,76 +2903,6 @@ fn parse_startup(
         });
     }
     Ok(startup)
-}
-
-fn parse_startup_value(
-    device: &BackendDeviceConfig,
-    table: &BTreeMap<String, Json>,
-) -> Result<(u64, bool)> {
-    let Some(ty) = table.get("type").and_then(Json::as_str) else {
-        return Err(cfg_error(format!(
-            "device `{}` startup operation is missing `type`",
-            device.name
-        )));
-    };
-    let Some(text) = table.get("value").and_then(Json::as_str) else {
-        return Err(cfg_error(format!(
-            "device `{}` startup `value` must be a string interpreted by its `type`",
-            device.name
-        )));
-    };
-    let text = text.trim();
-    let integer = || match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        Some(hex) => i128::from_str_radix(hex, 16).ok(),
-        None => text.parse::<i128>().ok(),
-    };
-    // Values that do not fit the master's 8/16/32-bit startup SDO path are
-    // a capability gap: the device is isolated at configuration time, never
-    // silently ignored (D-278).
-    let unsupported = Ok((0, false));
-    match ty {
-        "bool" => match text {
-            "true" => Ok((1, true)),
-            "false" => Ok((0, true)),
-            _ => Err(cfg_error(format!(
-                "device `{}` startup `bool` value must be `true` or `false`",
-                device.name
-            ))),
-        },
-        "unsigned" => integer()
-            .and_then(|value| u64::try_from(value).ok())
-            .map(|value| (value, true))
-            .ok_or_else(|| {
-                cfg_error(format!(
-                    "device `{}` startup `unsigned` value is not an unsigned integer",
-                    device.name
-                ))
-            }),
-        "signed" => integer()
-            .and_then(|value| i64::try_from(value).ok())
-            .map(|value| (value.cast_unsigned(), true))
-            .ok_or_else(|| {
-                cfg_error(format!(
-                    "device `{}` startup `signed` value is not a signed integer",
-                    device.name
-                ))
-            }),
-        "f32" => text
-            .parse::<f32>()
-            .map(|value| (u64::from(value.to_bits()), true))
-            .map_err(|_| {
-                cfg_error(format!(
-                    "device `{}` startup `f32` value is not a number",
-                    device.name
-                ))
-            }),
-        "f64" | "string" | "bytes" => unsupported,
-        other => Err(cfg_error(format!(
-            "device `{}` startup `type` `{other}` is not `bool`, `unsigned`, `signed`, `f32`, `f64`, \
-             `string` or `bytes`",
-            device.name
-        ))),
-    }
 }
 
 fn parse_dc(
@@ -3076,6 +3142,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeShared {
+        startup_reads: Option<std::collections::VecDeque<Option<u32>>>,
         calls: Vec<String>,
         healthy: bool,
         input_bytes: Vec<u8>,
@@ -3156,6 +3223,28 @@ mod tests {
     }
 
     impl EcShim for FakeShim {
+        fn ordered_startup_reads(&self) -> bool {
+            self.shared.lock().unwrap().startup_reads.is_some()
+        }
+        fn startup_read(
+            &mut self,
+            _master: *mut c_void,
+            slave: u32,
+            op: &StartupSdo,
+        ) -> ShimResult<Option<u32>> {
+            self.record(&format!(
+                "startup_read:{slave}:{}:{}:{}:{}",
+                op.index, op.subindex, op.width, op.timeout_ms
+            ));
+            Ok(self
+                .shared
+                .lock()
+                .unwrap()
+                .startup_reads
+                .as_mut()
+                .and_then(|q| q.pop_front())
+                .flatten())
+        }
         fn master_open(&mut self, _master_index: u16) -> ShimResult<*mut c_void> {
             self.record("master_open");
             if let Some(error) = self.failure("master_open") {
@@ -3730,10 +3819,123 @@ mod tests {
     }
 
     #[test]
+    fn startup_preflight_never_queues_a_partial_or_lossy_plan() {
+        for bad in [
+            r#""action":"write","type":"unsigned","value":"300""#,
+            r#""action":"write","type":"signed","value":"-129""#,
+            r#""action":"write","type":"unsigned","value":"1","state":"safeop""#,
+            r#""action":"write","type":"unsigned","value":"1","timeout-ms":350"#,
+            r#""type":"unsigned","value":"1","action":"verify","verify":"required""#,
+            r#""type":"unsigned","value":"1","action":"write","verify":"required""#,
+        ] {
+            let config = startup_config(&format!(
+                r#"{{"action":"write","index":32768,"subindex":1,"type":"unsigned","value":"1","width":8}},{{"index":32768,"subindex":2,"width":8,{bad}}}"#
+            ));
+            let (mut backend, shared) = fake_backend(2);
+            backend.cold_start(&config).unwrap();
+            assert_eq!(backend.diagnostics()["slave0.failed"], "1", "{bad}");
+            assert!(
+                !shared
+                    .lock()
+                    .unwrap()
+                    .calls
+                    .iter()
+                    .any(|c| c.starts_with("slave_startup_sdo:")),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_reads_are_ordered_and_never_download_verify_only_values() {
+        for (read, failed) in [(Some(7), false), (Some(8), true), (None, true)] {
+            let config = startup_config(
+                r#"{"index":32768,"subindex":1,"action":"write","type":"signed","value":"-1","width":8,"verify":"best-effort"},
+                {"index":32768,"subindex":2,"action":"verify","type":"unsigned","value":"7","width":16,"verify":"required"},
+                {"index":32768,"subindex":3,"action":"write","type":"unsigned","value":"2","width":8,"verify":"none"}"#,
+            );
+            let (mut backend, shared) = fake_backend(2);
+            shared.lock().unwrap().startup_reads = Some([Some(255), read].into());
+            backend.cold_start(&config).unwrap();
+            let calls = shared.lock().unwrap().calls.clone();
+            let sequence: Vec<_> = calls
+                .iter()
+                .filter(|c| c.contains("startup"))
+                .map(String::as_str)
+                .collect();
+            let mut expected = vec![
+                "slave_startup_sdo:0:32768:1:8:255",
+                "startup_read:0:32768:1:8:1000",
+                "startup_read:0:32768:2:16:1000",
+            ];
+            if !failed {
+                expected.push("slave_startup_sdo:0:32768:3:8:2");
+            }
+            assert_eq!(sequence, expected);
+            assert_eq!(
+                backend.diagnostics()["slave0.failed"],
+                if failed { "1" } else { "0" }
+            );
+        }
+    }
+
+    #[test]
+    fn startup_best_effort_distinguishes_mismatch_from_unavailable() {
+        for (read, status) in [
+            (Some(9), "failed"),
+            (None, "best-effort-unverified"),
+            (Some(7), "verified"),
+        ] {
+            let config = startup_config(
+                r#"{"index":32768,"subindex":2,"action":"verify","type":"unsigned","value":"7","width":8,"verify":"best-effort"}"#,
+            );
+            let (mut backend, shared) = fake_backend(2);
+            shared.lock().unwrap().startup_reads = Some([read].into());
+            backend.cold_start(&config).unwrap();
+            assert_eq!(backend.diagnostics()["slave0.startup"], status);
+            assert!(
+                !shared
+                    .lock()
+                    .unwrap()
+                    .calls
+                    .iter()
+                    .any(|c| c.starts_with("slave_startup_sdo:"))
+            );
+        }
+    }
+
+    #[test]
+    fn startup_download_failure_stops_the_plan_and_reports_operation() {
+        let config = startup_config(
+            r#"{"id":"first","action":"write","index":32768,"subindex":2,"type":"unsigned","value":"7","width":8,"verify":"none"},
+        {"id":"second","action":"write","index":32768,"subindex":3,"type":"unsigned","value":"8","width":8,"verify":"none"}"#,
+        );
+        let (mut backend, shared) = fake_backend(2);
+        shared
+            .lock()
+            .unwrap()
+            .failures
+            .insert("slave_startup_sdo".into(), -5);
+        backend.cold_start(&config).unwrap();
+        assert_eq!(backend.diagnostics()["slave0.failed"], "1");
+        assert!(backend.diagnostics()["slave0.startup_error"].contains("first 0x8000:2"));
+        assert_eq!(
+            shared
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|s| s.starts_with("slave_startup_sdo:"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn startup_sdos_are_queued_in_declared_order() {
         let config = startup_config(
-            r#"{"index": 24672, "subindex": 0, "type": "unsigned", "value": "8", "width": 16, "verify": "none"},
-               {"index": 24674, "subindex": 1, "type": "bool", "value": "true", "width": 8, "verify": "none"}"#,
+            r#"{"action":"write","index": 24672, "subindex": 0, "type": "unsigned", "value": "8", "width": 16, "verify": "none"},
+               {"action":"write","index": 24674, "subindex": 1, "type": "bool", "value": "true", "width": 8, "verify": "none"}"#,
         );
         let (mut backend, shared) = fake_backend(2);
         backend.cold_start(&config).expect("cold start");
@@ -3767,7 +3969,7 @@ mod tests {
     #[test]
     fn required_startup_readback_isolates_device() {
         let config = startup_config(
-            r#"{"index": 24672, "subindex": 0, "type": "unsigned", "value": "8", "width": 16, "verify": "required"}"#,
+            r#"{"action":"write","index": 24672, "subindex": 0, "type": "unsigned", "value": "8", "width": 16, "verify": "required"}"#,
         );
         let mut image = ProcessImage::new(config.layout);
         let (mut backend, _shared) = fake_backend(2);
@@ -3798,7 +4000,7 @@ mod tests {
     #[test]
     fn unsupported_startup_value_isolates_device() {
         let config = startup_config(
-            r#"{"index": 24672, "subindex": 0, "type": "f64", "value": "1.5", "width": 32, "verify": "none"}"#,
+            r#"{"action":"write","index": 24672, "subindex": 0, "type": "f64", "value": "1.5", "width": 32, "verify": "none"}"#,
         );
         let (mut backend, _shared) = fake_backend(2);
         backend.cold_start(&config).expect("cold start");
@@ -3815,6 +4017,32 @@ mod tests {
         let (mut backend, shared) = fake_backend(2);
         backend.cold_start(&basic_config()).expect("cold start");
         (backend, shared)
+    }
+
+    #[test]
+    fn padding_reaches_the_shim_layout_but_is_not_a_channel() {
+        let mut cfg = basic_config();
+        let device = &mut cfg.devices[0];
+        let padded = DATA_CONFIG.replacen(
+            r#""entries": ["#,
+            r#""entries": [{"index":0,"subindex":0,"bits":8},{"index":0,"subindex":0,"bits":1},"#,
+            1,
+        );
+        device.config = Some(padded.clone());
+        let parsed = parse_data_device(device).expect("two independent gaps");
+        assert_eq!(parsed.entries[0].bits, 8);
+        assert_eq!(parsed.entries[1].bits, 1);
+        assert_eq!(parsed.entries[2].index, 0x3001);
+        assert_eq!(parsed.channels.len(), 2);
+        device.config = Some(padded.replace(r#""subindex":0"#, r#""subindex":1"#));
+        let alternate = parse_data_device(device).expect("two 0:1 gaps");
+        assert_eq!(alternate.entries[1].subindex, 1);
+        assert_eq!(alternate.channels.len(), 2);
+        device.config = Some(padded.replace(
+            r#""entry": {"index": "0x3001", "subindex": 1}"#,
+            r#""entry": {"index": 0, "subindex": 0}"#,
+        ));
+        assert!(parse_data_device(device).is_err());
     }
 
     #[test]
@@ -3929,10 +4157,57 @@ mod tests {
                 || backend.status().last_warning.is_some(),
             "expected degraded warning on first transition"
         );
-        // A second cycle with no new transition clears the one-shot warning.
+        let transition = backend.status().last_warning.clone();
+        // A second cycle clears the one-shot warning but retains it for verbose status.
         backend.latch_inputs(&mut image).expect("latch");
         assert!(backend.status().last_warning.is_none());
+        assert_eq!(
+            backend.diagnostics().get("last_warning"),
+            transition.as_ref()
+        );
         backend.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn wide_domain_slices_preserve_high_bits_and_neighbors() {
+        let text = DATA_CONFIG
+            .replace(r#""bits": 16"#, r#""bits": 255"#)
+            .replace(r#""bits": 8"#, r#""bits": 128"#)
+            .replace(r#""bit": 0"#, r#""bit": 64"#);
+        let cfg = config(
+            vec![device(
+                "diewu",
+                "ethercat",
+                Some(&text),
+                vec![
+                    bound("IN", "input", 64, 1, 0),
+                    bound("OUT", "output", 64, 2, 0),
+                ],
+            )],
+            vec![
+                binding("diewu", "IN", "input", 1, 0, 64),
+                binding("diewu", "OUT", "output", 2, 0, 64),
+            ],
+            8,
+            8,
+        );
+        let (mut backend, shared) = fake_backend(48);
+        let value = 0xfedc_ba98_7654_3210_u64;
+        {
+            let mut bus = shared.lock().unwrap();
+            bus.entry_offsets.insert((0x3101, 1), (32, 0));
+            bus.input_bytes[8..16].copy_from_slice(&value.to_le_bytes());
+            bus.input_bytes[32..40].fill(0xa5);
+        }
+        backend.cold_start(&cfg).unwrap();
+        let mut image = ProcessImage::new(cfg.layout);
+        backend.latch_inputs(&mut image).unwrap();
+        assert_eq!(image.read_bits(1, 0, 64), Some(value));
+        assert!(image.write_bits(2, 0, 64, u64::MAX));
+        backend.publish_outputs(&image).unwrap();
+        let bus = shared.lock().unwrap();
+        assert_eq!(&bus.outputs[32..40], &[0xa5; 8]);
+        assert_eq!(&bus.outputs[40..48], &[0xff; 8]);
     }
 
     #[test]
@@ -4420,15 +4695,15 @@ mod tests {
                  \"pdos\":[{\"index\":\"0x1a00\",\"entries\":\
                  [{\"index\":\"0x3001\",\"subindex\":1,\"bits\":0}]}]}]",
             ),
-            "1..=64",
+            "1..=255",
         );
         assert_data_config_error(
             &data_json(
                 ",\"syncs\":[{\"index\":1,\"direction\":\"input\",\
                  \"pdos\":[{\"index\":\"0x1a00\",\"entries\":\
-                 [{\"index\":\"0x3001\",\"subindex\":1,\"bits\":65}]}]}]",
+                 [{\"index\":\"0x3001\",\"subindex\":1,\"bits\":256}]}]}]",
             ),
-            "1..=64",
+            "at most 255 bits",
         );
         assert_data_config_error(
             &data_json(
@@ -4498,7 +4773,7 @@ mod tests {
         let cases: &[(&str, &str)] = &[
             ("DUPLICATE", "declares channel"),
             ("BAD_DIRECTION", "expected `input` or `output`"),
-            ("BAD_WIDTH", "expected 1, 8, 16, or 32"),
+            ("BAD_WIDTH", "expected 1, 8, 16, 32, or 64"),
             ("UNMAPPED", "no `pdo-channels` mapping"),
         ];
         for (case, expected) in cases {
