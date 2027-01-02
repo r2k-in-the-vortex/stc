@@ -4,7 +4,7 @@ Let an engineer prove properties of selected ST functions, function blocks (FBs)
 and single-task programs while the rest of the application continues to build
 normally. Each phase ends with a runnable industrial example and a checked proof.
 
-## Status — Phases 1a, 1b and 2 accepted, Phase 3a resumed
+## Status — Phases 1a, 1b and 2 accepted, Phase 3a awaiting owner review
 
 This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
 with the branch and delivery exceptions below. The owner answered Q1–Q8 on
@@ -235,7 +235,7 @@ unrelated failure. Record the failure even if a rerun passes.
 | 1a | Accepted by owner, CI exception below | 2026-12-20 | `39595cc` | [50694527256](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256) | [Walkthrough](examples/verification/scaling/README.md) and owner acceptance |
 | 1b | Accepted by owner with D-067 unchanged | 2026-12-20 | `1777ca8` | [50712668155](https://github.com/r2k-in-the-vortex/stc/actions/runs/50712668155) | [Sensor walkthrough](examples/verification/sensor/README.md), D-297 amendment |
 | 2 | Accepted by owner | 2026-12-22 | `2efe5f5` | [50989013291](https://github.com/r2k-in-the-vortex/stc/actions/runs/50989013291) | [Motion walkthrough](examples/verification/motion/README.md), D-298 and initializer integration |
-| 3a | Resumed 2027-01-01 | — | — | — | [Watchdog walkthrough](examples/verification/watchdog/README.md), Q1–Q5, D-299 |
+| 3a | CI green, owner review pending | — | `43d727e` | [53263144931](https://github.com/r2k-in-the-vortex/stc/actions/runs/53263144931) | [Watchdog walkthrough](examples/verification/watchdog/README.md), Q1–Q5, D-299 |
 | 3b | Scan extension | — | — | — | Detailed review pending |
 | 3c | Timed extension | — | — | — | Detailed review pending |
 | 4 | Collections extension | — | — | — | — |
@@ -627,6 +627,11 @@ dependency and selection of the widening receiver in both output modes.
   clean and rebuild, the AArch64 object and Electron smoke using the unchanged
   verified VSIX and the new compiler. Native Linux and macOS runs, Linux-only
   hardware shims and hosted artifact uploads remain with CI.
+
+**CI and review, 2027-01-02.** All 45 jobs passed at `43d727e` without
+reruns or waivers. The owner review covers the [independent watchdog
+specification](examples/verification/watchdog/Specification.lean) and the
+invocation-based timeout and recovery contract. Phase 3b remains pending.
 
 #### 3b. Lift calls to scans
 
