@@ -1956,8 +1956,7 @@ impl Lowerer<'_> {
         expr: ExprId,
     ) -> Result<(), CodegenError> {
         let value = self.lower_expr(f, info, expr)?;
-        self.check_subrange(f, ty, &value, self.hir.expr(expr).span)?;
-        self.store_value_as_storage(f, destination, ty, value)
+        self.store_value_at(f, destination, ty, value, self.hir.expr(expr).span)
     }
 
     /// FB-containing declarations need a separate source for each root.

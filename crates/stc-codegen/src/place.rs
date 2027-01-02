@@ -3583,7 +3583,25 @@ impl Lowerer<'_> {
         ty: TyId,
         value: Value,
     ) -> Res<()> {
-        self.check_subrange(f, ty, &value, Span::empty(stc_span::FileId::new(0), 0))?;
+        self.store_value_at(
+            f,
+            destination,
+            ty,
+            value,
+            Span::empty(stc_span::FileId::new(0), 0),
+        )
+    }
+
+    /// Check the destination constraint once, at the originating expression when known.
+    pub(crate) fn store_value_at(
+        &mut self,
+        f: &mut Function,
+        destination: &Value,
+        ty: TyId,
+        value: Value,
+        span: Span,
+    ) -> Res<()> {
+        self.check_subrange(f, ty, &value, span)?;
         let facts = self.types.facts(ty)?.clone();
         if let Some(kind) = facts.scalar() {
             if kind == crate::layout::ScalarKind::Bool {
