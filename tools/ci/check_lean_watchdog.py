@@ -98,6 +98,44 @@ def traps(directory, sources):
     return checks
 
 
+def transfers(directory, sources):
+    # Start above 16 bits so that a partial copy cannot look like sign extension.
+    program = """VAR_GLOBAL A, B, C : DINT; M : WORD; END_VAR
+PROGRAM Main VAR fb : SampleReceiver; END_VAR
+    fb(10);
+    A := fb.Wide; B := fb.Positive; M := fb.Mask; C := fb.Checked;
+END_PROGRAM"""
+    observed = compile_and_run(directory, program, sources=sources)
+    for field, expected in {"A": -2, "B": 65535, "M": 255, "C": 10}.items():
+        if int(observed[f"_ROOT::{field}"]) != expected:
+            raise RuntimeError(f"wrong compiled transfer for {field}: {observed}")
+    compile_and_run(directory, program.replace("fb(10)", "fb(11)"), trap="RANGE", sources=sources)
+    # Check the entire encoded instance, including child input memory. A stuck
+    # interpreter or exhausted fuel is distinct from the expected range trap.
+    return ["""
+namespace CheckTransfers
+open Generated.P_SAMPLERECEIVER Verification.Semantics
+def unit : Stc.Hir.HirUnit := ⟨[], helpers, hir, hir.span⟩
+def replay (i : Inputs) : Option (Except Stc.Application.Trap (List Stc.Sem.Value)) :=
+  let start := { Stc.Sem.initState unit 1 with frames := [
+    { kind := .program, params := [], locals := encode init i, result := none,
+      k := [], expect := none, loopCtx := Stc.Sem.LoopCtx.top }] }
+  match runFuel unit 256 start with
+  | .done c =>
+    match c.focus, c.frames with
+    | .halted, [f] => some (.ok f.locals)
+    | .trapped t _, _ => some (.error t)
+    | _, _ => none
+  | _ => none
+example : initial = encode init ⟨0⟩ := by rfl
+example : (step init ⟨10⟩).map outputs = .ok ⟨-2, 65535, 255, 10⟩ := by rfl
+example : replay ⟨10⟩ = some ((step init ⟨10⟩).map (encode · ⟨10⟩)) := by rfl
+example : step init ⟨11⟩ = .error .range := by rfl
+example : replay ⟨11⟩ = some (.error .range) := by rfl
+end CheckTransfers
+"""]
+
+
 def main():
     proofs()
     with tempfile.TemporaryDirectory() as tmp:
@@ -109,11 +147,11 @@ def main():
                           .replace("Sequence > LastAccepted", "Sequence >= LastAccepted"),
                           encoding="utf-8")
         sources = [PROJECT / "main.st", PROJECT / "probes.st", mutant]
-        checks = compare(directory, sources) + traps(directory, sources)
+        checks = compare(directory, sources) + traps(directory, sources) + transfers(directory, sources)
         run(STC, "emit-lean", "--with-hir", *sources)
         run("lake", "--wfail", "build", "Generated")
         imports = [f"import Generated.P_{name}" for name in
-                   ["COMMUNICATIONMONITOR", "FAULTYMONITOR", "STATION", "TRAPORDER"]]
+                   ["COMMUNICATIONMONITOR", "FAULTYMONITOR", "STATION", "TRAPORDER", "SAMPLERECEIVER"]]
         run("lake", "env", "lean", "--stdin", input="\n".join(imports + checks) + "\n",
             text=True, encoding="utf-8")
     run(STC, "emit-lean", "--with-hir", "main.st")

@@ -500,6 +500,11 @@ FUNCTION_BLOCK AliasBlock
 VAR_IN_OUT dst : DINT; END_VAR
     dst := 0;
 END_FUNCTION_BLOCK
+FUNCTION_BLOCK AliasCaller
+VAR child : AliasBlock; END_VAR
+VAR_OUTPUT value : DINT; END_VAR
+    child(dst := value);
+END_FUNCTION_BLOCK
 FUNCTION_BLOCK Standalone
 VAR_OUTPUT n : DINT; END_VAR
     n := n + 1;
@@ -512,6 +517,7 @@ END_FUNCTION_BLOCK
         "NESTED -> MONITOR -> READSIGNAL: nonlocal",
         "STARTUP eligible",
         "ALIASBLOCK excluded",
+        "ALIASCALLER -> ALIASBLOCK",
         "STANDALONE eligible",
     ] {
         assert!(report.contains(key), "{report}");
@@ -641,6 +647,7 @@ fn nested_instances_follow_the_selected_dependency_closure() {
         "WATCHDOG eligible",
         "STATION eligible",
         "TRAPORDER eligible",
+        "SAMPLERECEIVER eligible",
     ] {
         assert!(report.contains(key), "{report}");
     }
@@ -667,6 +674,34 @@ fn nested_instances_follow_the_selected_dependency_closure() {
     }
     p.invoke(&["emit-lean", "--pou", "Supervisory", "main.st"], false);
     assert_eq!(p.manifest()["functions"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn child_output_transfers_use_the_destination_layout_in_both_modes() {
+    let p = Project::new("fb-output-transfer", INSTANCES);
+    for with_hir in [false, true] {
+        let mut args = vec!["emit-lean", "--pou", "SampleReceiver", "main.st"];
+        if with_hir {
+            args.push("--with-hir");
+        }
+        p.invoke(&args, true);
+        let module =
+            fs::read_to_string(p.0.join("target/stc/lean/Generated/P_SAMPLERECEIVER.lean"))
+                .unwrap();
+        let (direct, hir) = module.split_once("def hir").unwrap_or((&module, ""));
+        assert_eq!(!hir.is_empty(), with_hir);
+        for conversion in [
+            "(.int 16 true) (.int 32 true)",
+            "(.int 16 false) (.int 32 true)",
+            "(.bits 8) (.bits 16)",
+        ] {
+            assert!(direct.contains(&format!("Stc.Application.cast {conversion}")));
+        }
+        assert_eq!(
+            hir.matches(".implicit s").count(),
+            if with_hir { 4 } else { 0 }
+        );
+    }
 }
 
 #[test]
