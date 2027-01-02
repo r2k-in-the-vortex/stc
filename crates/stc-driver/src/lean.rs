@@ -70,6 +70,9 @@ fn execute(
     sources: &SourceMap,
     root: &Path,
 ) -> Result<(), String> {
+    // As for LLVM, recovery HIR and unchecked transfers cannot be emitted.
+    // Eligibility is a separate per-POU question on a well-formed project.
+    hir.check_codegen_invariants()?;
     let mut functions = BTreeMap::new();
     for (index, def) in hir.defs.iter().enumerate() {
         // Synthetic standard blocks have no source declaration. They are
@@ -474,6 +477,28 @@ impl Scalar {
     fn zero(self) -> &'static str {
         if self == Self::Bool { "false" } else { "0" }
     }
+
+    // Both expression casts and resolved call outputs must convert the
+    // value in the direct step and change its type in the scalar HIR.
+    fn cast(self, to: Self, kind: CastKind, (v, c): Pair, span: Span) -> Check<Pair> {
+        match (self, to, kind) {
+            (Self::Int(..), Self::Int(..), _) => (),
+            (Self::Bits(_), Self::Bits(_), CastKind::Implicit) => (),
+            _ => return exclude(span, "unsupported scalar conversion"),
+        }
+        let kind = match kind {
+            CastKind::Implicit => "implicit",
+            CastKind::Explicit => "explicit",
+        };
+        Ok((
+            format!(
+                "(← Stc.Application.cast ({}) ({}) {v})",
+                self.core(),
+                to.core()
+            ),
+            format!(".cast ({c}) ({}) .{kind} s", to.core()),
+        ))
+    }
 }
 fn scalar(h: &HirCrate, id: TyId, span: Span) -> Check<Scalar> {
     match *h.types.get(id) {
@@ -780,23 +805,9 @@ impl Context<'_> {
     ) -> Check<Pair> {
         let e = self.h.expr(operand);
         let src = self.scalar(e.ty, e.span)?;
-        if !matches!((src, to), (Scalar::Int(..), Scalar::Int(..))) {
-            return exclude(e.span, "only integer conversions are supported");
-        }
         let (v, c) = self.expr(operand, depth + 1)?;
         let v = block::tag(self.h, e.ty, &v);
-        let kind = match kind {
-            CastKind::Implicit => "implicit",
-            CastKind::Explicit => "explicit",
-        };
-        Ok((
-            format!(
-                "(← Stc.Application.cast ({}) ({}) {v})",
-                src.core(),
-                to.core()
-            ),
-            format!(".cast ({c}) ({}) .{kind} s", to.core()),
-        ))
+        src.cast(to, kind, (v, c), e.span)
     }
 
     fn call(

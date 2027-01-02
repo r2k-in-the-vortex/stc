@@ -296,18 +296,21 @@ impl Context<'_> {
             }) else {
                 return exclude(arg.span, "scalar output required");
             };
-            // LLVM stores the returned value directly. Unlike input expressions,
-            // output bindings do not include a HIR conversion.
-            if s.scalar != t.scalar
-                || (s.ty != t.ty
-                    && [s.ty, t.ty]
-                        .into_iter()
-                        .any(|ty| matches!(named(h, ty), Some((_, DefKind::Enum { .. })))))
-            {
-                return exclude(arg.span, "cross-representation output copy");
+            // Output bindings retain a writable place rather than a Cast
+            // expression. Use the same formal-to-actual plan as commit_output.
+            let Some(transfer) = h.output_transfer(arg) else {
+                return exclude(arg.span, "invalid output transfer");
+            };
+            if (transfer.src, transfer.dst) != (s.ty, t.ty) {
+                return exclude(arg.span, "output transfer disagrees with storage");
             }
             let mut v = bridge(h, s.ty, format!("{var}.{}", s.path), "");
             let mut rhs = format!(".var (.local {}) s", s.index);
+            if s.scalar != t.scalar {
+                (v, rhs) = s
+                    .scalar
+                    .cast(t.scalar, CastKind::Implicit, (v, rhs), arg.span)?;
+            }
             if arg.negated {
                 v = format!("(!{v})");
                 rhs = format!(".unary .not ({rhs}) s");

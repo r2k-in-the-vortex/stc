@@ -24,6 +24,7 @@ over-rejection explicitly; P0.6's interpreter consumes the declarative
 judgment, not `checkCore`.
 -/
 import Stc.Hir
+import Stc.Exact.Transfer
 
 set_option linter.unusedVariables false
 
@@ -152,12 +153,13 @@ theorem conversion_legal_iff (src dst : Ty) :
     simp [ConversionLegal, conversionLegalB, Ty.isBool, Ty.isInt, Ty.isBits,
       Ty.isChar, beq_iff_eq]
 
-/-- The core implicit (assignment) conversions. This relation is not used by
+/-- The core implicit (assignment) conversions. Integer layouts must preserve
+the entire source range (D-306). This relation is not used by
 the HIR checker, which expects lowering to have inserted the cast, but it
 records the source-level rule the lowering must realize. -/
 def ImplicitConversion (dst src : Ty) : Prop :=
   src = dst ∨
-    (src.isInt = true ∧ dst.isInt = true) ∨
+    (src.isInt = true ∧ dst.isInt = true ∧ src.layout.losslessLayout dst.layout) ∨
     (src.isBits = true ∧ dst.isBits = true ∧ src.width ≤ dst.width)
 
 /-- Every implicit core conversion is an explicit conversion. -/
@@ -165,7 +167,7 @@ theorem implicit_conversion_legal {dst src : Ty} (h : ImplicitConversion dst src
     ConversionLegal src dst := by
   rcases h with h | h | h
   · subst h; exact Or.inl rfl
-  · exact Or.inr (Or.inl h)
+  · exact Or.inr (Or.inl ⟨h.1, h.2.1⟩)
   · exact Or.inr (Or.inr (Or.inl ⟨h.1, h.2.1⟩))
 
 /-! ## Operator typing -/
