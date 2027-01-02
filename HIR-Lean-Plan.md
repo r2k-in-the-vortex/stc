@@ -4,7 +4,7 @@ Let an engineer prove properties of selected ST functions, function blocks (FBs)
 and single-task programs while the rest of the application continues to build
 normally. Each phase ends with a runnable industrial example and a checked proof.
 
-## Status — Phases 1a, 1b and 2 accepted, Phase 3a awaiting owner review
+## Status — Phases 1a through 3a accepted, Phase 3b awaiting owner decisions
 
 This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
 with the branch and delivery exceptions below. The owner answered Q1–Q8 on
@@ -13,6 +13,7 @@ The owner accepted Phase 1a on 2026-12-20 and directed separate follow-up
 on the Intel macOS download failure. The owner approved Phase 1b Q1–Q4 and
 accepted Phase 1b on 2026-12-20 with the existing initializer restriction.
 The owner accepted Phase 2 including the initializer integration on 2026-12-22.
+The owner accepted Phase 3a and the invocation-based watchdog on 2027-01-02.
 Acceptance does not authorize a PR, merge or change to the release target.
 
 ## Phase 0 — close owner questions and lock scope
@@ -235,8 +236,8 @@ unrelated failure. Record the failure even if a rerun passes.
 | 1a | Accepted by owner, CI exception below | 2026-12-20 | `39595cc` | [50694527256](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256) | [Walkthrough](examples/verification/scaling/README.md) and owner acceptance |
 | 1b | Accepted by owner with D-067 unchanged | 2026-12-20 | `1777ca8` | [50712668155](https://github.com/r2k-in-the-vortex/stc/actions/runs/50712668155) | [Sensor walkthrough](examples/verification/sensor/README.md), D-297 amendment |
 | 2 | Accepted by owner | 2026-12-22 | `2efe5f5` | [50989013291](https://github.com/r2k-in-the-vortex/stc/actions/runs/50989013291) | [Motion walkthrough](examples/verification/motion/README.md), D-298 and initializer integration |
-| 3a | CI green, owner review pending | — | `43d727e` | [53263144931](https://github.com/r2k-in-the-vortex/stc/actions/runs/53263144931) | [Watchdog walkthrough](examples/verification/watchdog/README.md), Q1–Q5, D-299 |
-| 3b | Scan extension | — | — | — | Detailed review pending |
+| 3a | Accepted by owner | 2027-01-02 | `43d727e` | [53263144931](https://github.com/r2k-in-the-vortex/stc/actions/runs/53263144931) | [Watchdog walkthrough](examples/verification/watchdog/README.md), Q1–Q5, D-299 |
+| 3b | Proposed, awaiting approval | — | — | — | Scan contract and standard blocks, Q1–Q7 below |
 | 3c | Timed extension | — | — | — | Detailed review pending |
 | 4 | Collections extension | — | — | — | — |
 | 5 | Numerical extension | — | — | — | — |
@@ -629,21 +630,88 @@ dependency and selection of the widening receiver in both output modes.
   hardware shims and hosted artifact uploads remain with CI.
 
 **CI and review, 2027-01-02.** All 45 jobs passed at `43d727e` without
-reruns or waivers. The owner review covers the [independent watchdog
+reruns or waivers. The owner accepted the [independent watchdog
 specification](examples/verification/watchdog/Specification.lean) and the
-invocation-based timeout and recovery contract. Phase 3b remains pending.
+invocation-based timeout and recovery contract. This does not establish a
+deadline in scans or time.
 
 #### 3b. Lift calls to scans
 
-**Work.** Model one deterministic PROGRAM invocation with an explicit
-input image, persistent state and output image. Add versioned R_TRIG,
-F_TRIG, SR, RS, CTU, CTD and CTUD models. Keep I/O drivers and concurrent
-tasks outside the boundary.
+**Goal.** Prove when the caller actually delivers a three-scan alarm.
+In 3a the theorem counts calls. A PROGRAM can call a child zero, one or
+several times in the same scan.
 
-**Exit and evidence.** Compare compiled scans and standard block boundary
-traces. Prove the watchdog bound in scans when called once per scan.
-Show a skipped call invalidates that inference and repeated calls can
-advance the counter twice. Reproduce the mixed-project coverage report.
+**Owner review, 2027-01-02.** Q1–Q7 are proposals. No implementation
+authorization yet. Keep the existing CLI, selective dependency analysis,
+default specification proofs and optional compiler agreement.
+
+1. **Unit of selection.** Keep `--pou` by PROGRAM name. Resolve one instance
+   in the selected configuration or use the compiler's implicit instance.
+   Include the instance, bindings and model versions in the manifest. Report
+   ambiguous instances as excluded. Keep unrelated POUs eligible. Do not
+   infer the behavior of another task or of an entire configured resource.
+2. **Scan boundary.** One scan is one host cycle for this instance. Treat the
+   [host-owned task guard](crates/stc-codegen/src/unit.rs#L2251) as a Boolean
+   input for guarded tasks. A false guard runs no bindings or body and leaves
+   state and the last output image unchanged. Unguarded instances always run.
+   Start from cold initialization. Exclude scheduler policy, restart, retention,
+   online change, elapsed time and concurrency.
+3. **Image and transfers.** Use typed logical ports. Support explicit sampled
+   inputs and distinct writable output sinks at the configuration boundary,
+   with simple scalar connections and literals. Bind a declared port only
+   when the selected plan does so. Preserve unconnected inputs from startup
+   or the last stored value. Apply resolved input transfers, execute the body
+   once, then apply output transfers in binding order. Use the same checks
+   as LLVM. Exclude arbitrary body globals, overlapping sinks, direct physical
+   I/O, pointers, VAR_IN_OUT and unsupported configuration overrides. Stop
+   at the first trap without a rollback or post-trap image claim.
+4. **Standard blocks.** Support R_TRIG, F_TRIG, SR, RS, CTU, CTD and CTUD
+   as nested dependencies. Identify them by resolved prelude definitions,
+   respecting user shadowing. Share a versioned description of startup,
+   private memory and transitions with LLVM. [The current backend](crates/stc-codegen/src/stdlib.rs#L311)
+   synthesizes their behavior outside ordinary ST bodies. An empty synthetic
+   body must never count as a verified implementation. Preserve independent
+   edge memory, retained inputs, repeated calls and reset/load priority.
+5. **Cold-start edge semantics.** Recommend matching the current compiler
+   and documenting the difference from IEC 61131-3:2013 Table 44. A first
+   low F_TRIG input produces no pulse here. IEC describes a pulse. A first
+   high R_TRIG input pulses. Changing startup is a separate observable
+   compiler decision that must precede a different Lean model.
+6. **Counter limits.** Recommend modeling current signed 16-bit wrap and
+   signed output comparisons exactly. IEC Table 45 uses implementation-defined
+   counting limits with guards. Any change to bounded counting requires a
+   coordinated compiler decision. Test rising edges, held levels, reset
+   before load, simultaneous up/down edges and both limits.
+7. **Proof and demonstration.** Require the generated PROGRAM to establish
+   the call frequency in the main example. Prove the two-channel history,
+   isolation, third-stale-scan deadline and two-fresh-scan recovery over
+   arbitrary legal histories with the task enabled. Carry forward the
+   no-wrap, no-restart sequence assumption. For an intermittent task prove
+   the bound in executed scans only. Include a second example that counts
+   distinct alarm episodes with R_TRIG and CTU. A sustained alarm counts
+   once until it clears and rises again. State any no-overflow premise.
+
+**Baseline evidence.** With the existing compiler at `8a4190c`, a temporary
+one-cycle ST probe gave the same results in debug and release. Cold F_TRIG
+at FALSE returned FALSE and R_TRIG at TRUE returned TRUE. Loading CTUD with
+32767 and raising both edges left 32767. After lowering both inputs, raising
+only CU produced −32768. Loading CTD with −32768 then raising CD gave 32767.
+These observations inform Q5 and Q6. They do not settle the desired policy.
+
+**Work after approval.** Record durable decisions and the supported subset.
+Reuse the resolved instance and binding order across both backends. Extend
+the 3a layout and step model with PROGRAM startup, the task guard and image
+transfers. Add standard blocks and their version checks. Keep the application
+specification independent of generated code. Check scalar HIR agreement
+for the showcase and compare actual native code separately.
+
+**Exit and evidence.** Start healthy and miss three samples. The normal
+caller alarms on scan three. Skipping the middle call leaves only two
+misses. Calling twice on scan one and once on scan two alarms on scan two.
+Check a fresh packet on the deadline, recovery, a disabled task, startup,
+binding traps and mixed-project exclusion paths. Exercise all seven blocks
+at startup and boundaries against debug and optimized native traces. Require
+all earlier examples, workflow gates, green CI and owner walkthrough approval.
 
 #### 3c. Establish elapsed-time bounds
 
