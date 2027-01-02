@@ -4,7 +4,7 @@ Let an engineer prove properties of selected ST functions, function blocks (FBs)
 and single-task programs while the rest of the application continues to build
 normally. Each phase ends with a runnable industrial example and a checked proof.
 
-## Status — Phases 1a, 1b and 2 accepted, Phase 3a on hold
+## Status — Phases 1a, 1b and 2 accepted, Phase 3a resumed
 
 This temporary plan follows [Feature Development](workflows/FEATURE-DEVELOPMENT.md)
 with the branch and delivery exceptions below. The owner answered Q1–Q8 on
@@ -235,7 +235,7 @@ unrelated failure. Record the failure even if a rerun passes.
 | 1a | Accepted by owner, CI exception below | 2026-12-20 | `39595cc` | [50694527256](https://github.com/r2k-in-the-vortex/stc/actions/runs/50694527256) | [Walkthrough](examples/verification/scaling/README.md) and owner acceptance |
 | 1b | Accepted by owner with D-067 unchanged | 2026-12-20 | `1777ca8` | [50712668155](https://github.com/r2k-in-the-vortex/stc/actions/runs/50712668155) | [Sensor walkthrough](examples/verification/sensor/README.md), D-297 amendment |
 | 2 | Accepted by owner | 2026-12-22 | `2efe5f5` | [50989013291](https://github.com/r2k-in-the-vortex/stc/actions/runs/50989013291) | [Motion walkthrough](examples/verification/motion/README.md), D-298 and initializer integration |
-| 3a | Approved 2026-12-22, on hold | — | — | — | Q1–Q5, D-299 |
+| 3a | Resumed 2027-01-01 | — | — | — | [Watchdog walkthrough](examples/verification/watchdog/README.md), Q1–Q5, D-299 |
 | 3b | Scan extension | — | — | — | Detailed review pending |
 | 3c | Timed extension | — | — | — | Detailed review pending |
 | 4 | Collections extension | — | — | — | — |
@@ -583,10 +583,50 @@ audit on `codex/value-transfer` from WL-7. The local checkpoint includes the
 watchdog, composition emitter and tests. Both proof modes and compiled
 watchdog witnesses passed locally. No branch CI or acceptance yet.
 An INT output of −2 copied to a DINT initialized to 65536 produced 131070.
-Keep the provisional cross-representation exclusion until shared conversion
-semantics are integrated and verified. On resumption, review aliases and
-output copies against the approved transfer plan, rerun the full suites
-and obtain owner review before advancing.
+The checkpoint excluded copies between different representations pending
+integration with the shared transfer policy.
+
+**Resumption, 2027-01-01.** The owner merged [PR #31](https://github.com/r2k-in-the-vortex/stc/pull/31)
+into `WL-7` at `1833027` and directed resumption. Merge `417dfca` brings
+D-300 through D-308 into this branch. Both backends share the ordered HIR
+argument iterators and resolve output transfers from formal to destination.
+The Lean emitter checks the same HIR invariants before selecting POUs.
+Distinct simple output targets now support lossless integer and bit-string
+widening with separate destination bounds. Writable aliases and VAR_IN_OUT
+remain excluded under D-299, even where native execution supports them.
+
+The [watchdog check](tools/ci/check_lean_watchdog.py) compares the original
+−2 regression, UINT 65535, BYTE 255 and the 0..10 upper boundary against
+native execution, the direct step and a completed scalar HIR run. The next
+value, 11, must trap in all three. These are sampled comparisons. The
+arbitrary-history proofs cover the two-channel watchdog requirement.
+Obtain owner review before advancing to 3b.
+
+**Local evidence, 2027-01-01.** On Windows, the merged startup paths initially
+checked each FB subrange twice. Pass the initializer span into the checked
+store and keep one guard per destination. The unchanged stack and persistent
+storage test passed. The 19 Lean CLI tests include rejection of an alias
+dependency and selection of the widening receiver in both output modes.
+
+- Ran `lake build`, `lake exe stc-sem-tests`, `lake exe vectors`, the registry,
+  bridge and placeholder checks, and all four application scripts in
+  `tools/ci`. All 79 differential cases matched. Scaling and sensor checked
+  34 and 91 native results. Motion and watchdog proofs passed in both modes.
+  The watchdog script checked the duplicate mutant, retained child inputs,
+  skipped and repeated calls, output conversion and three trap witnesses.
+- Ran `cargo fmt`, workspace Clippy with warnings denied, `cargo test --workspace
+  --locked --no-fail-fast` with Clang required (2,253 passed), separate
+  conformance, both transfer matrices, ignored debug overhead and xtask
+  traceability, host-audit and CLI reference checks. The instrumented run
+  used Clang on PATH after a Lean-only absolute path produced invalid TOML in
+  a CLI fixture. Isolated `cargo llvm-cov` passed 2,250 tests and covered
+  130,209 of 152,432 lines (85.4%).
+- Checked tracked documentation, Markdown, diffs and the locked fuzz build.
+  All nine one-minute smokes passed with the Windows rlib workaround.
+  Verified native package metadata and checksums, a fresh project through
+  clean and rebuild, the AArch64 object and Electron smoke using the unchanged
+  verified VSIX and the new compiler. Native Linux and macOS runs, Linux-only
+  hardware shims and hosted artifact uploads remain with CI.
 
 #### 3b. Lift calls to scans
 

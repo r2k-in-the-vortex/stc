@@ -77,3 +77,14 @@ The runner compares both versions against expected outputs in compiled ST
 and generated Lean. [Additional probes](probes.st) exercise a grandchild,
 skipped and repeated calls, omitted inputs, fresh temporaries, output
 negation and trap order. Native comparisons cover only the sampled traces.
+
+## Checking output conversions
+
+The same runner checks `SampleReceiver` in [probes.st](probes.st) against
+the native executable, the generated `step` and the optional HIR interpreter.
+Copying INT −2 to a DINT seeded with 65536 must replace all four bytes.
+A partial two-byte write would leave 131070. The other outputs widen UINT
+65535 to DINT and BYTE 255 to WORD. The last output widens INT into a
+constrained DINT. At 10 the test compares the complete encoded state,
+including the child's retained input. At 11 all three paths report a range
+trap. The Lean result does not describe storage after a trap.

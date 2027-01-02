@@ -181,7 +181,9 @@ Each child has separate state and input memory. Supplied arguments update
 input fields in source order before each call. An omitted input keeps its
 last value or its startup default. Skipped children stay unchanged and
 repeated calls use the preceding result. Read child outputs or bind them
-to distinct simple scalar targets. Copies and Boolean negation follow the
+to distinct simple scalar targets. Each copy uses the HIR transfer from
+the output to its destination, including eligible integer or bit-string
+widening and destination subrange checks. Copies and Boolean negation follow the
 body in binding order. Aliased targets, direct child writes, temporary
 instances, dynamic calls, VAR_IN_OUT and standard FBs are excluded.
 Expansion per root is bounded at 32 child levels, 16,384 child instances
