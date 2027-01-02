@@ -1179,9 +1179,9 @@ pub struct ProgramInstanceHir {
 /// One program-instance binding.
 #[derive(Clone, Debug)]
 pub struct BindingHir {
-    /// Destination place.
+    /// PROGRAM side (left of the operator). For outputs this includes the conversion.
     pub target: ExprId,
-    /// Source expression.
+    /// External side (right of the operator). For inputs this includes the conversion.
     pub source: ExprId,
     /// `=>` marker (output binding).
     pub output: bool,

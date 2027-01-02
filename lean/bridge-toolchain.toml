@@ -50,6 +50,12 @@ sha256 = "5ecf5d604bb7d545927bc9626876f6fcedfead405623378c4800b3f65b377c44"
 generated = true
 generated_path = "lean/aeneas/StcGenerated/Exact/Model.lean"
 
+[sources.integer_transfer]
+path = "crates/stc-hir/src/integer_transfer.rs"
+sha256 = "9c137c73791d741b4b762b728e81ad57d9ab88ec828cc78d41d1c5418101d436"
+generated = true
+generated_path = "lean/aeneas/StcGenerated/IntegerTransfer/Model.lean"
+
 [sources.keys]
 path = "crates/stc-got/src/keys.rs"
 sha256 = "af80f2d87d4c9f9d6f59310210d5020daccbeb7ef0b02af03d91bf2aa9ad34bc"

@@ -256,7 +256,7 @@ fn date_adaptation_scales_days_and_nanoseconds() {
         r#"PROGRAM Main
 VAR
   days_to_nanos : LDATE := DATE#1970-01-02;
-  nanos_to_days : DATE := LDATE#1970-01-02;
+  nanos_to_days : DATE := LDATE_TO_DATE(LDATE#1970-01-02);
 END_VAR
 END_PROGRAM
 "#,

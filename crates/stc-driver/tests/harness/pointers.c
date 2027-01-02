@@ -1,5 +1,7 @@
 /* M5 pointer (STC-POINTER) library harness: ADR, SIZEOF, arithmetic, casts. */
 
+#include <stdint.h>
+typedef int32_t (*write_fn)(int16_t, int32_t*, int32_t*);
 typedef int (*int_fn)(void);
 
 extern int stc_host_load_module(const char* path, int mode);
@@ -10,6 +12,12 @@ extern void* stc_host_symbol(const char* name);
 int main(int argc, char** argv) {
   if (argc < 2) return 30;
   if (stc_host_load_module(argv[1], 0) != 0) return 31;
+
+  write_fn write_value = (write_fn)stc_host_symbol("ExportWritable");
+  int32_t data[] = {12345, 65536, 23456, 789, 34567};
+  if (!write_value || write_value(-2, &data[1], &data[3]) != -2) return 60;
+  if (data[1] != -2 || data[3] != 65536) return 61;
+  if (data[0] != 12345 || data[2] != 23456 || data[4] != 34567) return 62;
 
   int_fn ptr_global = (int_fn)stc_host_symbol("PtrGlobal");
   int_fn ptr_index = (int_fn)stc_host_symbol("PtrIndex");

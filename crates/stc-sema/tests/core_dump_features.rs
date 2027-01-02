@@ -141,8 +141,8 @@ END_VAR
   todv := TOD#12:30:00;
   dtv := DT#2024-01-02-12:30:00;
   l := DINT_TO_LINT(a);
-  a := SIZEOF(DINT);
-  a := SIZEOF(arr[1]);
+  a := UDINT_TO_DINT(SIZEOF(DINT));
+  a := UDINT_TO_DINT(SIZEOF(arr[1]));
   g := g + direct;
   arr[1] := a;
   point := ADR(arr[2]);

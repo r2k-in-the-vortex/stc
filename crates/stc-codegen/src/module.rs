@@ -561,7 +561,9 @@ pub fn project(
     sources: &[String],
     options: &ModuleOptions<'_>,
 ) -> Result<ModuleArtifacts, Vec<ModuleError>> {
-    hir.check_invariants()
+    // This is the shared boundary for artifact-only and full LLVM builds.
+    // Recovery HIR can be inspected by the IDE but must never be emitted.
+    hir.check_codegen_invariants()
         .map_err(|message| vec![ModuleError::error(codes::CODEGEN_INTERNAL, message)])?;
     if options.module_name.is_empty() {
         return Err(vec![ModuleError::error(

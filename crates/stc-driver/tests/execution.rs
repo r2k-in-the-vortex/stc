@@ -265,7 +265,7 @@ END_TYPE
 PROGRAM Main
 VAR
   s : Small;
-  x : DINT;
+  x : INT;
 END_VAR
   x := 11;
   s := x;
@@ -791,6 +791,541 @@ END_VAR
 END_PROGRAM
 "#;
     check_fb_startup("fb-result", source, &[("RESULTY", 18), ("RESULTZ", 14)]);
+}
+
+#[test]
+fn assignment_widens_before_writing_each_destination() {
+    let source = include_str!("fixtures/value_transfer/assignment.st");
+    assert_widening(source, "assignment");
+}
+
+#[test]
+fn call_outputs_widen_before_writing_each_destination() {
+    let control = include_str!("fixtures/value_transfer/assignment.st");
+    for (name, invocation) in [
+        ("block", "fb(Y => $)"),
+        ("function", "ok := Send(Y => $)"),
+        ("method", "ok := obj.Emit(Y => $)"),
+    ] {
+        let mut source = control
+            .replace(
+                "PROGRAM Main",
+                "
+FUNCTION_BLOCK Source
+VAR_OUTPUT Y : INT; END_VAR
+    Y := -2;
+END_FUNCTION_BLOCK
+FUNCTION Send : BOOL
+VAR_OUTPUT Y : INT; END_VAR
+    Y := -2;
+    Send := TRUE;
+END_FUNCTION
+CLASS Sender
+METHOD PUBLIC Emit : BOOL
+VAR_OUTPUT Y : INT; END_VAR
+    Y := -2;
+    Emit := TRUE;
+END_METHOD
+END_CLASS
+PROGRAM Main",
+            )
+            .replace(
+                "    L : DINT;",
+                "    fb : Source; obj : Sender; ok : BOOL; L : DINT;",
+            );
+        for dst in ["G", "L", "Rec.X", "Arr[1]", "R^", "P^", "Image", "Mem"] {
+            source = source.replace(
+                &format!("{dst} := N;"),
+                &format!("{};", invocation.replace('$', dst)),
+            );
+        }
+        assert_widening(&source, name);
+    }
+}
+
+fn assert_widening(source: &str, name: &str) {
+    let directory = TestDir::new(name);
+    build_executable_source(&directory, source, name);
+    let path = directory.path.join("snapshot.json");
+    let output = Command::new(exe_path(&directory.path, name))
+        .args(["--cycles", "1", "--snapshot"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let snapshot = read_snapshot(&path);
+    for suffix in [
+        "RESULT",
+        "GLOBAL",
+        "LOCAL",
+        "RECORD",
+        "ARRAY",
+        "REFERENCE",
+        "POINTER",
+        "IMAGE",
+        "MEMORY",
+    ] {
+        let root = snapshot_root(&snapshot, &format!("_ROOT::TEST{suffix}"));
+        assert_eq!(
+            snapshot_field(root, "value").as_str(),
+            Some("-2"),
+            "{name} {suffix}"
+        );
+    }
+}
+
+fn run_transfer(name: &str, source: &str, trap: bool, release: bool) -> (stc_got::Json, String) {
+    transfer_scans(
+        name,
+        source,
+        if trap { Some("RANGE") } else { None },
+        release,
+        1,
+    )
+}
+
+fn transfer_scans(
+    name: &str,
+    source: &str,
+    trap: Option<&str>,
+    release: bool,
+    cycles: u32,
+) -> (stc_got::Json, String) {
+    let dir = TestDir::new(name);
+    let file = dir.write_source(name, source);
+    let runtime = runtime_artifact();
+    let build = run_stc(&[
+        "build",
+        file.to_str().unwrap(),
+        "--emit=exe,ir",
+        if release { "--release" } else { "--debug" },
+        "--name",
+        name,
+        "--out-dir",
+        dir.path.to_str().unwrap(),
+        "--runtime",
+        runtime.to_str().unwrap(),
+    ]);
+    assert!(
+        build.status.success(),
+        "{name} {} {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let path = dir.path.join("snapshot.json");
+    let output = Command::new(exe_path(&dir.path, name))
+        .args(["--cycles", &cycles.to_string(), "--snapshot"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(if trap.is_some() { 4 } else { 0 }),
+        "{name} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if let Some(reason) = trap {
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    (
+        read_snapshot(&path),
+        std::fs::read_to_string(dir.path.join(format!("{name}.ll"))).unwrap(),
+    )
+}
+
+fn check_transfer(snapshot: &stc_got::Json, values: &[(&str, &str)]) {
+    for (key, expected) in values {
+        let root = snapshot_root(snapshot, &format!("_ROOT::{key}"));
+        assert_eq!(
+            snapshot_field(root, "value").as_str(),
+            Some(*expected),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn call_outputs_commit_in_binding_order_and_stop_on_range_trap() {
+    // The first formal is bound last. A declaration-order loop would clobber Tail.
+    let source = r"
+TYPE Small : DINT (-32768..32767); END_TYPE
+VAR_GLOBAL Head : DINT := 65536; Bad : Small := 7; Tail : DINT := 12345; END_VAR
+FUNCTION Send : BOOL
+VAR_OUTPUT A : INT; B : DINT; C : INT; END_VAR
+    A := 99;
+    B := 40000;
+    C := -2;
+    Send := TRUE;
+END_FUNCTION
+PROGRAM Main
+VAR ok : BOOL; END_VAR
+    ok := Send(C => Head, B => Bad, A => Tail);
+END_PROGRAM";
+    for release in [false, true] {
+        let (snap, ir) = run_transfer("ordered", source, true, release);
+        check_transfer(&snap, &[("HEAD", "-2"), ("BAD", "7"), ("TAIL", "12345")]);
+        if !release {
+            assert!(ir.contains("sext i16") && ir.contains("icmp sgt i32"));
+        }
+    }
+    let constrained = source
+        .replace("-32768..32767", "0..10")
+        .replace("40000", "11");
+    let (snap, _) = run_transfer("constrained", &constrained, true, false);
+    check_transfer(&snap, &[("HEAD", "-2"), ("BAD", "7"), ("TAIL", "12345")]);
+}
+
+#[test]
+fn call_outputs_capture_indices_preserve_bits_and_retain_fb_values() {
+    let source = r"
+VAR_GLOBAL Calls, Count, Saved, Bound, Plain, Packed, Hit : DINT; END_VAR
+FUNCTION NextIndex : DINT
+    Calls := Calls + 1;
+    NextIndex := Calls;
+END_FUNCTION
+FUNCTION Send : BOOL
+VAR_OUTPUT Y : INT; Flag : BOOL; END_VAR
+    Y := -2;
+    Flag := FALSE;
+    Send := TRUE;
+END_FUNCTION
+FUNCTION_BLOCK Source
+VAR_INPUT Enable : BOOL; END_VAR
+VAR_OUTPUT Y : INT; END_VAR
+    IF Enable THEN Y := -2; END_IF;
+END_FUNCTION_BLOCK
+PROGRAM Main
+VAR ok : BOOL; arr : ARRAY[1..2] OF DINT; bits : BYTE; fb : Source; counter : CTU; END_VAR
+    bits := BYTE#16#A0;
+    ok := Send(Y => arr[NextIndex()], NOT Flag => bits.%X0);
+    Hit := arr[1];
+    Packed := BYTE_TO_DINT(bits);
+    Bound := 65536;
+    fb(Enable := TRUE, Y => Bound);
+    Plain := fb.Y;
+    fb(Enable := FALSE);
+    fb(Y => Saved);
+    counter(CU := TRUE, R := FALSE, PV := 3, CV => Count);
+END_PROGRAM";
+    let (snap, _) = run_transfer("captured", source, false, false);
+    check_transfer(
+        &snap,
+        &[
+            ("CALLS", "1"),
+            ("COUNT", "1"),
+            ("SAVED", "-2"),
+            ("BOUND", "-2"),
+            ("PLAIN", "-2"),
+            ("PACKED", "161"),
+            ("HIT", "-2"),
+        ],
+    );
+}
+
+#[test]
+fn call_outputs_scalar_matrix() {
+    use std::fmt::Write;
+    let mut pairs = Vec::new();
+    for (types, v) in [
+        (["SINT", "INT", "DINT", "LINT"], "-2"),
+        (["USINT", "UINT", "UDINT", "ULINT"], "255"),
+        (["BYTE", "WORD", "DWORD", "LWORD"], "16#FF"),
+    ] {
+        for (i, src) in types.iter().enumerate() {
+            for dst in &types[i + 1..] {
+                pairs.push((*src, *dst, v));
+            }
+        }
+    }
+    pairs.extend([
+        ("DINT", "REAL", "42"),
+        // The snapshot reader accepts only integral JSON numbers. The IR
+        // assertion below also checks that this emits a floating extension.
+        ("REAL", "LREAL", "3.0"),
+        ("USINT", "INT", "255"),
+        ("UINT", "DINT", "65535"),
+        ("TIME", "LTIME", "T#5ms"),
+    ]);
+    let mut declarations = String::new();
+    let mut checks = String::new();
+    for (i, &(src, dst, v)) in pairs.iter().enumerate() {
+        let expected = match v {
+            "42" => "42.0".to_owned(),
+            "T#5ms" => "LTIME#5ms".to_owned(),
+            "16#FF" => format!("{dst}#16#FF"),
+            _ => v.to_owned(),
+        };
+        writeln!(declarations,"FUNCTION F{i} : BOOL VAR_OUTPUT Y : {src}; END_VAR Y := {v}; F{i} := TRUE; END_FUNCTION
+        FUNCTION_BLOCK B{i} VAR_OUTPUT Y : {src}; END_VAR Y := {v}; END_FUNCTION_BLOCK
+        VAR_GLOBAL obj{i} : B{i}; x{i}, z{i} : {dst}; END_VAR").unwrap();
+        writeln!(
+            checks,
+            "ok := F{i}(Y => x{i}); obj{i}(Y => z{i});
+        IF x{i} = {expected} AND z{i} = {expected} THEN Passed := Passed + 1; END_IF;"
+        )
+        .unwrap();
+    }
+    let source = format!(
+        "{declarations} VAR_GLOBAL Passed : DINT; END_VAR PROGRAM Main VAR ok : BOOL; END_VAR {checks} END_PROGRAM"
+    );
+    for release in [false, true] {
+        let (snap, ir) = run_transfer("matrix", &source, false, release);
+        check_transfer(&snap, &[("PASSED", &pairs.len().to_string())]);
+        if !release {
+            for op in ["sext i8", "zext i8", "sitofp i32", "fpext float"] {
+                assert!(ir.contains(op), "{op}");
+            }
+        }
+    }
+}
+
+#[test]
+fn call_outputs_only_commit_conversions_after_success() {
+    let source = r"
+TYPE Small : DINT (0..10); END_TYPE
+VAR_GLOBAL DirectValue : INT := 7; Converted : DINT := 65536; Guard : Small; END_VAR
+FUNCTION Send : BOOL
+VAR_INPUT N : DINT; END_VAR
+VAR_OUTPUT A, B : INT; END_VAR
+    A := 8;
+    B := -2;
+    Guard := N;
+    Send := TRUE;
+END_FUNCTION
+PROGRAM Main
+VAR ok : BOOL; END_VAR
+    ok := Send(N := 11, A => DirectValue, B => Converted);
+END_PROGRAM";
+    let (snap, _) = run_transfer("callee", source, true, false);
+    check_transfer(&snap, &[("DIRECTVALUE", "8"), ("CONVERTED", "65536")]);
+}
+
+#[test]
+fn call_outputs_dispatch_and_preserve_neighbors() {
+    let source = r"
+INTERFACE ISource
+METHOD Send : BOOL VAR_OUTPUT Y : SINT; END_VAR END_METHOD
+END_INTERFACE
+CLASS Source IMPLEMENTS ISource
+METHOD PUBLIC Send : BOOL VAR_OUTPUT Y : SINT; END_VAR
+    Y := 42; Send := TRUE;
+END_METHOD
+END_CLASS
+CLASS Derived EXTENDS Source
+METHOD PUBLIC OVERRIDE Send : BOOL VAR_OUTPUT Y : SINT; END_VAR
+    Y := -2; Send := TRUE;
+END_METHOD
+END_CLASS
+VAR_GLOBAL ResultA, ResultB, Neighbor, Packed : DINT; END_VAR
+FUNCTION Flag : BOOL VAR_OUTPUT V : BOOL; END_VAR
+    V := FALSE; Flag := TRUE;
+END_FUNCTION
+PROGRAM Main
+VAR obj : Derived; iface : ISource; base : Source; ok : BOOL;
+    low AT %MW0 : INT; high AT %MW1 : INT; END_VAR
+    iface := obj;
+    base := obj;
+    high := 12345;
+    ok := iface.Send(Y => low);
+    ResultA := low;
+    Neighbor := high;
+    ok := base.Send(Y => ResultB);
+    %QB0 := BYTE#16#A0;
+    ok := Flag(NOT V => %QX0.0);
+    Packed := BYTE_TO_DINT(%QB0);
+END_PROGRAM";
+    let (snap, _) = run_transfer("neighbors", source, false, false);
+    check_transfer(
+        &snap,
+        &[
+            ("RESULTA", "-2"),
+            ("RESULTB", "-2"),
+            ("NEIGHBOR", "12345"),
+            ("PACKED", "161"),
+        ],
+    );
+}
+
+#[test]
+fn program_connections_convert_on_first_and_later_scans() {
+    let source = r"
+VAR_GLOBAL
+    Seed : INT := -2;
+    FirstInput, LastInput, FirstOutput : DINT;
+    LastOutput : DINT := 65536;
+    Runs : DINT;
+END_VAR
+PROGRAM Main
+VAR_INPUT V : DINT := 65536; END_VAR
+VAR_OUTPUT Y : INT; END_VAR
+    Runs := Runs + 1;
+    LastInput := V;
+    IF Runs = 1 THEN FirstInput := V; ELSE FirstOutput := LastOutput; END_IF;
+    Y := Seed;
+    Seed := Seed + 1;
+END_PROGRAM
+CONFIGURATION C
+RESOURCE R ON Cpu
+    PROGRAM inst : Main (V := Seed, Y => LastOutput);
+END_RESOURCE
+END_CONFIGURATION";
+    for release in [false, true] {
+        let (snap, ir) = transfer_scans("connections", source, None, release, 2);
+        check_transfer(
+            &snap,
+            &[
+                ("RUNS", "2"),
+                ("FIRSTINPUT", "-2"),
+                ("LASTINPUT", "-1"),
+                ("FIRSTOUTPUT", "-2"),
+                ("LASTOUTPUT", "-1"),
+            ],
+        );
+        if !release {
+            assert!(ir.matches("sext i16").count() >= 2);
+        }
+    }
+}
+
+#[test]
+fn program_connection_traps_bracket_the_invocation() {
+    let source = r"
+TYPE Small : DINT (0..32767); END_TYPE
+VAR_GLOBAL Seed : DINT := 40000; Runs : DINT; Saved : Small := 7; END_VAR
+PROGRAM Main
+VAR_INPUT V : Small; END_VAR
+VAR_OUTPUT Y : DINT; END_VAR
+    Runs := Runs + 1;
+    Y := Seed;
+END_PROGRAM
+CONFIGURATION C
+RESOURCE R ON Cpu
+    PROGRAM inst : Main (V := Seed, Y => Saved);
+END_RESOURCE
+END_CONFIGURATION";
+    let (before, _) = run_transfer("input_range", source, true, false);
+    check_transfer(&before, &[("RUNS", "0"), ("SAVED", "7")]);
+    let (after, _) = run_transfer(
+        "output_range",
+        &source.replace("V := Seed", "V := 2"),
+        true,
+        false,
+    );
+    check_transfer(&after, &[("RUNS", "1"), ("SAVED", "7")]);
+}
+
+#[test]
+fn implicit_transfers_use_declared_storage() {
+    let source = r"
+VAR_GLOBAL
+    Seed : DINT := 2;
+    Total, Answer, Bits, ReadBack : DINT;
+    Enabled : BOOL := TRUE;
+END_VAR
+FUNCTION Widen : DINT
+VAR_INPUT N : INT := -2; END_VAR
+    Widen := N;
+END_FUNCTION
+PROGRAM Main
+VAR I : INT; Flag : BOOL := TRUE; WordOut AT %QW2 : WORD; END_VAR
+    IF Flag AND Enabled THEN Answer := Widen(); END_IF;
+    FOR I := DINT_TO_INT(-Seed) TO DINT_TO_INT(Seed) BY 2 DO Total := Total + 1; END_FOR;
+    %QB3 := BYTE#16#A0;
+    %QX3.0 := TRUE;
+    Bits := BYTE_TO_DINT(%QB3);
+    WordOut := %QB3;
+    ReadBack := WORD_TO_DINT(%QW2);
+END_PROGRAM";
+    let (snap, _) = run_transfer("implicit", source, false, false);
+    check_transfer(
+        &snap,
+        &[
+            ("ANSWER", "-2"),
+            ("TOTAL", "3"),
+            ("BITS", "161"),
+            ("READBACK", "161"),
+        ],
+    );
+    let (snap, _) = run_transfer(
+        "loop_range",
+        &source.replace("Seed : DINT := 2", "Seed : DINT := 40000"),
+        true,
+        false,
+    );
+    check_transfer(&snap, &[("TOTAL", "0")]);
+}
+
+#[test]
+fn implicit_transfers_trap_before_invalid_writes() {
+    let source = r"
+VAR_GLOBAL Saved : DINT := 7; Wide : DINT := 40000; END_VAR
+FUNCTION Narrow : INT
+VAR_INPUT N : DINT; END_VAR
+    Narrow := DINT_TO_INT(N);
+END_FUNCTION
+PROGRAM Main
+VAR I : INT; END_VAR
+    Saved := Narrow(Wide);
+END_PROGRAM";
+    for (name, stmt, trap) in [
+        ("result_range", "Saved := Narrow(Wide);", "RANGE"),
+        (
+            "end_range",
+            "FOR I := 0 TO DINT_TO_INT(Wide) DO Saved := 9; END_FOR;",
+            "RANGE",
+        ),
+        (
+            "increment_overflow",
+            "FOR I := 32767 TO 32767 DO Saved := 9; END_FOR;",
+            "OVERFLOW",
+        ),
+    ] {
+        let (snap, _) = transfer_scans(
+            name,
+            &source.replace("Saved := Narrow(Wide);", stmt),
+            Some(trap),
+            false,
+            1,
+        );
+        check_transfer(
+            &snap,
+            &[("SAVED", if trap == "OVERFLOW" { "9" } else { "7" })],
+        );
+    }
+}
+
+#[test]
+fn program_connections_preserve_direct_image_neighbors() {
+    let source = r"
+VAR_GLOBAL Observed, Neighbor, Memory : DINT; END_VAR
+PROGRAM Main
+VAR_INPUT V : WORD; END_VAR
+VAR_OUTPUT Y : BYTE; END_VAR
+    Observed := WORD_TO_DINT(V);
+    Neighbor := BYTE_TO_DINT(%MB4);
+    Memory := WORD_TO_DINT(%MW1);
+    %MB0 := BYTE#16#FF;
+    %MB4 := BYTE#16#A5;
+    Y := BYTE#16#FE;
+END_PROGRAM
+CONFIGURATION C
+RESOURCE R ON Cpu
+    PROGRAM inst : Main (V := %MB0, Y => %MW1);
+END_RESOURCE
+END_CONFIGURATION";
+    let (snap, _) = transfer_scans("image_connections", source, None, false, 2);
+    check_transfer(
+        &snap,
+        &[("OBSERVED", "255"), ("NEIGHBOR", "165"), ("MEMORY", "254")],
+    );
 }
 
 #[test]
@@ -2368,6 +2903,16 @@ VAR_GLOBAL
   g2 : ARRAY[1..2, 1..3] OF DINT;
 END_VAR
 
+{stc:export}{stc:no_mangle}
+FUNCTION ExportWritable : DINT
+VAR_INPUT Src : INT; END_VAR
+VAR_IN_OUT Dest : DINT; END_VAR
+VAR_OUTPUT Previous : DINT; END_VAR
+  Previous := Dest;
+  Dest := Src;
+  ExportWritable := Dest;
+END_FUNCTION
+
 FUNCTION ReadP : DINT
 VAR_INPUT
   p : POINTER TO DINT;
@@ -2448,7 +2993,7 @@ END_VAR
   arr[4] := 4;
   p := ADR(arr);
   q := 2 + p;
-  n := q - p;
+  n := LINT_TO_DINT(q - p);
   PtrArith := n * 10 + q^;
 END_FUNCTION
 
@@ -2502,8 +3047,8 @@ FUNCTION PtrSize : DINT
 VAR
   p : POINTER TO DINT;
 END_VAR
-  PtrSize := SIZEOF(DINT) + SIZEOF(p) + SIZEOF(p^)
-    + SIZEOF(STRING[10]) + SIZEOF(ARRAY[1..3] OF INT);
+  PtrSize := UDINT_TO_DINT(SIZEOF(DINT) + SIZEOF(p) + SIZEOF(p^)
+    + SIZEOF(STRING[10]) + SIZEOF(ARRAY[1..3] OF INT));
 END_FUNCTION
 
 {stc:export}{stc:no_mangle}
@@ -3821,4 +4366,288 @@ fn assignment_attempts_and_object_references_run_under_a_c_harness() {
         &built_module(&directory, "object_attempts"),
         "object_attempts_harness",
     );
+}
+
+#[test]
+fn fb_inout_alias_visibility() {
+    let source = r#"
+TYPE Pair : STRUCT X : DINT; Y : DINT; END_STRUCT; END_TYPE
+VAR_GLOBAL
+  TestWide : DINT := 65536; Observed : DINT; Other : DINT;
+  P : Pair; Previous : DINT; Current : DINT; Calls : DINT; FirstRead : DINT;
+END_VAR
+FUNCTION_BLOCK SetValue
+VAR_IN_OUT V : DINT; Witness : DINT; END_VAR
+METHOD PUBLIC ReadWitness : DINT
+  ReadWitness := Witness;
+END_METHOD
+  V := -2;
+  Observed := THIS.ReadWitness();
+  Other := TestWide;
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK MovePair
+VAR_IN_OUT A : Pair; END_VAR
+VAR_INPUT N : DINT; END_VAR
+  A.X := N;
+  A.Y := P.X;
+END_FUNCTION_BLOCK
+FUNCTION NextIndex : DINT
+  Calls := Calls + 1;
+  NextIndex := 1;
+END_FUNCTION
+PROGRAM Main
+VAR fb : SetValue; mover : MovePair; arr : ARRAY[1..2] OF DINT; END_VAR
+  fb(V := TestWide, Witness := TestWide);
+  FirstRead := Observed;
+  mover(A := P, N := 23);
+  Previous := P.Y;
+  mover(A := P, N := 42);
+  Current := P.Y;
+  fb(V := arr[NextIndex()], Witness := arr[1]);
+END_PROGRAM
+"#;
+    for release in [false, true] {
+        let (snap, _) = run_transfer("alias", source, false, release);
+        check_transfer(
+            &snap,
+            &[
+                ("TESTWIDE", "-2"),
+                ("OBSERVED", "-2"),
+                ("OTHER", "-2"),
+                ("FIRSTREAD", "-2"),
+                ("PREVIOUS", "23"),
+                ("CURRENT", "42"),
+                ("CALLS", "1"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn mapped_inout_and_aggregate_snapshots() {
+    let source = r#"
+TYPE Pair : STRUCT X : DINT; Y : DINT; END_STRUCT; END_TYPE
+VAR_GLOBAL
+  Image AT %MW0 : INT; Observed : INT;
+  Readback : INT; Total : DINT; TextLength : DINT;
+END_VAR
+FUNCTION Change : INT
+VAR_IN_OUT A : INT; B : INT; END_VAR
+  A := -2;
+  Observed := Image;
+  Change := B;
+END_FUNCTION
+FUNCTION CopyPair : DINT
+VAR_IN_OUT Dest : Pair; END_VAR
+VAR_INPUT Src : Pair; END_VAR
+  Dest.X := Src.Y;
+  Dest.Y := Src.X;
+  CopyPair := Dest.X * 10 + Dest.Y;
+END_FUNCTION
+FUNCTION RunPair : DINT
+VAR P : Pair; END_VAR
+  P.X := 1;
+  P.Y := 2;
+  RunPair := CopyPair(P, P);
+END_FUNCTION
+PROGRAM Main
+VAR Wide : STRING[8]; Narrow : STRING[4]; END_VAR
+  Image := 7;
+  Readback := Change(Image, Image);
+  Total := RunPair();
+  Wide := 'abcd';
+  Narrow := Wide;
+  TextLength := LEN(Narrow);
+END_PROGRAM
+"#;
+    for release in [false, true] {
+        let (snap, _) = run_transfer("mapped_alias", source, false, release);
+        check_transfer(
+            &snap,
+            &[
+                ("OBSERVED", "-2"),
+                ("READBACK", "-2"),
+                ("TOTAL", "21"),
+                ("TEXTLENGTH", "4"),
+            ],
+        );
+    }
+    let overflow = source.replace("Wide := 'abcd';", "Wide := 'abcde';");
+    let (snap, _) = run_transfer("capacity", &overflow, true, false);
+    check_transfer(&snap, &[("TEXTLENGTH", "0")]);
+}
+
+#[test]
+fn dotted_initializers_preserve_sibling_fields() {
+    let source = r#"
+TYPE
+  Pair : STRUCT X : DINT; Y : DINT; END_STRUCT;
+  Wrapper : STRUCT Inner : Pair; Z : DINT; END_STRUCT;
+END_TYPE
+VAR_GLOBAL
+  G : Wrapper := (Inner.X := INT#-2, Z := 5, Inner.Y := 3);
+  Persistent : DINT; Automatic : DINT;
+END_VAR
+FUNCTION GetLocal : DINT
+VAR L : Wrapper := (Inner.X := INT#-2, Z := 5, Inner.Y := 3); END_VAR
+  GetLocal := L.Inner.X * 100 + L.Inner.Y * 10 + L.Z;
+END_FUNCTION
+PROGRAM Main
+  Persistent := G.Inner.X * 100 + G.Inner.Y * 10 + G.Z;
+  Automatic := GetLocal();
+END_PROGRAM
+"#;
+    let (snap, _) = run_transfer("dotted", source, false, false);
+    check_transfer(&snap, &[("PERSISTENT", "-165"), ("AUTOMATIC", "-165")]);
+}
+
+#[test]
+fn split_inout_views() {
+    let source = r#"
+TYPE
+ Pair : STRUCT X : DINT; Y : DINT; END_STRUCT;
+ Wrapper : STRUCT Leading : DINT; Item : Pair; END_STRUCT;
+END_TYPE
+VAR_GLOBAL
+ P : Pair; Observed : DINT; AfterCall : DINT; Other : DINT;
+ G : Wrapper; Nested : DINT; LocalResult : DINT; Rebound : DINT;
+END_VAR
+FUNCTION Update : BOOL
+VAR_IN_OUT A : Pair; END_VAR
+  A.X := -2;
+  Observed := P.X;
+  P.Y := 42;
+  Update := TRUE;
+END_FUNCTION
+FUNCTION Change : DINT
+VAR_IN_OUT A : Pair; B : Pair; END_VAR
+  A.X := 33;
+  Change := B.X;
+END_FUNCTION
+FUNCTION Forward : DINT
+VAR_IN_OUT W : Wrapper; END_VAR
+  Forward := Change(W.Item, W.Item);
+END_FUNCTION
+FUNCTION ViaRef : DINT
+VAR_IN_OUT A : Pair; END_VAR
+VAR r : REF_TO Pair; END_VAR
+  r := REF(A);
+  r^.X := 77;
+  ViaRef := A.X;
+END_FUNCTION
+FUNCTION LocalTest : DINT
+VAR L : Wrapper; END_VAR
+  LocalTest := Forward(L);
+  Rebound := ViaRef(L.Item);
+END_FUNCTION
+PROGRAM Main
+VAR ok : BOOL; END_VAR
+  P.X := 65536;
+  ok := Update(P);
+  AfterCall := P.X;
+  Other := P.Y;
+  Nested := Forward(G);
+  LocalResult := LocalTest();
+END_PROGRAM
+"#;
+    for release in [false, true] {
+        let (snap, ir) = run_transfer("split_alias", source, false, release);
+        check_transfer(
+            &snap,
+            &[
+                ("OBSERVED", "-2"),
+                ("AFTERCALL", "-2"),
+                ("OTHER", "42"),
+                ("NESTED", "33"),
+                ("LOCALRESULT", "33"),
+                ("REBOUND", "77"),
+            ],
+        );
+        assert!(ir.contains("{ ptr, ptr } %a0"));
+    }
+}
+
+#[test]
+fn split_inout_index_and_fb_forwarding() {
+    let source = r#"
+TYPE Pair : STRUCT X : DINT; Y : DINT; END_STRUCT;
+ Pairs : ARRAY[1..3] OF Pair; END_TYPE
+VAR_GLOBAL Values : Pairs; Calls, ResultA, ResultB, ResultC : DINT; END_VAR
+FUNCTION NextIndex : DINT
+  Calls := Calls + 1;
+  NextIndex := 2;
+END_FUNCTION
+FUNCTION ReadAfterWrite : DINT
+VAR_IN_OUT A : Pair; END_VAR
+  A.X := A.X + 1;
+  ReadAfterWrite := Values[2].X;
+END_FUNCTION
+FUNCTION ForwardIndex : DINT
+VAR_IN_OUT Arr : Pairs; END_VAR
+  ForwardIndex := ReadAfterWrite(Arr[NextIndex()]);
+END_FUNCTION
+FUNCTION_BLOCK Relay
+VAR_IN_OUT A : Pair; END_VAR
+  ResultB := ReadAfterWrite(A);
+END_FUNCTION_BLOCK
+FUNCTION_BLOCK AddressRelay
+VAR_IN_OUT A : Pair; END_VAR
+VAR_TEMP R : REF_TO Pair; END_VAR
+  R := REF(A);
+  R^.Y := 45;
+END_FUNCTION_BLOCK
+FUNCTION LocalCall : DINT
+VAR fb : AddressRelay; Item : Pair; END_VAR
+  fb(A := Item);
+  LocalCall := Item.Y;
+END_FUNCTION
+PROGRAM Main
+VAR fb : Relay; END_VAR
+  ResultA := ForwardIndex(Values);
+  fb(A := Values[NextIndex()]);
+  ResultC := LocalCall();
+END_PROGRAM
+"#;
+    let (snap, _) = run_transfer("alias_index", source, false, false);
+    check_transfer(
+        &snap,
+        &[
+            ("RESULTA", "1"),
+            ("RESULTB", "2"),
+            ("RESULTC", "45"),
+            ("CALLS", "2"),
+        ],
+    );
+}
+
+#[test]
+fn lossless_integer_promotion_matches_constant_folding() {
+    let source = r"
+VAR_GLOBAL
+    S : INT := -1; U : UINT := 65535; W : UDINT := 4294967295;
+    Sum, Picked, Largest : DINT; Folded : DINT := INT#-1 + UINT#65535;
+    Wide : LINT;
+    Flags : DINT;
+END_VAR
+PROGRAM Main
+    Sum := S + U;
+    Wide := W + S;
+    Picked := SEL(S < U, S, U);
+    Largest := MAX(U,S);
+    IF LT(S,U) AND (U > S) THEN Flags := 1; END_IF;
+END_PROGRAM";
+    for release in [false, true] {
+        let (snap, _) = run_transfer("promote", source, false, release);
+        check_transfer(
+            &snap,
+            &[
+                ("SUM", "65534"),
+                ("FOLDED", "65534"),
+                ("WIDE", "4294967294"),
+                ("PICKED", "65535"),
+                ("LARGEST", "65535"),
+                ("FLAGS", "1"),
+            ],
+        );
+    }
 }

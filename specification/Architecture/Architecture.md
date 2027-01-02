@@ -151,6 +151,51 @@ in a file, not just the first.
 Defined in [AST](../AST/AST.md). Codegen consumes only HIR. A HIR body is a list of statements and
 expressions with resolved places, callees, and explicit casts.
 
+#### Ordinary value transfers (D-300)
+
+The [HIR conversion policy](../../crates/stc-hir/src/transfer.rs) classifies
+a source value for a destination type. Semantic analysis adapts eligible
+literals and inserts casts for implicit conversions. The resulting value
+must be assignable without a further conversion. Exact compatibility here
+can include a subrange used as its base. It does not authorize writable
+aliasing or remove the destination's storage checks.
+
+Structural validation remains available for diagnostic recovery. Both
+artifact projection and full builds enter the stricter
+`HirCrate::check_codegen_invariants` gate before emission, including in
+release mode. An unresolved ordinary assignment or inconsistent cast is
+an internal compiler error. The same gate checks resolved call bindings
+against their formal parameters or FB fields, including conversion direction,
+destination constraints and writable alias compatibility (D-300 and D-301).
+
+#### PROGRAM connections and implicit transfers
+
+A resource connects a PROGRAM instance through declared ports (D-303).
+The PROGRAM side must name a `VAR_INPUT` for `:=` or a `VAR_OUTPUT` for `=>`.
+A selected field, element or bit inherits the direction of its root.
+Globals may supply or receive values on the external side. An internal
+`VAR`, global or `VAR_IN_OUT` cannot stand in for a port.
+
+A PROGRAM connection keeps its syntactic sides in HIR. For `V := Seed`,
+`Seed` is the value and `V` is the destination. For `Y => Sink`, `Y` is the
+value and `Sink` is the destination. Semantic analysis inserts conversions
+only on the value side. Both validation and lowering use `BindingHir::value`
+and `BindingHir::destination`. Each scan transfers inputs before invoking
+the PROGRAM and outputs after successful return. Conversion failure leaves
+the failing destination unchanged.
+
+The same release gate validates declaration initializers, parameter defaults,
+configuration initializers and all three `FOR` operands. Result assignments
+use the ordinary assignment path. The loop control is writable integer
+storage. Its increment uses checked addition followed by the destination
+check. A written literal prefix fixes the source type (D-302). Untyped
+literals retain contextual typing. For example, `BYTE := WORD#1` needs an
+explicit conversion even though the value fits.
+
+Cold initialization stores Boolean expressions in byte storage before
+copying leaves. Direct and mapped I/O retain the declared image offsets.
+The conversion acts on the ST value and never changes device routing.
+
 ## 4. Code generation
 
 > **M4.5 status (2026-10-25):** §4.1–§4.12 are implemented for the elementary scalar subset, and
@@ -314,14 +359,65 @@ storage and must not retain the pointer beyond the call.
   `void @stc_m_Class_Method(ptr %handle, ptr %descriptor, ...)`.
 - Class/FB constructors are not separate user-visible functions; prepare/init allocates roots and
   applies declared initializers for new fields only.
-- Function calls with output parameters (`=>`) pass references to the destination; input
-  parameters are passed by value unless declared `VAR_IN_OUT`.
+- Inputs are passed by value unless declared `VAR_IN_OUT`. Output bindings
+  (`=>`) use the assignment policy from formal to actual. An explicit-only
+  conversion requires a separate explicit conversion in ST. Overload
+  selection prefers exact bindings over implicit conversions.
+- Functions and methods retain pointer parameters for outputs. Compatible
+  addressable destinations bind directly. When a scalar conversion or
+  additional range check is needed, the caller captures the destination
+  once and supplies a temporary of the formal type. Every possible callee
+  must define that output before use and on every successful return.
+  The compiler conservatively rejects unproven paths, including unknown
+  implementations and definitions that depend on a loop running.
+- Evaluate explicit input expressions in source order, then prepare
+  function and method destination addresses in formal order. FBs evaluate
+  the receiver once and read retained fields after the body. Copy results
+  back in source binding order, applying legal Boolean negation and checking
+  the destination before storage. A callee trap skips pending copies.
+  A conversion trap preserves the failing destination and stops later copies.
+  Earlier writes and direct aliases remain visible.
+- Reject statically evident overlap between converted outputs and other
+  writable bindings. The caller remains responsible for runtime aliasing.
+  Rebuild affected callers when upgrading the compiler, changing the set
+  of dispatch targets or changing definite assignment in a callee. The
+  existing ABI carries no output-assignment guarantee for old callers.
 - When a call omits an input parameter that declares a default, codegen materializes the
   parameter's default expression at the call site; sema rejects a call that omits an input with
   no default.
 - `VAR_IN_OUT` parameters use place descriptors/pointers to the actual variable's storage;
   aliasing is the user's responsibility per the ST semantics. Conformant `ARRAY [*]` parameters
   use the descriptor described above instead of a bare pointer.
+
+#### Aggregate aliases (D-304)
+
+A write through VAR_IN_OUT is immediately visible through every alias to that
+storage. FUNCTION and METHOD parameters for potentially split structures and
+fixed arrays of such structures use an internal LLVM `{ ptr, ptr }` value.
+One pointer holds the contiguous base or the other holds a table of addresses
+in storage-root order. The inactive pointer is null. A forwarded subobject
+uses the corresponding base offset or table slice. Indexed bindings evaluate
+their index once. Scalars, strings, single-root arrays, conformant descriptors,
+class slots and FB records keep their existing representations.
+
+FB bodies and methods keep their handle and active field table. A call-local
+table replaces in-out entries with the actual leaf addresses. A prefix stores
+optional contiguous bases for aggregate in-outs, numbered backwards in
+base-first order for SUPER. Only the activation owns these tables. No pointer
+to temporary table storage enters a persistent record or retained payload.
+An external method with no active binding cannot obtain a whole contiguous
+address from a split field. A null base traps on such an address request.
+
+A whole-object ADR or REF requires a real contiguous base. The compiler
+propagates that requirement through forwarding and possible dispatch targets
+and diagnoses incompatible actuals at the binding. Taking the address of an
+individually addressable field remains subject to normal lifetime checks.
+Native debug metadata exposes the base when present. Split aliases have no
+contiguous debug address. Inspect their original storage roots individually.
+
+Build callers and callees together. The host ABI, public exports, manifest
+format and persisted layout are unchanged. Online change and rollback assume
+one compiler version. Use a fresh deployment after a compiler upgrade.
 
 ### 4.6 OOP lowering
 
@@ -442,6 +538,15 @@ storage and must not retain the pointer beyond the call.
   through the host export registry for the active module, which remains a separate loadable
   artifact. The embedding host owns the loop, I/O backend, and manifest store; M6.5 implements
   the debug services.
+
+For scalar FUNCTION exports (D-307), declare each VAR_INPUT by value
+and each VAR_OUTPUT or VAR_IN_OUT as a pointer to writable storage of
+the declared scalar type. Keep parameter order. For example, an INT input
+followed by a DINT in-out and a DINT output on a DINT function requires
+`int32_t f(int16_t, int32_t *, int32_t *)`. Supply live, non-null storage
+for the call. Rebuild callers of affected exports with corrected prototypes.
+Earlier wrappers passed values to bodies expecting addresses. Input-only
+exports retain their existing signatures.
 
 ### 4.10 Name mangling
 

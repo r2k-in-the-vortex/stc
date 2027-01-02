@@ -372,7 +372,7 @@ impl Analyzer<'_> {
             }
             if declared != self.hir.types.error()
                 && actual_ty != self.hir.types.error()
-                && self.can_assign(declared, actual_ty) == Conv::No
+                && declared != actual_ty
             {
                 self.error(
                     crate::codes::TYPE_MISMATCH,
@@ -383,6 +383,9 @@ impl Analyzer<'_> {
                     ),
                     span,
                 );
+            }
+            if !access.is_read_only() {
+                self.check_place_writable(place, span);
             }
             entries.push(stc_hir::VarAccessHir {
                 name: name_symbol,
@@ -405,7 +408,18 @@ impl Analyzer<'_> {
         ns: DefId,
     ) -> Option<ExprId> {
         let mut ctx = BodyCtx::namespace(ns);
-        Some(self.check_expr(&mut ctx, expr, expected))
+        let value = self.check_expr(&mut ctx, expr, expected);
+        Some(if let Some(ty) = expected {
+            self.coerce_expr_to(
+                value,
+                ty,
+                false,
+                expr.token_span(),
+                crate::codes::TYPE_MISMATCH,
+            )
+        } else {
+            value
+        })
     }
 
     fn check_stmt_list(&mut self, ctx: &mut BodyCtx, list: &StmtList) -> Vec<StmtId> {
@@ -503,6 +517,7 @@ impl Analyzer<'_> {
         }
         let rhs_id = self.check_expr(ctx, &rhs, None);
         let rhs_ty = self.hir.expr(rhs_id).ty;
+        self.check_transfer_constant(rhs_id, place_ty, rhs.token_span());
         self.check_pointer_escape(place, rhs_id, span);
         self.check_class_handle_escape(place, rhs_id, span);
         let lhs_is_deref = matches!(
@@ -668,9 +683,9 @@ impl Analyzer<'_> {
         let value = self.check_expr(ctx, &rhs, None);
         let src_ty = self.hir.expr(value).ty;
         if dst_ty != self.hir.types.error() && src_ty != self.hir.types.error() {
-            let destination_ok = self.is_reference_like(dst_ty);
-            let source_ok = self.is_reference_like(src_ty)
-                || self.is_class_like(src_ty)
+            let destination_ok = self.hir.is_reference_like(dst_ty);
+            let source_ok = self.hir.is_reference_like(src_ty)
+                || self.hir.is_class_like(src_ty)
                 || matches!(self.hir.types.get(src_ty), Ty::Null);
             if !destination_ok || !source_ok {
                 self.error(
@@ -679,7 +694,7 @@ impl Analyzer<'_> {
                     span,
                 );
             } else if !self.attempt_related(dst_ty, src_ty) {
-                let code = if self.is_class_like(dst_ty) && self.is_class_like(src_ty) {
+                let code = if self.hir.is_class_like(dst_ty) && self.hir.is_class_like(src_ty) {
                     crate::codes::OOP_ASSIGN_TARGET
                 } else {
                     crate::codes::REF_ATTEMPT
@@ -834,6 +849,48 @@ impl Analyzer<'_> {
         Some(value)
     }
 
+    fn check_transfer_constant(&mut self, value: ExprId, target: TyId, span: Span) {
+        let Ty::Int(int) = self.hir.types.get(self.scalar_base(target)) else {
+            return;
+        };
+        if self.hir.expr(value).ty == target {
+            return;
+        }
+        let Some(ConstValue::Int(n)) = self.fold_scalar_const(value) else {
+            return;
+        };
+        if !fits_int(n, int.signed, int.width) {
+            self.error(
+                crate::codes::CONST_FAILURE,
+                format!("constant {n} does not fit {}", self.type_name(target)),
+                span,
+            );
+        } else if !matches!(self.hir.expr(value).kind, ExprKindHir::Literal(_))
+            && let Ty::Named(def) = self.hir.types.get(target)
+            && let DefKind::Subrange { lower, upper, .. } = self.hir.def(*def).kind
+            && !(lower..=upper).contains(&n)
+        {
+            self.error(
+                crate::codes::CONST_FAILURE,
+                format!("constant {n} is outside the subrange bounds {lower}..{upper}"),
+                span,
+            );
+        }
+    }
+
+    fn check_for_operand(&mut self, ctx: &mut BodyCtx, expr: &Expr, ty: TyId) -> ExprId {
+        // Expected types alone do not coerce unary expressions and calls.
+        let value = self.check_expr(ctx, expr, None);
+        self.check_transfer_constant(value, ty, expr.token_span());
+        self.coerce_expr_to(
+            value,
+            ty,
+            false,
+            expr.token_span(),
+            crate::codes::TYPE_MISMATCH,
+        )
+    }
+
     fn check_for(&mut self, ctx: &mut BodyCtx, node: &ForStmt) -> StmtId {
         let span = node.token_span();
         let Some(variable) = node.variable() else {
@@ -849,19 +906,20 @@ impl Analyzer<'_> {
                 variable.token_span(),
             );
         }
+        self.check_place_writable(var, span);
         self.check_forbidden_control(ctx, var, span);
         let expressions = node.expressions();
         let start = expressions
             .first()
-            .map(|expr| self.check_expr(ctx, expr, Some(var_ty)))
+            .map(|expr| self.check_for_operand(ctx, expr, var_ty))
             .unwrap_or_else(|| self.alloc_error_expr(span));
         let end = expressions
             .get(1)
-            .map(|expr| self.check_expr(ctx, expr, Some(var_ty)))
+            .map(|expr| self.check_for_operand(ctx, expr, var_ty))
             .unwrap_or_else(|| self.alloc_error_expr(span));
         let step = expressions
             .get(2)
-            .map(|expr| self.check_expr(ctx, expr, Some(var_ty)))
+            .map(|expr| self.check_for_operand(ctx, expr, var_ty))
             .unwrap_or_else(|| {
                 let one = ConstValue::Int(1);
                 self.hir.alloc_expr(
@@ -987,93 +1045,47 @@ impl Analyzer<'_> {
         id
     }
 
-    fn check_place_writable(&mut self, place: ExprId, span: Span) {
-        let ty = self.hir.expr(place).ty;
-        let _ = ty;
-        if let Some(root) = self.place_root(place)
-            && root != place
-            && let ExprKindHir::Place(PlaceHir::Global(def)) = &self.hir.expr(root).kind
+    fn write_restriction(&self, place: ExprId) -> Option<stc_hir::WriteRestriction> {
+        // Qualifiers on transient declarations and external views are
+        // available during resolution only. Stop at a dereference because
+        // writing through a handle does not rebind it.
+        let mut root = place;
+        while let ExprKindHir::Place(
+            PlaceHir::Field { base, .. }
+            | PlaceHir::Index { base, .. }
+            | PlaceHir::BitField { base, .. },
+        ) = self.hir.expr(root).kind
         {
-            let info = match &self.hir.defs[def.index()].kind {
-                DefKind::Global { constant, at, .. } => Some((*constant, at.clone())),
-                _ => None,
-            };
-            if let Some((constant, at)) = info {
-                if constant {
-                    self.error(
-                        crate::codes::TYPE_ASSIGN,
-                        "cannot assign through a `CONSTANT` variable",
-                        span,
-                    );
-                }
-                if at
-                    .as_ref()
-                    .is_some_and(|address| matches!(address.area, Some(stc_hir::DirectArea::Input)))
-                {
-                    self.error(
-                        crate::codes::IO_INPUT_WRITE,
-                        "`%I` inputs are read-only",
-                        span,
-                    );
-                }
-            }
+            root = base;
         }
-        match &self.hir.expr(place).kind {
-            ExprKindHir::Place(PlaceHir::Global(def)) => {
-                let info = match &self.hir.defs[def.index()].kind {
-                    DefKind::Global { constant, at, .. } => Some((*constant, at.clone())),
-                    _ => None,
-                };
-                if let Some((constant, at)) = info {
-                    if constant {
-                        self.error(
-                            crate::codes::TYPE_ASSIGN,
-                            "cannot assign to a `CONSTANT` variable",
-                            span,
-                        );
-                    }
-                    if at.as_ref().is_some_and(|address| {
-                        matches!(address.area, Some(stc_hir::DirectArea::Input))
-                    }) {
-                        self.error(
-                            crate::codes::IO_INPUT_WRITE,
-                            "`%I` inputs are read-only",
-                            span,
-                        );
-                    }
-                }
+        let constant = match self.hir.expr(root).kind {
+            ExprKindHir::Place(PlaceHir::Local(id)) => {
+                self.declaration_is_constant(crate::DeclId::Local(id))
             }
-            ExprKindHir::Place(PlaceHir::Field { field, .. }) => {
-                let data = self.hir.field(*field).clone();
-                if data.constant {
-                    self.error(
-                        crate::codes::TYPE_ASSIGN,
-                        "cannot assign to a `CONSTANT` field",
-                        span,
-                    );
-                }
-                if data
-                    .at
-                    .as_ref()
-                    .is_some_and(|address| matches!(address.area, Some(stc_hir::DirectArea::Input)))
-                {
-                    self.error(
-                        crate::codes::IO_INPUT_WRITE,
-                        "`%I` inputs are read-only",
-                        span,
-                    );
-                }
+            ExprKindHir::Place(PlaceHir::Param(id)) => {
+                self.declaration_is_constant(crate::DeclId::Param(id))
             }
-            ExprKindHir::Place(PlaceHir::Direct(address)) => {
-                if matches!(address.area, Some(stc_hir::DirectArea::Input)) {
-                    self.error(
-                        crate::codes::IO_INPUT_WRITE,
-                        "`%I` inputs are read-only",
-                        span,
-                    );
-                }
-            }
-            _ => {}
+            _ => self.constant_externals.contains(&root),
+        };
+        if constant {
+            return Some(stc_hir::WriteRestriction::Constant);
+        }
+        self.hir.write_restriction(place)
+    }
+
+    fn check_place_writable(&mut self, place: ExprId, span: Span) {
+        match self.write_restriction(place) {
+            Some(stc_hir::WriteRestriction::Input) => self.error(
+                crate::codes::IO_INPUT_WRITE,
+                "`%I` inputs are read-only",
+                span,
+            ),
+            Some(stc_hir::WriteRestriction::Constant) => self.error(
+                crate::codes::TYPE_ASSIGN,
+                "cannot assign to a `CONSTANT` variable",
+                span,
+            ),
+            None => {}
         }
     }
 
@@ -1105,14 +1117,15 @@ impl Analyzer<'_> {
 
     fn is_reference_assignment_pair(&self, dst: TyId, src: TyId) -> bool {
         if matches!(self.hir.types.get(src), Ty::Null) {
-            return self.is_reference_like(dst);
+            return self.hir.is_reference_like(dst);
         }
-        self.is_reference_like(dst) && (self.is_reference_like(src) || self.is_class_like(src))
+        self.hir.is_reference_like(dst)
+            && (self.hir.is_reference_like(src) || self.hir.is_class_like(src))
     }
 
     fn attempt_related(&self, dst: TyId, src: TyId) -> bool {
         if matches!(self.hir.types.get(src), Ty::Null) {
-            return self.is_reference_like(dst);
+            return self.hir.is_reference_like(dst);
         }
         // `REF_TO` class/FB → interface uses the referenced object's
         // descriptor; an object that does not satisfy the interface fails the
@@ -1127,15 +1140,15 @@ impl Analyzer<'_> {
         }
         match (self.hir.types.get(dst), self.hir.types.get(src)) {
             (Ty::Ref(dst), Ty::Ref(src)) => {
-                self.is_reference_like(dst.target)
-                    && self.is_reference_like(src.target)
-                    && (self.is_subtype(dst.target, src.target)
-                        || self.is_subtype(src.target, dst.target))
+                self.hir.is_reference_like(dst.target)
+                    && self.hir.is_reference_like(src.target)
+                    && (self.hir.is_subtype(dst.target, src.target)
+                        || self.hir.is_subtype(src.target, dst.target))
             }
             _ => {
-                self.is_reference_like(dst)
-                    && self.is_class_like(src)
-                    && (self.is_subtype(dst, src) || self.is_subtype(src, dst))
+                self.hir.is_reference_like(dst)
+                    && self.hir.is_class_like(src)
+                    && (self.hir.is_subtype(dst, src) || self.hir.is_subtype(src, dst))
             }
         }
     }
@@ -1213,11 +1226,17 @@ impl Analyzer<'_> {
         }
         let expr = Expr::Literal(literal.clone());
         match self.eval_const_expr(&expr, expected, scope) {
-            Some((ty, value)) => self.hir.alloc_expr(
-                ExprKindHir::Literal(stc_hir::LiteralHir { value }),
-                ty,
-                span,
-            ),
+            Some((ty, value)) => {
+                let id = self.hir.alloc_expr(
+                    ExprKindHir::Literal(stc_hir::LiteralHir { value }),
+                    ty,
+                    span,
+                );
+                if Self::contextual_literal(literal) {
+                    self.contextual_literals.insert(id);
+                }
+                id
+            }
             None => self.alloc_error_expr(span),
         }
     }
@@ -1254,6 +1273,25 @@ impl Analyzer<'_> {
             ),
             _ => (UnOp::Not, false),
         };
+        // A leading sign is parsed separately. Fit the signed value, not
+        // its magnitude, against the eventual assignment or formal type.
+        if matches!(op, UnOp::Plus | UnOp::Neg)
+            && self.contextual_literals.contains(&operand_id)
+            && let ExprKindHir::Literal(lit) = &self.hir.expr(operand_id).kind
+            && let ConstValue::Int(n) = lit.value
+        {
+            let n = if op == UnOp::Neg { -n } else { n };
+            let Some((ty, value)) = self.int_const(n, None, span) else {
+                return self.alloc_error_expr(span);
+            };
+            let id = self.hir.alloc_expr(
+                ExprKindHir::Literal(stc_hir::LiteralHir { value }),
+                ty,
+                span,
+            );
+            self.contextual_literals.insert(id);
+            return id;
+        }
         if !valid {
             self.error(
                 crate::codes::TYPE_INVALID_OPERAND,
@@ -1315,6 +1353,10 @@ impl Analyzer<'_> {
         span: Span,
     ) -> ExprId {
         let _ = ctx;
+        // A fitting untyped integer follows its typed peer in either order.
+        if self.is_int_ty(self.hir.expr(lhs).ty) && self.is_int_ty(self.hir.expr(rhs).ty) {
+            self.contextualize_integers(&[lhs, rhs]);
+        }
         let lhs_ty = self.hir.expr(lhs).ty;
         let rhs_ty = self.hir.expr(rhs).ty;
         if lhs_ty == self.hir.types.error() || rhs_ty == self.hir.types.error() {
@@ -1443,6 +1485,9 @@ impl Analyzer<'_> {
     ) -> (ExprId, ExprId, TyId) {
         let lhs_ty = self.hir.expr(lhs).ty;
         let rhs_ty = self.hir.expr(rhs).ty;
+        if self.is_int_ty(lhs_ty) && self.is_int_ty(rhs_ty) {
+            return self.integer_operands(lhs, rhs, span);
+        }
         if self.can_assign(lhs_ty, rhs_ty) != Conv::No {
             let rhs =
                 self.coerce_expr_to(rhs, lhs_ty, false, span, crate::codes::TYPE_INVALID_OPERAND);
@@ -1552,10 +1597,7 @@ impl Analyzer<'_> {
                 ty
             }
             (Ty::Real(_), _) | (_, Ty::Real(_)) => self.hir.types.real(stc_hir::RealTy::Real),
-            (Ty::Int(a), Ty::Int(b)) => {
-                let width = a.width.max(b.width);
-                self.hir.types.int(a.signed || b.signed, width)
-            }
+            (Ty::Int(_), Ty::Int(_)) => self.promoted_int(&[lhs_ty, rhs_ty], span),
             _ => self.hir.types.error(),
         };
         let lhs = self.coerce_expr_to(lhs, result, false, span, crate::codes::TYPE_INVALID_OPERAND);
@@ -1585,13 +1627,7 @@ impl Analyzer<'_> {
             );
             return (lhs, rhs, self.hir.types.error());
         }
-        let result = match (self.hir.types.get(lhs_ty), self.hir.types.get(rhs_ty)) {
-            (Ty::Int(a), Ty::Int(b)) => self
-                .hir
-                .types
-                .int(a.signed || b.signed, a.width.max(b.width)),
-            _ => self.hir.types.error(),
-        };
+        let result = self.promoted_int(&[lhs_ty, rhs_ty], span);
         let lhs = self.coerce_expr_to(lhs, result, false, span, crate::codes::TYPE_INVALID_OPERAND);
         let rhs = self.coerce_expr_to(rhs, result, false, span, crate::codes::TYPE_INVALID_OPERAND);
         (lhs, rhs, result)
@@ -1980,16 +2016,10 @@ impl Analyzer<'_> {
             );
             return self.alloc_error_expr(span);
         }
-        let root = self.place_root(target_id).unwrap_or(target_id);
-        if let ExprKindHir::Place(PlaceHir::Global(def)) = &self.hir.expr(root).kind
-            && matches!(
-                &self.hir.defs[def.index()].kind,
-                DefKind::Global { constant: true, .. }
-            )
-        {
+        if self.write_restriction(target_id).is_some() {
             self.error(
                 crate::codes::REF_RULE,
-                "`REF` cannot target a `CONSTANT` variable",
+                "`REF` cannot target read-only storage",
                 span,
             );
         }
@@ -2046,7 +2076,15 @@ impl Analyzer<'_> {
             );
             return self.alloc_error_expr(span);
         }
-        if self.place_is_persistent(target) && !self.is_single_root_ty(target_ty) {
+        if self.write_restriction(target).is_some() {
+            self.error(
+                crate::codes::REF_RULE,
+                "`ADR` cannot target read-only storage",
+                span,
+            );
+            return self.alloc_error_expr(span);
+        }
+        if self.hir.is_split_place(target) {
             self.error(
                 crate::codes::REF_RULE,
                 "`ADR` of a split persistent aggregate has no stable storage; address a leaf or a transient value",
@@ -2113,9 +2151,7 @@ impl Analyzer<'_> {
     }
 
     fn declaration_is_constant(&self, id: crate::DeclId) -> bool {
-        self.decl_sites
-            .iter()
-            .any(|site| site.id == id && site.constant)
+        self.constant_declarations.contains(&id)
     }
 
     /// Returns `true` when a place's root is persistent host storage.
@@ -2238,7 +2274,7 @@ impl Analyzer<'_> {
             );
             return self.alloc_error_expr(span);
         }
-        if self.place_is_persistent(place) && !self.is_single_root_ty(ty) {
+        if self.place_is_persistent(place) && !self.hir.is_single_root_ty(ty) {
             self.error(
                 crate::codes::TYPE_INVALID_OPERAND,
                 "`SIZEOF` of a split persistent aggregate has no contiguous storage",
@@ -2532,6 +2568,11 @@ impl Analyzer<'_> {
                 let expr = self
                     .hir
                     .alloc_expr(ExprKindHir::Place(place), ty, first.token_span());
+                if local_data.external_target.is_some()
+                    && self.declaration_is_constant(crate::DeclId::Local(local))
+                {
+                    self.constant_externals.insert(expr);
+                }
                 self.record(path.syntax(), crate::Res::Local(local));
                 self.project_value(ctx, expr, ty, rest, span)
             }
@@ -3373,7 +3414,7 @@ impl Analyzer<'_> {
         };
         let operand = self.check_expr(ctx, &expr, Some(from));
         let operand_ty = self.hir.expr(operand).ty;
-        if !self.can_convert(to, operand_ty) {
+        if !self.hir.can_convert(to, operand_ty) {
             self.error(
                 crate::codes::CONV_NONE,
                 format!(
@@ -3575,7 +3616,7 @@ impl Analyzer<'_> {
 
     fn finish_call(
         &mut self,
-        _ctx: &mut BodyCtx,
+        ctx: &mut BodyCtx,
         callee: CalleeHir,
         formals: &[FormalInfo],
         bindings: &[Option<usize>],
@@ -3603,6 +3644,8 @@ impl Analyzer<'_> {
                         continue;
                     };
                     if formal.direction == ArgDirection::InOut {
+                        self.check_place_writable(value_id, prepared.span);
+                        self.check_forbidden_control(ctx, value_id, prepared.span);
                         if !self.is_place_expr(value_id) {
                             self.error(
                                 crate::codes::CALL_ARGUMENT,
@@ -3611,7 +3654,7 @@ impl Analyzer<'_> {
                             );
                         }
                         if let Some(value_ty) = prepared.value_ty
-                            && self.can_assign(formal.ty, value_ty) == Conv::No
+                            && !self.hir.alias_compatible(formal.ty, value_ty)
                         {
                             self.error(
                                 crate::codes::TYPE_MISMATCH,
@@ -3633,6 +3676,7 @@ impl Analyzer<'_> {
                             span: prepared.span,
                         });
                     } else {
+                        self.check_transfer_constant(value_id, formal.ty, prepared.span);
                         let value = self.coerce_expr_to(
                             value_id,
                             formal.ty,
@@ -3656,7 +3700,10 @@ impl Analyzer<'_> {
                         continue;
                     };
                     if let Some(target_ty) = prepared.target_ty
-                        && self.can_assign(target_ty, formal.ty) == Conv::No
+                        && matches!(
+                            self.can_assign(target_ty, formal.ty),
+                            Conv::Explicit | Conv::No
+                        )
                     {
                         self.error(
                             crate::codes::TYPE_MISMATCH,
@@ -3772,6 +3819,8 @@ impl Analyzer<'_> {
             };
         };
         let target_id = self.check_place(ctx, target, span);
+        self.check_place_writable(target_id, span);
+        self.check_forbidden_control(ctx, target_id, span);
         let target_ty = self.hir.expr(target_id).ty;
         PreparedArg {
             kind: PreparedKind::Output(name),
@@ -3979,8 +4028,12 @@ impl Analyzer<'_> {
                     used[formal_index] = true;
                     bindings[index] = Some(formal_index);
                     let target_ty = arg.target_ty?;
-                    if self.can_assign(target_ty, formals[formal_index].ty) == Conv::No {
-                        return None;
+                    let source_ty = formals[formal_index].ty;
+                    match self.can_assign(target_ty, source_ty) {
+                        Conv::Exact | Conv::Implicit => {
+                            score += usize::from(target_ty != source_ty)
+                        }
+                        Conv::Explicit | Conv::No => return None,
                     }
                     if arg.negated && formals[formal_index].ty != self.hir.types.bool() {
                         return None;
@@ -3999,10 +4052,10 @@ impl Analyzer<'_> {
 
     fn score_input(&self, formal: &FormalInfo, arg: &PreparedArg) -> Option<usize> {
         let ty = arg.value_ty?;
-        if formal.direction == ArgDirection::InOut
-            && !arg.value.is_some_and(|id| self.is_place_expr(id))
-        {
-            return None;
+        if formal.direction == ArgDirection::InOut {
+            return (arg.value.is_some_and(|id| self.is_place_expr(id))
+                && self.hir.alias_compatible(formal.ty, ty))
+            .then_some(usize::from(formal.ty != ty));
         }
         match self.can_assign(formal.ty, ty) {
             Conv::Exact => Some(0),
@@ -4119,6 +4172,43 @@ impl Analyzer<'_> {
             return Some((self.hir.types.error(), ids));
         }
         let mut ids = ids;
+        use stc_hir::StdFnKind as K;
+        let mut tys = tys;
+        let first = match kind {
+            K::Sel | K::Mux => 1,
+            K::Limit
+            | K::Add
+            | K::Sub
+            | K::Mul
+            | K::Div
+            | K::Mod
+            | K::Max
+            | K::Min
+            | K::Gt
+            | K::Ge
+            | K::Eq
+            | K::Le
+            | K::Lt
+            | K::Ne => 0,
+            _ => ids.len(),
+        };
+        if ids.len() > first + 1 && tys[first..].iter().all(|&ty| self.is_int_ty(ty)) {
+            self.contextualize_integers(&ids[first..]);
+            for i in first..ids.len() {
+                tys[i] = self.hir.expr(ids[i]).ty;
+            }
+            let common = self.promoted_int(&tys[first..], span);
+            for i in first..ids.len() {
+                ids[i] = self.coerce_expr_to(
+                    ids[i],
+                    common,
+                    false,
+                    spans[i],
+                    crate::codes::TYPE_MISMATCH,
+                );
+                tys[i] = common;
+            }
+        }
         let result;
         match kind {
             stc_hir::StdFnKind::Abs
@@ -4228,7 +4318,7 @@ impl Analyzer<'_> {
                 {
                     result = tys[0];
                 } else {
-                    result = self.promoted_int(&tys);
+                    result = self.promoted_int(&tys, span);
                 }
                 for index in 0..ids.len() {
                     ids[index] = self.coerce_expr_to(
@@ -4476,19 +4566,60 @@ impl Analyzer<'_> {
         Some((result, ids))
     }
 
-    fn promoted_int(&self, tys: &[TyId]) -> TyId {
-        let mut width = 8u8;
-        let mut signed = false;
-        for ty in tys {
-            if let Ty::Int(int) = self.hir.types.get(self.scalar_base(*ty)) {
-                width = width.max(int.width);
-                signed |= int.signed;
+    fn contextualize_integers(&mut self, ids: &[ExprId]) {
+        let typed = ids
+            .iter()
+            .filter(|id| !self.contextual_literals.contains(id))
+            .map(|id| self.hir.expr(*id).ty);
+        let Some(ty) = self.common_integer(typed) else {
+            return;
+        };
+        for &id in ids {
+            if matches!(self.hir.types.get(self.hir.expr(id).ty), Ty::Int(_)) {
+                self.adapt_literal(id, ty);
             }
         }
-        self.hir.types.int(signed, width)
+    }
+
+    // D-308. A signed result needs one more bit than the widest unsigned
+    // operand. Round up to a supported width, never beyond LINT.
+    fn common_integer(&self, tys: impl IntoIterator<Item = TyId>) -> Option<TyId> {
+        let (mut signed, mut unsigned) = (0, 0);
+        for ty in tys {
+            let Ty::Int(int) = self.hir.types.get(self.scalar_base(ty)) else {
+                return None;
+            };
+            let max = if int.signed {
+                &mut signed
+            } else {
+                &mut unsigned
+            };
+            *max = (*max).max(int.width);
+        }
+        if signed == 0 {
+            return (unsigned != 0).then(|| self.hir.types.int(false, unsigned));
+        }
+        [8, 16, 32, 64]
+            .into_iter()
+            .find(|&width| width >= signed && width > unsigned)
+            .map(|width| self.hir.types.int(true, width))
+    }
+
+    pub(crate) fn promoted_int(&mut self, tys: &[TyId], span: Span) -> TyId {
+        self.common_integer(tys.iter().copied()).unwrap_or_else(|| {
+            self.error(
+                crate::codes::TYPE_INVALID_OPERAND,
+                "no lossless common integer type, use an explicit conversion",
+                span,
+            );
+            self.hir.types.error()
+        })
     }
 
     fn literal_can_adapt(&self, id: ExprId, target: TyId) -> bool {
+        if !self.contextual_literals.contains(&id) {
+            return false;
+        }
         let ExprKindHir::Literal(literal) = &self.hir.expr(id).kind else {
             return false;
         };
@@ -5291,7 +5422,7 @@ impl Analyzer<'_> {
         if self.adapt_literal(id, target) {
             return id;
         }
-        match self.assignability(target, ty) {
+        match self.hir.assignability(target, ty) {
             Conv::Exact => id,
             Conv::Implicit => self.hir.alloc_expr(
                 ExprKindHir::Cast {
@@ -5342,6 +5473,9 @@ impl Analyzer<'_> {
     }
 
     fn adapt_literal(&mut self, id: ExprId, target: TyId) -> bool {
+        if !self.contextual_literals.contains(&id) {
+            return false;
+        }
         let ExprKindHir::Literal(literal) = self.hir.expr(id).kind.clone() else {
             return false;
         };
@@ -5410,7 +5544,7 @@ impl Analyzer<'_> {
                 value: *value,
             },
             (ConstValue::Null, _)
-                if self.is_class_like(target)
+                if self.hir.is_class_like(target)
                     || matches!(self.hir.types.get(target), Ty::Ref(_)) =>
             {
                 ConstValue::Null
@@ -5501,7 +5635,7 @@ impl Analyzer<'_> {
                 Some(current) => {
                     let current_ty = self.hir.types.intern(Ty::Named(current));
                     let owner_ty = self.hir.types.intern(Ty::Named(owner));
-                    self.is_subtype(owner_ty, current_ty)
+                    self.hir.is_subtype(owner_ty, current_ty)
                 }
                 None => false,
             },
@@ -5714,37 +5848,49 @@ impl Analyzer<'_> {
         }
     }
 
-    /// Folds a checked task attribute into a scalar HIR constant (D-088).
-    fn fold_task_const(&self, id: ExprId) -> Option<ConstValue> {
-        match &self.hir.expr(id).kind {
-            ExprKindHir::Literal(literal) => Some(literal.value.clone()),
-            ExprKindHir::Place(PlaceHir::Global(def)) => self.const_globals.get(def).cloned(),
-            ExprKindHir::Cast { operand, to, .. } => {
-                let value = self.fold_task_const(*operand)?;
-                fold_cast_const(&value, self.hir.types.get(*to))
-            }
-            ExprKindHir::Unary { op, operand } => {
-                let value = self.fold_task_const(*operand)?;
-                match (op, value) {
-                    (UnOp::Plus, value) => Some(value),
-                    (UnOp::Neg, ConstValue::Int(value)) => {
-                        Some(ConstValue::Int(value.checked_neg()?))
+    /// Evaluate checked scalar constants for task attributes and transfers.
+    /// Use a work list because assignment RHS trees can be deeply nested.
+    fn fold_scalar_const(&self, id: ExprId) -> Option<ConstValue> {
+        let mut work = vec![(id, false)];
+        let mut values = Vec::new();
+        while let Some((id, ready)) = work.pop() {
+            let kind = &self.hir.expr(id).kind;
+            if !ready {
+                match kind {
+                    ExprKindHir::Cast { operand, .. } | ExprKindHir::Unary { operand, .. } => {
+                        work.extend([(id, true), (*operand, false)]);
+                        continue;
                     }
-                    (UnOp::Neg, ConstValue::Real(value)) => Some(ConstValue::Real(-value)),
-                    (UnOp::Neg, ConstValue::Time(value)) => {
-                        Some(ConstValue::Time(value.checked_neg()?))
+                    ExprKindHir::Binary { lhs, rhs, .. } => {
+                        work.extend([(id, true), (*rhs, false), (*lhs, false)]);
+                        continue;
                     }
-                    (UnOp::Not, ConstValue::Bool(value)) => Some(ConstValue::Bool(!value)),
-                    _ => None,
+                    _ => {}
                 }
             }
-            ExprKindHir::Binary { op, lhs, rhs } => {
-                let lhs = self.fold_task_const(*lhs)?;
-                let rhs = self.fold_task_const(*rhs)?;
-                fold_binary_const(*op, &lhs, &rhs)
-            }
-            _ => None,
+            let result = match kind {
+                ExprKindHir::Literal(literal) => literal.value.clone(),
+                ExprKindHir::Place(PlaceHir::Global(def)) => self.const_globals.get(def)?.clone(),
+                ExprKindHir::Cast { to, .. } => {
+                    fold_cast_const(&values.pop()?, self.hir.types.get(*to))?
+                }
+                ExprKindHir::Unary { op, .. } => match (op, values.pop()?) {
+                    (UnOp::Plus, v) => v,
+                    (UnOp::Neg, ConstValue::Int(v)) => ConstValue::Int(v.checked_neg()?),
+                    (UnOp::Neg, ConstValue::Real(v)) => ConstValue::Real(-v),
+                    (UnOp::Neg, ConstValue::Time(v)) => ConstValue::Time(v.checked_neg()?),
+                    (UnOp::Not, ConstValue::Bool(v)) => ConstValue::Bool(!v),
+                    _ => return None,
+                },
+                ExprKindHir::Binary { op, .. } => {
+                    let rhs = values.pop()?;
+                    fold_binary_const(*op, &values.pop()?, &rhs)?
+                }
+                _ => return None,
+            };
+            values.push(result);
         }
+        values.pop()
     }
 
     fn is_constant_expr(&self, id: ExprId) -> bool {
@@ -5808,15 +5954,15 @@ impl Analyzer<'_> {
                 if let Some(value) = priority {
                     self.check_task_value(value, TaskKind::Priority, task.token_span());
                 }
-                let single_value = single.and_then(|id| match self.fold_task_const(id) {
+                let single_value = single.and_then(|id| match self.fold_scalar_const(id) {
                     Some(ConstValue::Bool(value)) => Some(value),
                     _ => None,
                 });
-                let interval_ns = interval.and_then(|id| match self.fold_task_const(id) {
+                let interval_ns = interval.and_then(|id| match self.fold_scalar_const(id) {
                     Some(ConstValue::Time(value) | ConstValue::Int(value)) => Some(value),
                     _ => None,
                 });
-                let priority_value = priority.and_then(|id| match self.fold_task_const(id) {
+                let priority_value = priority.and_then(|id| match self.fold_scalar_const(id) {
                     Some(
                         ConstValue::Int(value)
                         | ConstValue::Time(value)
@@ -6053,7 +6199,7 @@ impl Analyzer<'_> {
             }
             if declared != self.hir.types.error()
                 && actual_ty != self.hir.types.error()
-                && self.can_assign(declared, actual_ty) == Conv::No
+                && declared != actual_ty
             {
                 self.error(
                     crate::codes::TYPE_MISMATCH,
@@ -6064,6 +6210,9 @@ impl Analyzer<'_> {
                     ),
                     span,
                 );
+            }
+            if !access.is_read_only() {
+                self.check_place_writable(place, span);
             }
             entries.push(stc_hir::VarAccessHir {
                 name: name_symbol,
@@ -6138,7 +6287,8 @@ impl Analyzer<'_> {
                 .type_ref()
                 .map(|type_ref| self.resolve_type_ref(&type_ref, site.ns))
                 .unwrap_or(ty);
-            if self.can_assign(declared, ty) == Conv::No {
+            if declared != ty && declared != self.hir.types.error() && ty != self.hir.types.error()
+            {
                 self.error(
                     crate::codes::TYPE_MISMATCH,
                     format!(
@@ -6164,6 +6314,18 @@ impl Analyzer<'_> {
             let init_expr = instance_init
                 .initializer_node()
                 .and_then(|initializer| self.lower_initializer(&initializer, declared, site.def));
+            if init_expr.is_some()
+                && (self.hir.field_write_restriction(&fields).is_some()
+                    || at
+                        .as_ref()
+                        .is_some_and(|a| a.area == Some(stc_hir::DirectArea::Input)))
+            {
+                self.error(
+                    crate::codes::TYPE_ASSIGN,
+                    "`VAR_CONFIG` cannot initialize read-only storage",
+                    span,
+                );
+            }
             entries.push(stc_hir::ConfigInitHir {
                 program,
                 instance,
@@ -6258,54 +6420,42 @@ impl Analyzer<'_> {
             let output = element
                 .operator()
                 .is_some_and(|token| token.kind() == stc_syntax::SyntaxKind::PunctOutputAssign);
-            let target_id = self.check_config_value(target, site.def, Some(def), true);
-            let source_id = self.check_config_value(source, site.def, Some(def), false);
-            if let (Some(target_id), Some(source_id)) = (target_id, source_id) {
-                let target_ty = self.hir.expr(target_id).ty;
-                let source_ty = self.hir.expr(source_id).ty;
-                let direction = match &self.hir.expr(target_id).kind {
-                    ExprKindHir::Place(PlaceHir::Field { field, .. }) => {
-                        self.hir.field(*field).direction()
-                    }
-                    _ => None,
-                };
-                if output && direction == Some(ArgDirection::Input) {
-                    self.error(
-                        crate::codes::CONFIG_ERROR,
-                        "`=>` cannot bind a program input",
-                        element.token_span(),
-                    );
-                }
-                if !output && direction == Some(ArgDirection::Output) {
-                    self.error(
-                        crate::codes::CONFIG_ERROR,
-                        "`:=` cannot bind a program output; use `=>`",
-                        element.token_span(),
-                    );
-                }
-                let compatible = if output {
-                    self.can_assign(source_ty, target_ty)
-                } else {
-                    self.can_assign(target_ty, source_ty)
-                };
-                if compatible == Conv::No {
-                    self.error(
-                        crate::codes::TYPE_MISMATCH,
-                        format!(
-                            "binding type `{}` does not match `{}`",
-                            self.type_name(source_ty),
-                            self.type_name(target_ty)
-                        ),
-                        element.token_span(),
-                    );
-                }
-                bindings.push(stc_hir::BindingHir {
-                    target: target_id,
-                    source: source_id,
-                    output,
-                    span: element.token_span(),
-                });
+            let mut ctx = BodyCtx::namespace(site.def);
+            ctx.owner = Some(def);
+            ctx.this_ty = Some(self.hir.types.intern(Ty::Named(def)));
+            let formal = self.check_place(&mut ctx, target, target.token_span());
+            if !self.hir.program_formal_matches(def, formal, output) {
+                self.error(
+                    crate::codes::CONFIG_ERROR,
+                    if output {
+                        "`=>` requires a PROGRAM output"
+                    } else {
+                        "`:=` requires a PROGRAM input"
+                    },
+                    target.token_span(),
+                );
             }
+            let (place, value) = if output {
+                (
+                    self.check_place(&mut ctx, source, source.token_span()),
+                    formal,
+                )
+            } else {
+                (formal, self.check_expr(&mut ctx, source, None))
+            };
+            self.check_place_writable(place, self.hir.expr(place).span);
+            let ty = self.hir.expr(place).ty;
+            let span = self.hir.expr(value).span;
+            if !output {
+                self.check_transfer_constant(value, ty, span);
+            }
+            let value = self.coerce_expr_to(value, ty, false, span, codes::TYPE_MISMATCH);
+            bindings.push(stc_hir::BindingHir {
+                target: if output { value } else { place },
+                source: if output { place } else { value },
+                output,
+                span: element.token_span(),
+            });
         }
         Some(stc_hir::ProgramInstanceHir {
             name: instance_symbol,
@@ -6314,21 +6464,6 @@ impl Analyzer<'_> {
             bindings,
             span,
         })
-    }
-
-    fn check_config_value(
-        &mut self,
-        expr: &Expr,
-        ns: DefId,
-        program: Option<DefId>,
-        _target: bool,
-    ) -> Option<ExprId> {
-        let mut ctx = BodyCtx::namespace(ns);
-        if let Some(program) = program {
-            ctx.owner = Some(program);
-            ctx.this_ty = Some(self.hir.types.intern(Ty::Named(program)));
-        }
-        Some(self.check_expr(&mut ctx, expr, None))
     }
 }
 

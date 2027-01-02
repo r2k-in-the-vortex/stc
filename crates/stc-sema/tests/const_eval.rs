@@ -85,7 +85,7 @@ VAR
   r : REAL;
   s : STRING[8];
 END_VAR
-  x := I_DEC + PATHS + SUBC + ALIASC + CONV1;
+  x := I_DEC + PATHS + SUBC + ALIASC + LINT_TO_DINT(CONV1);
   r := R1 + R2 + REAL_ADD;
   s := S1;
 END_PROGRAM

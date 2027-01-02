@@ -1470,7 +1470,7 @@ END_VAR
   p^ := 3;
   q := p + 1;
   q := q - 1;
-  x := q - p;
+  x := LINT_TO_DINT(q - p);
   p[0] := 4;
   i := p[1];
   pp := ADR(p);
@@ -1478,7 +1478,7 @@ END_VAR
   r := REF(g);
   p := POINTER TO DINT(r);
   r := REF_TO DINT(p);
-  x := SIZEOF(DINT) + SIZEOF(p) + SIZEOF(p^) + SIZEOF(n);
+  x := UDINT_TO_DINT(SIZEOF(DINT) + SIZEOF(p) + SIZEOF(p^) + SIZEOF(n));
   IF p <> NULL THEN x := x + 1; END_IF;
   IF p = ADR(g) THEN x := x + 1; END_IF;
   p := ADR(arr);
@@ -1506,7 +1506,7 @@ VAR
   n : DINT;
 END_VAR
   p := ADR(a[1]);
-  n := SIZEOF(a[1]);
+  n := UDINT_TO_DINT(SIZEOF(a[1]));
   ConfPtr := p^ + n;
 END_FUNCTION
 
@@ -1754,7 +1754,7 @@ VAR
 END_VAR
   p := ADR(c);
   q := ADR(u);
-  F := SIZEOF(Color) + SIZEOF(View);
+  F := UDINT_TO_DINT(SIZEOF(Color) + SIZEOF(View));
 END_FUNCTION
 ",
     );

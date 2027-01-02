@@ -1126,6 +1126,32 @@ status = "proved"
 tcb = "owner-approved V1 (2026-11-03) for the exact scalar kernel generated from crates/stc-codegen/src/exact.rs only; relative to the documented TCB: Aeneas/Charon translation, nine operation axioms, three non-equation declarations, five string equations, opaque strScalars, and the unproved Rust certificate verifier"
 note = "Bundled conjunction of all 32 generated-model refinement obligations, proved in Bridge.Exact.Kernel. The owner accepted Phase 2 on 2026-11-03 and recorded this as the only V1 claim. Fast CI skips the default-package #print axioms audit for this bridge-only record and checks the declaration textually; the pinned host builds Bridge.Exact.Audit."
 
+[[records]]
+id = "P2-T34"
+kind = "theorem"
+name = "Stc.Exact.IntType.transfer_preserves"
+phase = "P2"
+level = "V0"
+spec = "specification/Architecture/Architecture.md#ordinary-value-transfers-d-300"
+module = "Stc.Exact.Transfer"
+owner = "verification"
+status = "proved"
+tcb = "core Lean kernel, audited with #print axioms"
+note = "D-306. For a source integer fitting its layout and a lossless elementary transfer, conversion succeeds with the same mathematical value and fits the destination base layout."
+
+[[records]]
+id = "P2-T35"
+kind = "theorem"
+name = "Stc.Exact.IntType.transfer_subrange"
+phase = "P2"
+level = "V0"
+spec = "specification/Architecture/Architecture.md#ordinary-value-transfers-d-300"
+module = "Stc.Exact.Transfer"
+owner = "verification"
+status = "proved"
+tcb = "core Lean kernel, audited with #print axioms"
+note = "Applying the destination guard after lossless conversion succeeds exactly within the inclusive bounds. This models the guard separately and does not prove insertion into LLVM."
+
 # Phase 2 evidence (WL-3). Model theorems are proved facts about the Lean
 # models at level V0. The bridge package evidence records stay V0: the
 # generated model and all 32 refinement propositions are checked on the pinned
@@ -1225,3 +1251,16 @@ owner = "verification"
 status = "tested"
 tcb = "Rust build-time recomputation through the shared exact kernel; rejects a corrupted certificate before IR emission; the verifier itself is not proved in Lean, and no Lean HIR-to-IR lowering model exists, so consteval_agrees_with_codegen is established by the single-kernel construction plus this checker rather than by a Lean theorem"
 note = "crates/stc-codegen/src/certificate.rs; consteval.rs records ConstCertificate entries for arithmetic, bitwise, and conversion folds; generate() verifies the certificates before projecting or emitting IR; tests in exact_differential.rs cover positive verification and corrupted-certificate rejection."
+
+[[records]]
+id = "P2-E08"
+kind = "evidence"
+name = "Stc.Bridge.IntegerTransfer.generated_preserves"
+phase = "P2"
+level = "V0"
+spec = "specification/Architecture/Architecture.md#ordinary-value-transfers-d-300"
+module = "Bridge.IntegerTransfer"
+owner = "verification"
+status = "tested"
+tcb = "Reviewed Charon/Aeneas translation of the elementary classifier and exact kernel. Pinned-host #print axioms for all four bridge theorems reports only propext, Classical.choice and Quot.sound. No new V1 claim."
+note = "classifier_iff, implicit_preserves, direct_store and generated_preserves cover lossless integer layouts, exact-copy bit preservation with a separate subrange guard, and composition with the extracted exact conversion. HIR traversal, aliases and emitted LLVM remain outside these proofs."

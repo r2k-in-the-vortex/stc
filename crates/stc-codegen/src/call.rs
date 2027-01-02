@@ -15,7 +15,7 @@ use crate::types::TypeCategory;
 use crate::unit::Lowerer;
 
 struct DeferredCopy {
-    target: ExprId,
+    address: Option<crate::output::OutputAddress>,
     temp: Value,
     ty: TyId,
 }
@@ -89,7 +89,7 @@ impl Lowerer<'_> {
             return Err(CodegenError::internal("callee is not a method"));
         };
         let handle = self.object_receiver(f, info, receiver, span)?;
-        let table = Self::object_table_pointer(f, &handle);
+        let table = self.receiver_table(f, info, receiver, &handle);
         let slot = self.method_slot(owner, def)?;
         self.lower_callable(
             f,
@@ -123,7 +123,7 @@ impl Lowerer<'_> {
             return Err(CodegenError::internal("callee is not a method"));
         };
         let handle = self.object_receiver(f, info, receiver, span)?;
-        let table = Self::object_table_pointer(f, &handle);
+        let table = self.receiver_table(f, info, receiver, &handle);
         self.lower_callable(
             f,
             info,
@@ -182,8 +182,8 @@ impl Lowerer<'_> {
             }
         }
 
-        let mut deferred: Vec<DeferredCopy> = Vec::new();
-        let mut negated_targets: Vec<ExprId> = Vec::new();
+        let first_formal = call_args.len();
+        let mut deferred = BTreeMap::new();
         for param in params {
             let data = self.hir.param(*param).clone();
             let facts = self.types.facts(data.ty)?.clone();
@@ -215,19 +215,19 @@ impl Lowerer<'_> {
                             })?;
                         let descriptor = self.conformant_descriptor(f, info, actual, span)?;
                         let temp = f.alloca(facts.llvm_storage.clone());
-                        f.store(&descriptor, &temp, None);
+                        f.store_payload(&facts.llvm_storage, &descriptor, &temp, None);
                         call_args.push(temp);
                     } else if facts.is_class() || facts.is_interface() {
                         call_args.push(value);
                     } else if facts.is_object() {
                         let storage = facts.llvm_storage.clone();
                         let temp = f.alloca(storage.clone());
-                        f.store(&value, &temp, None);
+                        f.store_payload(&facts.llvm_storage, &value, &temp, None);
                         let record = self.record_from_contiguous(f, info, &temp, data.ty)?;
                         call_args.push(record);
                     } else if facts.is_contiguous_aggregate() {
                         let temp = f.alloca(facts.llvm_storage.clone());
-                        f.store(&value, &temp, None);
+                        f.store_payload(&facts.llvm_storage, &value, &temp, None);
                         call_args.push(temp);
                     } else if facts.is_pointer() {
                         call_args.push(value);
@@ -284,7 +284,7 @@ impl Lowerer<'_> {
                         })?;
                         let descriptor = self.conformant_descriptor(f, info, actual, span)?;
                         let temp = f.alloca(facts.llvm_storage.clone());
-                        f.store(&descriptor, &temp, None);
+                        f.store_payload(&facts.llvm_storage, &descriptor, &temp, None);
                         call_args.push(temp);
                         continue;
                     }
@@ -322,32 +322,19 @@ impl Lowerer<'_> {
                                 ));
                             }
                         }
-                        if arg.negated {
-                            negated_targets.push(place_expr);
-                        }
                         continue;
                     }
-                    let (pointer, copy) = self.prepare_indirect_argument(
-                        f,
-                        info,
-                        place,
-                        data.ty,
-                        data.direction == ArgDirection::InOut,
-                        span,
-                    )?;
+                    let (pointer, copy) =
+                        self.prepare_indirect_argument(f, info, arg, place, data.ty, span)?;
                     call_args.push(pointer);
                     if let Some(copy) = copy {
-                        deferred.push(copy);
-                    }
-                    if arg.negated
-                        && let Some(target) = place
-                    {
-                        negated_targets.push(target);
+                        deferred.insert(*param, copy);
                     }
                 }
             }
         }
 
+        self.check_call_abi(f, params, &call_args[first_formal..])?;
         let mut result_temp = None;
         if aggregate_result {
             let ty = result.expect("aggregate result has a type");
@@ -396,21 +383,18 @@ impl Lowerer<'_> {
             }
         };
 
-        for copy in deferred {
+        // ABI order controls the call, source order controls observable copy-back.
+        for arg in args {
+            let Some(copy) = arg.formal.and_then(|id| deferred.remove(&id)) else {
+                continue;
+            };
             let facts = self.types.facts(copy.ty)?.clone();
-            let storage = facts.llvm_storage.clone();
-            let raw = f.load(storage, &copy.temp, None);
-            if let Some(kind) = facts.scalar() {
-                let value = storage_to_value(f, &raw, kind);
-                self.check_subrange(f, copy.ty, &value, span)?;
-                self.write_place(f, info, copy.target, value)?;
-            } else {
-                let path = self.place_path(copy.target, span)?;
-                self.write_aggregate_place(f, info, &path, raw)?;
-            }
-        }
-        for target in negated_targets {
-            self.apply_output_negation(f, info, target, span)?;
+            let raw = f.load(facts.llvm_storage.clone(), &copy.temp, None);
+            let value = match facts.scalar() {
+                Some(kind) => storage_to_value(f, &raw, kind),
+                None => raw,
+            };
+            self.commit_output(f, info, arg, value, copy.address.as_ref())?;
         }
 
         if discard {
@@ -435,24 +419,14 @@ impl Lowerer<'_> {
         }
     }
 
-    fn place_path(&self, target: ExprId, span: Span) -> Res<crate::place::PlacePath> {
-        self.collect_place(target).ok_or_else(|| {
-            CodegenError::unsupported(
-                codes::CODEGEN_UNSUPPORTED,
-                "an aggregate output target must be a place".into(),
-                span,
-            )
-        })
-    }
-
     /// Prepares the pointer for one output or VAR_IN_OUT argument.
     fn prepare_indirect_argument(
         &mut self,
         f: &mut Function,
         info: &BodyInfo,
+        arg: &ArgHir,
         target: Option<ExprId>,
         ty: TyId,
-        initialize: bool,
         span: Span,
     ) -> Res<(Value, Option<DeferredCopy>)> {
         let facts = self.types.facts(ty)?.clone();
@@ -462,28 +436,68 @@ impl Lowerer<'_> {
             f.store(&Value::zero(storage), &temp, None);
             return Ok((temp, None));
         };
+        if arg.direction == ArgDirection::InOut {
+            if self.uses_alias_view(ty)? {
+                return Ok((self.aggregate_alias(f, info, target)?, None));
+            }
+            if facts.scalar().is_some() {
+                return Ok((self.alias_address(f, info, target)?, None));
+            }
+        }
+        let transfer = self.hir.output_transfer(arg);
+        if let Some(kind) = facts.scalar() {
+            let addr = self.output_address(f, info, target)?;
+            let direct = transfer.is_some_and(|t| t.direct);
+            if direct && addr.addressable() {
+                let pointer = addr.pointer.pointer.clone();
+                // Negation is a post-call operation on the original address.
+                let copy = arg.negated.then(|| DeferredCopy {
+                    temp: pointer.clone(),
+                    address: Some(addr),
+                    ty,
+                });
+                return Ok((pointer, copy));
+            }
+            let temp = f.alloca(storage);
+            // Exact packed outputs may go unwritten. Only seed these with
+            // their own value, never reverse-convert a destination.
+            if self.hir.expr(target).ty == ty {
+                let value = self.read_output(f, &addr, span)?;
+                let raw = to_storage(f, &value, kind);
+                f.store_payload(&kind.storage(), &raw, &temp, None);
+            }
+            return Ok((
+                temp.clone(),
+                Some(DeferredCopy {
+                    address: Some(addr),
+                    temp,
+                    ty,
+                }),
+            ));
+        }
+        if transfer.is_some_and(|t| !t.direct) {
+            let temp = f.alloca(storage);
+            return Ok((
+                temp.clone(),
+                Some(DeferredCopy {
+                    address: None,
+                    temp,
+                    ty,
+                }),
+            ));
+        }
         let Some(path) = self.collect_place(target) else {
             if let Some(pointer) = self.pointer_place_address(f, info, target)? {
                 return Ok((pointer, None));
             }
             return Err(CodegenError::unsupported(
                 codes::CODEGEN_UNSUPPORTED,
-                "an output or `VAR_IN_OUT` target must be a place".into(),
+                "an output or VAR_IN_OUT target must be a place".into(),
                 span,
             ));
         };
         if let Some(resolved) = self.resolve_place_pointer(f, info, &path)? {
-            if resolved.direct.is_none() {
-                return Ok((resolved.pointer, None));
-            }
-            let temp = f.alloca(storage.clone());
-            if initialize {
-                let value = self.read_place(f, info, target)?;
-                self.store_value_as_storage(f, &temp, ty, value)?;
-            } else {
-                f.store(&Value::zero(storage), &temp, None);
-            }
-            return Ok((temp.clone(), Some(DeferredCopy { target, temp, ty })));
+            return Ok((resolved.pointer, None));
         }
         if facts.is_object() {
             return Err(CodegenError::unsupported(
@@ -492,48 +506,19 @@ impl Lowerer<'_> {
                 span,
             ));
         }
+        if arg.direction == ArgDirection::InOut {
+            return Err(CodegenError::internal("VAR_IN_OUT requires actual storage"));
+        }
         let temp = f.alloca(storage.clone());
         f.store(&Value::zero(storage.clone()), &temp, None);
-        if initialize {
-            let value = self.read_aggregate_place(f, info, &path)?;
-            f.store(&value, &temp, None);
-        }
-        Ok((temp.clone(), Some(DeferredCopy { target, temp, ty })))
-    }
-
-    pub(crate) fn apply_output_negation(
-        &mut self,
-        f: &mut Function,
-        info: &BodyInfo,
-        target: ExprId,
-        span: Span,
-    ) -> Res<()> {
-        let value = self.read_place(f, info, target)?;
-        let ty = self.hir.expr(target).ty;
-        let facts = self.types.facts(ty)?.clone();
-        let Some(kind) = facts.scalar() else {
-            return Err(CodegenError::unsupported(
-                codes::CODEGEN_UNSUPPORTED,
-                "`NOT =>` requires a scalar output".into(),
-                span,
-            ));
-        };
-        let negated = if kind == crate::layout::ScalarKind::Bool {
-            f.binop("xor", &value, &Value::bool(true))
-        } else if matches!(
-            kind,
-            crate::layout::ScalarKind::Int { .. } | crate::layout::ScalarKind::Char { .. }
-        ) {
-            let bits = crate::expr::value_bits(kind);
-            f.binop("xor", &value, &Value::int(bits, -1))
-        } else {
-            return Err(CodegenError::unsupported(
-                codes::CODEGEN_UNSUPPORTED,
-                "`NOT =>` requires an integer or BOOL output".into(),
-                span,
-            ));
-        };
-        self.write_place(f, info, target, negated)
+        Ok((
+            temp.clone(),
+            Some(DeferredCopy {
+                address: None,
+                temp,
+                ty,
+            }),
+        ))
     }
 }
 

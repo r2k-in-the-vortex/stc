@@ -89,7 +89,7 @@ pub(crate) struct TypeSite {
 }
 
 /// One declared variable name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DeclId {
     Global(DefId),
     Field(FieldId),
@@ -227,6 +227,11 @@ pub(crate) struct Analyzer<'a> {
     pub std_fns: BTreeMap<Symbol, Vec<StdFnId>>,
     pub std_fbs: BTreeMap<Symbol, DefId>,
     pub entry_configuration: Option<DefId>,
+    // Only untyped literal expressions can acquire a contextual type.
+    contextual_literals: BTreeSet<ExprId>,
+    constant_declarations: BTreeSet<DeclId>,
+    // A CONSTANT external can give a mutable global a read-only local view.
+    constant_externals: BTreeSet<ExprId>,
     pub const_globals: BTreeMap<DefId, ConstValue>,
     pub const_in_progress: BTreeSet<DefId>,
 }
@@ -311,6 +316,9 @@ impl<'a> Analyzer<'a> {
             std_fns: BTreeMap::new(),
             std_fbs: BTreeMap::new(),
             entry_configuration: None,
+            contextual_literals: BTreeSet::new(),
+            constant_declarations: BTreeSet::new(),
+            constant_externals: BTreeSet::new(),
             const_globals: BTreeMap::new(),
             const_in_progress: BTreeSet::new(),
         };
@@ -350,6 +358,21 @@ impl<'a> Analyzer<'a> {
         self.resolve_initializers();
         self.check_bodies();
         self.check_configurations();
+        // Definite assignment depends on bodies declared after the caller
+        // and on all concrete implementations of dispatched methods.
+        if !self.diags.has_errors() {
+            for span in self.hir.split_address_violations() {
+                self.diags.error(codes::REF_RULE, "ADR or REF requires a contiguous address, but this aggregate occupies separate storage roots", span);
+            }
+            for expr in &self.hir.exprs {
+                if let stc_hir::ExprKindHir::Call { callee, args } = &expr.kind
+                    && let Err((index, reason)) = self.hir.check_call_transfers(callee, args)
+                {
+                    let span = index.map_or(expr.span, |i| args[i].span);
+                    self.diags.error(codes::CALL_ARGUMENT, reason, span);
+                }
+            }
+        }
         self.hir.entry_configuration = self.entry_configuration;
     }
 

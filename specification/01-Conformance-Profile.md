@@ -124,7 +124,10 @@ parsed because they define the execution model, but graphical bodies and SFC act
 | `/* ... */` nested block comments | Implemented | |
 | Pragmas `{ ... }` | Parsed and attached | `stc:` payloads are strict JSON with duplicate-key/depth/size checks (D-050); others ignored with a warning |
 | Numeric literals (decimal, real, exponent, based 2/8/16, underscores) | Implemented | `8#` is accepted from 2013 but flagged deprecated |
-| Typed numeric literals (`INT#`, `REAL#`, `WORD#`, ...) | Implemented | Elementary type names only |
+| Typed numeric literals (`INT#`, `REAL#`, `WORD#`, ...) | Implemented | Elementary type names only. The prefix fixes the source type for conversions (D-302, `typed_literals_keep_their_source_type`). |
+| Implicit elementary integer conversion (D-306) | Implemented | Identity, same-sign widening and unsigned to strictly wider signed only. Use explicit conversions for narrowing or other sign changes. Untyped literals retain context. |
+| Mixed integer expressions (D-308) | Implemented | Arithmetic, comparisons and overloaded functions use the smallest common lossless integer type. INT with UINT uses DINT. Signed with ULINT needs a cast. |
+| Implicit real and date widening (D-305) | Implemented | REAL to LREAL, DATE to LDATE, TOD to LTOD and DT to LDT. Narrowing and changes of date family require explicit conversion. |
 | Boolean literals (`TRUE`, `FALSE`, `0`, `1`, `BOOL#...`) | Implemented | |
 | Single-byte strings (`'...'`, `STRING#'...'`) | Implemented | 2013 semantics |
 | Double-byte strings (`"..."`, `WSTRING#"..."`) | Implemented | 2013 semantics |
@@ -167,7 +170,7 @@ parsed because they define the execution model, but graphical bodies and SFC act
 | THIS / SUPER | Implemented |
 | Assignment attempt (`?=`) | Implemented |
 | NAMESPACE / USING / qualified names | Implemented |
-| Configuration/resource/task/program configuration | Implemented; cooperative multi-task scheduling and host-owned task state (M6) |
+| Configuration/resource/task/program configuration | Implemented; cooperative multi-task scheduling and host-owned task state (M6). PROGRAM connections require declared input and output ports (D-303, `program_connections_require_declared_ports`). |
 | VAR_ACCESS | Implemented; paths/types/direct locations emitted in metadata (M6) |
 | Standard functions | Implemented (see §6) |
 | Standard function blocks | Implemented as synthesized HIR in `STC_STD` (TON, TOF, TP, CTU, CTD, CTUD, R_TRIG, F_TRIG, SR, RS), not textual `stdlib/` sources (D-134) |

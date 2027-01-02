@@ -136,6 +136,77 @@ fn module_options<'a>(source: &str, name: &'a str) -> ModuleOptions<'a> {
     options
 }
 
+// Start with well-formed source and corrupt only the transfer. All IDs
+// still resolve, so structural validation alone cannot catch these cases.
+#[test]
+fn malformed_assignments_never_reach_projection_or_llvm() {
+    use stc_hir::{ExprKindHir, StmtKindHir};
+
+    let source = "PROGRAM Main VAR small : INT; wide : DINT; flag : BOOL; END_VAR
+        wide := small;
+        flag := FALSE;
+    END_PROGRAM";
+    let sources = vec!["transfer.st".to_owned()];
+    for fault in ["missing", "reversed", "incompatible", "wrong cast target"] {
+        let mut hir = common::clean_hir(source);
+        let StmtKindHir::Assign { place, value } = hir.stmts[0].kind else {
+            panic!()
+        };
+        let ExprKindHir::Cast { operand, .. } = hir.expr(value).kind else {
+            panic!()
+        };
+        let StmtKindHir::Assign { place: flag, .. } = hir.stmts[1].kind else {
+            panic!()
+        };
+        match fault {
+            "missing" => {
+                hir.stmts[0].kind = StmtKindHir::Assign {
+                    place,
+                    value: operand,
+                }
+            }
+            "reversed" => {
+                hir.stmts[0].kind = StmtKindHir::Assign {
+                    place: operand,
+                    value: place,
+                }
+            }
+            "incompatible" => {
+                // The result type still matches the destination. The operand is now BOOL.
+                let ExprKindHir::Cast { operand, .. } = &mut hir.exprs[value.index()].kind else {
+                    panic!()
+                };
+                *operand = flag;
+            }
+            "wrong cast target" => {
+                let ty = hir.expr(operand).ty;
+                let ExprKindHir::Cast { to, .. } = &mut hir.exprs[value.index()].kind else {
+                    panic!()
+                };
+                *to = ty;
+            }
+            _ => unreachable!(),
+        }
+        hir.check_invariants().expect("structurally valid mutation");
+        let reason = hir.check_codegen_invariants().expect_err(fault);
+        for release in [false, true] {
+            let mut module = module_options(source, "transfer");
+            module.release = release;
+            let errors = project(&hir, &sources, &module).expect_err(fault);
+            assert_eq!(errors[0].code, stc_codegen::codes::CODEGEN_INTERNAL);
+            assert_eq!(errors[0].message, reason);
+
+            let mut options = common::options("transfer", stc_codegen::Mode::Executable, &sources);
+            options.release = release;
+            let errors = stc_codegen::generate(&hir, &options).expect_err(fault);
+            assert!(
+                matches!(&errors[..], [stc_codegen::CodegenError::Internal { message }] if message == &reason),
+                "{fault}: {errors:?}"
+            );
+        }
+    }
+}
+
 fn project_source(source: &str, name: &str) -> ModuleArtifacts {
     let hir = common::clean_hir(source);
     let sources = vec![format!("{name}.st")];
@@ -1307,4 +1378,35 @@ fn manifest_format_two_projects_type_metadata_and_aggregate_shapes() {
     let parsed =
         stc_got::Manifest::decode_json(&artifacts.manifest_json).expect("JSON manifest round trip");
     assert_eq!(&parsed, manifest);
+}
+
+#[test]
+fn malformed_call_transfers_never_reach_projection() {
+    use stc_hir::{ArgDirection, ExprKindHir};
+    let source = "FUNCTION Send : BOOL VAR_INPUT A : INT; END_VAR VAR_OUTPUT V : INT; END_VAR
+    V := A; Send := TRUE; END_FUNCTION
+    PROGRAM Main VAR x : DINT; ok : BOOL; END_VAR ok := Send(A := 1, V => x); END_PROGRAM";
+    for fault in ["direction", "formal", "destination", "negation", "input"] {
+        let mut hir = common::clean_hir(source);
+        let args = hir
+            .exprs
+            .iter_mut()
+            .find_map(|e| match &mut e.kind {
+                ExprKindHir::Call { args, .. } => Some(args),
+                _ => None,
+            })
+            .unwrap();
+        match fault {
+            "direction" => args[1].direction = ArgDirection::Input,
+            "formal" => args[1].formal = args[0].formal,
+            "destination" => args[1].target = args[0].value,
+            "negation" => args[1].negated = true,
+            "input" => args[0].value = args[1].target,
+            _ => unreachable!(),
+        }
+        let mut module = module_options(source, "transfer");
+        module.release = true;
+        let errors = project(&hir, &["transfer.st".to_owned()], &module).expect_err(fault);
+        assert_eq!(errors[0].code, stc_codegen::codes::CODEGEN_INTERNAL);
+    }
 }

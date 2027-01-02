@@ -209,6 +209,28 @@ IR and manifests are deterministic functions of source, options, and
 toolchain: no timestamps, absolute paths, host names, user names, random IDs,
 or addresses. Double builds are byte-identical, including PE timestamps.
 
+### Upgrading projects that move values between types
+
+Rebuild all ST modules, libraries, executables and their debug artifacts with
+the same compiler. Recompile C callers of exported functions with writable
+parameters. Pass scalar inputs by value and pass pointers to correctly typed
+storage for scalar `VAR_OUTPUT` and `VAR_IN_OUT`. Review the new declarations
+before linking. Start with a fresh deployment after a compiler upgrade.
+Use online change only between builds made with the same compiler version.
+
+Assignments and output bindings use the destination type. For example, copying
+an `INT` of −2 into a `DINT` replaces all four bytes, even when the destination
+previously held 65536. A PROGRAM connection uses `:=` for a declared input
+and `=>` for a declared output.
+
+| Symptom | What to check |
+| --- | --- |
+| `STC-E-CONV-002` | An implicit integer transfer must fit the *entire* source range. For a `UINT` destination, `u := 1` works and `u := INT#1` needs an explicit conversion. Review negative and out-of-range values before casting. `INT_TO_UINT(INT#-1)` yields 65535. |
+| Unexpected operand width | `INT` with `UINT` evaluates in `DINT`. A signed integer with `ULINT` needs an explicit choice of type. A wider assignment target does not change evaluation. |
+| Rejected real or date assignment | Narrow `LREAL` to `REAL` explicitly. Untyped `0.2` still fits a `REAL` context. Date widening stays within DATE, TOD or DT and its long form. |
+| `STC-E-CALL-002` at a writable argument | Check the selected overload and storage type. A `VAR_IN_OUT INT` parameter cannot alias a `DINT`. Use matching storage. A cast produces a value, not a writable alias. |
+| Runtime `RANGE` trap | Check the destination subrange. The failing write leaves that destination unchanged. Earlier completed output bindings remain visible. |
+
 ## 5. Commands
 
 Run `stc` for a grouped overview. Add `--help` at any level, or put `help`
@@ -222,6 +244,7 @@ stc help ethercat sdo read
 
 The [generated command reference](CLI.md) lists commands, arguments,
 options and examples. Each command lists the flags it supports.
+
 ### Browse project I/O
 
 Run `stc io list` in a project, or select a manifest with
